@@ -1,6 +1,6 @@
 mod app;
 
-use macpow::metrics::Sampler;
+use macpow::metrics::{Sampler, SamplerOptions};
 use macpow::types::Metrics;
 
 use anyhow::Result;
@@ -96,8 +96,8 @@ fn main() -> Result<()> {
 /// thread, and each of them may be asleep for a whole interval, so quitting
 /// would hang for up to `--interval` (measured: 0.96 s at 1000 ms). The threads
 /// hold nothing that has to be released before the process ends.
-fn start_sampler(interval_ms: u64) -> ManuallyDrop<Sampler> {
-    ManuallyDrop::new(Sampler::new(interval_ms))
+fn start_sampler(interval_ms: u64, options: SamplerOptions) -> ManuallyDrop<Sampler> {
+    ManuallyDrop::new(Sampler::with_options(interval_ms, options))
 }
 
 fn run_json(interval_ms: u64) -> Result<()> {
@@ -105,7 +105,8 @@ fn run_json(interval_ms: u64) -> Result<()> {
     // default disposition (die at once, even while blocked on a slow reader)
     // is what we want. A handler that calls `process::exit` is not
     // async-signal-safe: it aborts when it interrupts a write to stdout.
-    let sampler = start_sampler(interval_ms);
+    // Everything the sampler can read: the JSON lists every sensor.
+    let sampler = start_sampler(interval_ms, SamplerOptions::default());
     let mut out = stdout().lock();
     loop {
         std::thread::sleep(Duration::from_millis(interval_ms));
@@ -238,7 +239,7 @@ fn run_tui(interval_ms: u64) -> Result<()> {
     // Show the still empty screen before starting the sampler: its start-up
     // reads take several hundred milliseconds.
     terminal.draw(|f| app.draw(f))?;
-    let sampler = start_sampler(interval_ms);
+    let sampler = start_sampler(interval_ms, App::SAMPLER_OPTIONS);
     let mut last_update = Instant::now();
 
     while !TERMINATE.load(Ordering::Relaxed) {

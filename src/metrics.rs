@@ -1478,6 +1478,26 @@ fn spawn_periodic(
     }));
 }
 
+/// Readings a [`Sampler`] can leave out when its front end has no use for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplerOptions {
+    /// Read the temperature sensors that belong to no known category
+    /// ([`crate::smc::TEMP_CATEGORY_OTHER`]). On by default, so that
+    /// `Metrics::temperatures` lists every sensor. They are 147 of the 351
+    /// sensors of an M5 Max and each costs a system call per sample. A front
+    /// end that shows temperatures by category only, like macpow's TUI,
+    /// turns them off: the SMC thread then used 31 % less CPU time there.
+    pub uncategorized_temps: bool,
+}
+
+impl Default for SamplerOptions {
+    fn default() -> Self {
+        Self {
+            uncategorized_temps: true,
+        }
+    }
+}
+
 pub struct Sampler {
     shared: Arc<Mutex<Metrics>>,
     static_snapshot: StaticSnapshot,
@@ -1490,6 +1510,11 @@ impl Sampler {
     /// `MIN_INTERVAL_MS`; the slow sources (Bluetooth batteries, per-process
     /// network counters, the Wi-Fi SSID) refresh only every few wake-ups.
     pub fn new(interval_ms: u64) -> Self {
+        Self::with_options(interval_ms, SamplerOptions::default())
+    }
+
+    /// Like [`Sampler::new`], without the readings `options` turns off.
+    pub fn with_options(interval_ms: u64, options: SamplerOptions) -> Self {
         // Parallelize init reads — all independent
         let (gpu_cores, dram_gb, ssd_model, max_nits) = std::thread::scope(|s| {
             let h1 = s.spawn(|| std::panic::catch_unwind(read_gpu_core_count).unwrap_or(0));
@@ -1592,6 +1617,7 @@ impl Sampler {
                 let Some(mut smc) = SmcConnection::open().ok() else {
                     return;
                 };
+                smc.set_uncategorized_temps(options.uncategorized_temps);
                 let mut disc_handle: Option<std::thread::JoinHandle<Vec<(String, String)>>> =
                     Some(smc.start_temp_discovery());
                 while running.load(Ordering::Relaxed) {

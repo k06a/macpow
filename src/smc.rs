@@ -297,6 +297,10 @@ fn bounded_key_count(reported: u32) -> u32 {
     reported.min(8192)
 }
 
+/// Category of the temperature sensors whose key matches none of the known
+/// prefixes: 147 of the 351 sensors of an M5 Max.
+pub const TEMP_CATEGORY_OTHER: &str = "Other";
+
 /// Category of a temperature key, chosen by its prefix; "Other" when no prefix
 /// is listed.
 fn temp_category(key: &str) -> &'static str {
@@ -320,7 +324,23 @@ fn temp_category(key: &str) -> &'static str {
     PREFIXES
         .iter()
         .find(|(prefix, _)| key.starts_with(prefix))
-        .map_or("Other", |(_, category)| category)
+        .map_or(TEMP_CATEGORY_OTHER, |(_, category)| category)
+}
+
+/// The discovered `(key, category)` pairs that are read on every sample.
+///
+/// Without `uncategorized` the sensors of no known category are left out, but
+/// only where categorized ones exist: on a Mac whose sensors are all unknown
+/// to macpow, an empty list would look like a discovery that never finished.
+fn selected_temp_keys(
+    mut keys: Vec<(String, String)>,
+    uncategorized: bool,
+) -> Vec<(String, String)> {
+    let known = |(_, category): &(String, String)| category != TEMP_CATEGORY_OTHER;
+    if !uncategorized && keys.iter().any(known) {
+        keys.retain(known);
+    }
+    keys
 }
 
 // ── public interface ─────────────────────────────────────────────────────────
@@ -328,6 +348,8 @@ fn temp_category(key: &str) -> &'static str {
 pub struct SmcConnection {
     conn: u32,
     temp_keys: Option<Vec<(String, String)>>,
+    /// Whether `read_temperatures` covers the sensors of no known category.
+    uncategorized_temps: bool,
     key_info_cache: std::collections::HashMap<u32, SmcKeyInfoData>,
     temp_value_cache: std::collections::HashMap<String, (String, f32)>,
 }
@@ -355,6 +377,7 @@ impl SmcConnection {
             Ok(Self {
                 conn,
                 temp_keys: None,
+                uncategorized_temps: true,
                 key_info_cache: std::collections::HashMap::new(),
                 temp_value_cache: std::collections::HashMap::new(),
             })
@@ -379,8 +402,18 @@ impl SmcConnection {
         handle: std::thread::JoinHandle<Vec<(String, String)>>,
     ) {
         if let Ok(keys) = handle.join() {
-            self.temp_keys = Some(keys);
+            self.temp_keys = Some(selected_temp_keys(keys, self.uncategorized_temps));
         }
+    }
+
+    /// Whether `read_temperatures` also reads the sensors of no known category
+    /// ([`TEMP_CATEGORY_OTHER`]). It does unless told otherwise. Every sensor
+    /// costs a system call per reading, so a caller that only uses the
+    /// categorized ones saves that share of the calls by turning this off.
+    /// Takes effect when the key discovery is finished, so call it before
+    /// [`Self::finish_temp_discovery`].
+    pub fn set_uncategorized_temps(&mut self, read: bool) {
+        self.uncategorized_temps = read;
     }
 
     fn call(&self, input: &SmcKeyData) -> Result<SmcKeyData> {
@@ -871,6 +904,36 @@ mod tests {
         for key in ["TG0B", "TS0P", "TPD0", "TR0Z", "TH0x", "TVMD", "Tf06"] {
             assert_eq!(temp_category(key), "Other", "{key}");
         }
+    }
+
+    fn discovered(keys: &[&str]) -> Vec<(String, String)> {
+        keys.iter()
+            .map(|key| (key.to_string(), temp_category(key).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn every_discovered_sensor_is_read_by_default() {
+        let keys = discovered(&["Tp00", "TR0Z", "Tg08", "TH0x"]);
+        assert_eq!(selected_temp_keys(keys.clone(), true), keys);
+    }
+
+    #[test]
+    fn uncategorized_sensors_can_be_left_out() {
+        let keys = discovered(&["Tp00", "TR0Z", "Tg08", "TH0x", "TW0P"]);
+        assert_eq!(
+            selected_temp_keys(keys, false),
+            discovered(&["Tp00", "Tg08", "TW0P"])
+        );
+    }
+
+    #[test]
+    fn sensors_that_are_all_uncategorized_are_kept() {
+        // Dropping them would leave no sensor at all, which a front end
+        // cannot tell from a discovery that is still running.
+        let keys = discovered(&["TR0Z", "TH0x", "TVMD"]);
+        assert_eq!(selected_temp_keys(keys.clone(), false), keys);
+        assert!(selected_temp_keys(Vec::new(), false).is_empty());
     }
 
     #[test]
