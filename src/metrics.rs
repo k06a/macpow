@@ -1257,6 +1257,9 @@ pub fn read_gpu_utilization() -> (u32, u32, u32) {
 }
 
 unsafe fn try_gpu_util_class(class_name: &[u8]) -> (u32, u32, u32) {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+
     let matching = IOServiceMatching(class_name.as_ptr() as *const i8);
     if matching.is_null() {
         return (0, 0, 0);
@@ -1265,29 +1268,24 @@ unsafe fn try_gpu_util_class(class_name: &[u8]) -> (u32, u32, u32) {
     if service == 0 {
         return (0, 0, 0);
     }
-    let mut props = std::ptr::null_mut();
-    let result = if IORegistryEntryCreateCFProperties(service, &mut props, std::ptr::null(), 0) == 0
-        && !props.is_null()
-    {
-        let dict = props as core_foundation_sys::dictionary::CFDictionaryRef;
-        // Any IOAccelerator can match, so do not take it on trust that the
-        // property is the dictionary the Apple GPU drivers publish:
-        // `cfdict_get_dict` reads anything else as missing.
-        if let Some(sd) = cf_utils::cfdict_get_dict(dict, "PerformanceStatistics") {
-            let dev = cf_utils::cfdict_get_i64(sd, "Device Utilization %").unwrap_or(0) as u32;
-            let ren = cf_utils::cfdict_get_i64(sd, "Renderer Utilization %").unwrap_or(0) as u32;
-            let til = cf_utils::cfdict_get_i64(sd, "Tiler Utilization %").unwrap_or(0) as u32;
-            (dev, ren, til)
-        } else {
-            (0, 0, 0)
-        }
-    } else {
-        (0, 0, 0)
-    };
-    if !props.is_null() {
-        cf_utils::cf_release(props as _);
-    }
+    // Only this one property. Copying the driver's whole table (37 keys on an
+    // M5 Max) for three numbers took 775 µs per reading; this takes 17 µs
+    // and returns the same dictionary.
+    let key = CFString::new("PerformanceStatistics");
+    let stats =
+        IORegistryEntryCreateCFProperty(service, key.as_concrete_TypeRef(), std::ptr::null(), 0);
     IOObjectRelease(service);
+    // Any IOAccelerator can match, so do not take it on trust that the
+    // property is the dictionary the Apple GPU drivers publish: `cfdict_get_i64`
+    // reads a missing property (null) or one of any other type as "no value".
+    let dict = stats as CFDictionaryRef;
+    let percent = |key| cf_utils::cfdict_get_i64(dict, key).unwrap_or(0) as u32;
+    let result = (
+        percent("Device Utilization %"),
+        percent("Renderer Utilization %"),
+        percent("Tiler Utilization %"),
+    );
+    cf_utils::cf_release(stats);
     result
 }
 
@@ -1480,6 +1478,26 @@ fn spawn_periodic(
     }));
 }
 
+/// Readings a [`Sampler`] can leave out when its front end has no use for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplerOptions {
+    /// Read the temperature sensors that belong to no known category
+    /// ([`crate::smc::TEMP_CATEGORY_OTHER`]). On by default, so that
+    /// `Metrics::temperatures` lists every sensor. They are 147 of the 351
+    /// sensors of an M5 Max and each costs a system call per sample. A front
+    /// end that shows temperatures by category only, like macpow's TUI,
+    /// turns them off: the SMC thread then used 31 % less CPU time there.
+    pub uncategorized_temps: bool,
+}
+
+impl Default for SamplerOptions {
+    fn default() -> Self {
+        Self {
+            uncategorized_temps: true,
+        }
+    }
+}
+
 pub struct Sampler {
     shared: Arc<Mutex<Metrics>>,
     static_snapshot: StaticSnapshot,
@@ -1492,6 +1510,11 @@ impl Sampler {
     /// `MIN_INTERVAL_MS`; the slow sources (Bluetooth batteries, per-process
     /// network counters, the Wi-Fi SSID) refresh only every few wake-ups.
     pub fn new(interval_ms: u64) -> Self {
+        Self::with_options(interval_ms, SamplerOptions::default())
+    }
+
+    /// Like [`Sampler::new`], without the readings `options` turns off.
+    pub fn with_options(interval_ms: u64, options: SamplerOptions) -> Self {
         // Parallelize init reads — all independent
         let (gpu_cores, dram_gb, ssd_model, max_nits) = std::thread::scope(|s| {
             let h1 = s.spawn(|| std::panic::catch_unwind(read_gpu_core_count).unwrap_or(0));
@@ -1594,6 +1617,7 @@ impl Sampler {
                 let Some(mut smc) = SmcConnection::open().ok() else {
                     return;
                 };
+                smc.set_uncategorized_temps(options.uncategorized_temps);
                 let mut disc_handle: Option<std::thread::JoinHandle<Vec<(String, String)>>> =
                     Some(smc.start_temp_discovery());
                 while running.load(Ordering::Relaxed) {

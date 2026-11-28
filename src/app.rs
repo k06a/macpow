@@ -1,4 +1,6 @@
+use macpow::metrics::SamplerOptions;
 use macpow::sma::TimeSma;
+use macpow::smc::TEMP_CATEGORY_OTHER;
 use macpow::types::*;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -565,6 +567,13 @@ pub struct App {
 }
 
 impl App {
+    /// What this screen needs the sampler to read. Temperatures are shown by
+    /// category (`temps_by_category` and the CPU, SSD and trackpad rows), so
+    /// the sensors of no category never reach the screen and need no reading.
+    pub const SAMPLER_OPTIONS: SamplerOptions = SamplerOptions {
+        uncategorized_temps: false,
+    };
+
     pub fn new(interval_ms: u64) -> Self {
         let machine_name = read_machine_name();
         Self {
@@ -3158,7 +3167,7 @@ fn truncate_str(s: &str, max_w: usize) -> String {
 fn temps_by_category(temps: &[TempSensor]) -> BTreeMap<String, Vec<f32>> {
     temps
         .iter()
-        .filter(|t| t.category != "Other")
+        .filter(|t| t.category != TEMP_CATEGORY_OTHER)
         .fold(BTreeMap::new(), |mut m, t| {
             m.entry(t.category.clone())
                 .or_default()

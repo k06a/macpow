@@ -1,6 +1,7 @@
 // Shared IOKit FFI declarations used across multiple modules.
-use core_foundation_sys::base::CFAllocatorRef;
+use core_foundation_sys::base::{CFAllocatorRef, CFTypeRef};
 use core_foundation_sys::dictionary::CFMutableDictionaryRef;
+use core_foundation_sys::string::CFStringRef;
 
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
@@ -19,6 +20,13 @@ extern "C" {
         allocator: CFAllocatorRef,
         options: u32,
     ) -> i32;
+    /// One property of an entry (Create rule), null if it has no such key.
+    pub fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: CFStringRef,
+        allocator: CFAllocatorRef,
+        options: u32,
+    ) -> CFTypeRef;
     pub fn IOServiceOpen(service: u32, owning_task: u32, conn_type: u32, conn: *mut u32) -> i32;
     pub fn IOServiceClose(conn: u32) -> i32;
     pub fn IOConnectCallStructMethod(

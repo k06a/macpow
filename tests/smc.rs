@@ -2,7 +2,7 @@
 //! return with the raw key dump of the machine running the tests, so they need
 //! a real AppleSMC (bare-metal Apple Silicon).
 
-use macpow::smc::SmcConnection;
+use macpow::smc::{SmcConnection, TEMP_CATEGORY_OTHER};
 
 /// Temperature keys of type `ioft` (48.16 fixed point) must be listed next to
 /// the `flt ` ones, with the value the raw dump shows.
@@ -86,4 +86,46 @@ fn wireless_sensor_is_categorised() {
         Some(sensor) => assert_eq!(sensor.category, "Wireless"),
         None => eprintln!("no TW0P sensor on this machine, nothing to check"),
     }
+}
+
+/// Without the uncategorized sensors the reader returns the categorized ones,
+/// all of them and nothing else: what a front end sees per category does not
+/// depend on the option.
+#[test]
+fn leaving_out_uncategorized_sensors_keeps_every_categorized_one() {
+    let keys = |uncategorized: bool| -> Vec<(String, String)> {
+        let mut smc = SmcConnection::open().expect("SMC should open on Apple Silicon");
+        smc.set_uncategorized_temps(uncategorized);
+        let handle = smc.start_temp_discovery();
+        smc.finish_temp_discovery(handle);
+        let mut keys: Vec<_> = smc
+            .read_temperatures()
+            .into_iter()
+            .map(|t| (t.key, t.category))
+            .collect();
+        keys.sort();
+        keys
+    };
+    let all = keys(true);
+    let categorized = keys(false);
+    if !all
+        .iter()
+        .any(|(_, category)| category != TEMP_CATEGORY_OTHER)
+    {
+        eprintln!("no categorized sensor on this machine, nothing can be left out");
+        assert_eq!(categorized, all);
+        return;
+    }
+
+    let expected: Vec<_> = all
+        .iter()
+        .filter(|(_, category)| category != TEMP_CATEGORY_OTHER)
+        .cloned()
+        .collect();
+    assert_eq!(categorized, expected);
+    eprintln!(
+        "{} sensors, {} of them categorized",
+        all.len(),
+        categorized.len()
+    );
 }
