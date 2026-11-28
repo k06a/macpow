@@ -11,10 +11,12 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_macpow");
@@ -195,16 +197,65 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+/// How the TUI is attached to its pseudo-terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Attach {
+    /// As stdin, stdout and stderr only. The terminal controls no session, so
+    /// nobody is sent a SIGHUP when it goes away.
+    Stdio,
+    /// macpow leads a session of its own that the terminal controls: it is
+    /// sent a SIGHUP when the terminal goes away.
+    SessionLeader,
+    /// A shell leads that session and runs macpow in the foreground, the way
+    /// macpow is normally started. `Tui::child` is the shell.
+    UnderShell,
+}
+
+/// Whether `file` has something to read (or has reached its end) within `timeout`.
+fn readable_within(file: &File, timeout: Duration) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll_fd` is one valid `pollfd`, and 1 is the count passed.
+    unsafe { libc::poll(&mut poll_fd, 1, timeout.as_millis() as libc::c_int) > 0 }
+}
+
+/// Waits until no process has the PID `pid` any more. Kills the process and
+/// fails if it outlives `LIMIT`. For a process that is not our child, so that
+/// `Child::try_wait` cannot be asked.
+fn wait_until_gone(pid: libc::pid_t) {
+    let deadline = Instant::now() + LIMIT;
+    // SAFETY: signal 0 delivers nothing, it only checks that the PID exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if Instant::now() >= deadline {
+            // SAFETY: kill(2) on a PID that the check above just found alive.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("macpow was still running after {LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The TUI running on a pseudo-terminal, with everything it writes recorded.
 struct Tui {
     child: Child,
     /// Our end of the pseudo-terminal; writing to it types into the TUI.
-    keyboard: File,
+    /// `None` once `close_terminal` has closed it.
+    keyboard: Option<File>,
     screen: Arc<Mutex<Vec<u8>>>,
+    /// Tells the recording thread to give up its copy of our end.
+    closed: Arc<AtomicBool>,
+    recorder: Option<JoinHandle<()>>,
 }
 
 impl Tui {
     fn start() -> Self {
+        Self::start_as(Attach::Stdio)
+    }
+
+    fn start_as(attach: Attach) -> Self {
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
             ws_row: 50,
@@ -224,33 +275,110 @@ impl Tui {
             )
         };
         assert_eq!(rc, 0, "openpty failed");
+        // openpty leaves both descriptors inheritable. macpow must get the
+        // terminal as its stdin, stdout and stderr and nothing else: with a
+        // copy of our end in its hands, the terminal would never close for it.
+        for fd in [master, slave] {
+            // SAFETY: fcntl(2) on a descriptor that was just created.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc, 0, "fcntl failed");
+        }
         // SAFETY: both descriptors were just created and have no other owner.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
 
-        // The Command is a temporary, so our copies of the terminal side are
-        // closed as soon as the child has them.
-        let child = Command::new(BIN)
+        let mut command = if attach == Attach::UnderShell {
+            let mut shell = Command::new("/bin/sh");
+            // Two commands, so that the shell stays and waits for macpow
+            // instead of replacing itself with it.
+            shell.args(["-c", "\"$0\"; exit 0", BIN]);
+            shell
+        } else {
+            Command::new(BIN)
+        };
+        command
             .stdin(slave.try_clone().expect("dup"))
             .stdout(slave.try_clone().expect("dup"))
-            .stderr(slave)
-            .spawn()
-            .expect("failed to start macpow");
+            .stderr(slave);
+        if attach != Attach::Stdio {
+            // SAFETY: the closure runs between fork and exec, when stdin
+            // already is the terminal, and only calls setsid(2) and ioctl(2),
+            // which are async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    let no_argument: libc::c_int = 0;
+                    if libc::setsid() == -1
+                        || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, no_argument) == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().expect("failed to start macpow");
+        // Our copies of the terminal side must not outlive this function: as
+        // long as one is open, macpow closing its own goes unnoticed.
+        drop(command);
 
         let screen = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&screen);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&closed);
         let mut output = master.try_clone().expect("dup");
-        std::thread::spawn(move || {
+        let recorder = std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            // Ends with EOF or an error once macpow has closed its side.
-            while let Ok(n @ 1..) = output.read(&mut chunk) {
-                recording.lock().unwrap().extend_from_slice(&chunk[..n]);
+            // Ends with EOF or an error once macpow has closed its side, or
+            // when the test closes the terminal. Closing it takes closing
+            // this copy of our end too, so the read must never block.
+            while !stop.load(Ordering::Relaxed) {
+                if !readable_within(&output, Duration::from_millis(20)) {
+                    continue;
+                }
+                match output.read(&mut chunk) {
+                    Ok(n @ 1..) => recording.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
             }
         });
         Tui {
             child,
-            keyboard: master,
+            keyboard: Some(master),
             screen,
+            closed,
+            recorder: Some(recorder),
         }
+    }
+
+    /// Types `keys` into the TUI.
+    fn type_keys(&mut self, keys: &[u8]) {
+        self.keyboard
+            .as_mut()
+            .expect("the terminal is closed")
+            .write_all(keys)
+            .expect("typing into the TUI");
+    }
+
+    /// Closes our end of the pseudo-terminal. To the TUI that is its terminal
+    /// going away: the window was closed or the connection to it dropped.
+    fn close_terminal(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        if let Some(recorder) = self.recorder.take() {
+            recorder.join().expect("the recording thread panicked");
+        }
+        self.keyboard = None;
+    }
+
+    /// The PID of the macpow that the shell of `Attach::UnderShell` runs.
+    fn pid_under_shell(&self) -> libc::pid_t {
+        let children = Command::new("/usr/bin/pgrep")
+            .args(["-P", &self.child.id().to_string()])
+            .output()
+            .expect("failed to run pgrep");
+        let children = String::from_utf8_lossy(&children.stdout);
+        children
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("the shell should have one child, pgrep found {children:?}"))
     }
 
     /// Polls the recording until `done` accepts it; fails after `LIMIT`.
@@ -302,9 +430,45 @@ fn tui_sigterm_restores_the_terminal() {
 fn tui_quit_key_restores_the_terminal_and_exits_0() {
     let mut tui = Tui::start();
     tui.wait_for_first_frame();
-    tui.keyboard.write_all(b"q").expect("typing into the TUI");
+    tui.type_keys(b"q");
 
     let status = wait(&mut tui.child);
     assert_eq!(status.code(), Some(0), "status: {status:?}");
     tui.assert_terminal_restored();
+}
+
+/// Closing the terminal window, or losing the connection to it, used to leave
+/// macpow behind with one core at 100 %: crossterm's event reader never returns
+/// once the terminal reads as end of file. Both with the SIGHUP that a
+/// controlling terminal sends on its way out and without it.
+#[test]
+fn tui_exits_when_its_terminal_is_closed() {
+    for attach in [Attach::Stdio, Attach::SessionLeader] {
+        let mut tui = Tui::start_as(attach);
+        tui.wait_for_first_frame();
+        tui.close_terminal();
+
+        let status = wait(&mut tui.child);
+        // 0 when the wait for input finds the terminal gone, 1 when a frame
+        // that was being drawn at that moment fails to reach it first. Not a
+        // panic (101): there is no terminal left to report anything to.
+        assert!(
+            matches!(status.code(), Some(0 | 1)),
+            "{attach:?}: {status:?}"
+        );
+    }
+}
+
+/// The other way to lose a terminal: the shell dies (`kill -9`, a crash) while
+/// the terminal emulator lives on. The kernel then takes the terminal away
+/// from whatever the shell was running, and macpow used to spin on that too.
+#[test]
+fn tui_exits_when_its_shell_is_killed() {
+    let mut tui = Tui::start_as(Attach::UnderShell);
+    tui.wait_for_first_frame();
+    let macpow = tui.pid_under_shell();
+    tui.child.kill().expect("killing the shell");
+    wait(&mut tui.child);
+
+    wait_until_gone(macpow);
 }

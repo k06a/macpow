@@ -6,6 +6,7 @@ use macpow::types::Metrics;
 use anyhow::Result;
 use app::App;
 use clap::Parser;
+use crossterm::cursor::Show;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -132,7 +133,12 @@ fn write_json_line(out: &mut impl Write, m: &Metrics) -> io::Result<()> {
     out.flush()
 }
 
+/// Gives the terminal back to the shell. Every step is tried and none of them
+/// reports a failure: the terminal may be gone, and then there is nobody to
+/// report to.
 fn restore_terminal() {
+    // ratatui hides the cursor while it draws.
+    let _ = stdout().execute(Show);
     let _ = stdout().execute(DisableMouseCapture);
     let _ = disable_raw_mode();
     let _ = stdout().execute(LeaveAlternateScreen);
@@ -181,13 +187,15 @@ fn install_panic_hook() {
     }));
 }
 
-/// Set by the signal handler when the process is asked to stop. The TUI loop
-/// polls it and leaves through its normal exit, which restores the terminal.
+/// Set when the process is asked to stop: by the signal handler, or by the TUI
+/// loop itself when its terminal goes away. The loop polls it and leaves
+/// through its normal exit, which restores the terminal.
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 
-/// How long the TUI waits for input before it looks at `TERMINATE` again.
-/// crossterm restarts its poll when a signal interrupts it, so the signal by
-/// itself does not end the wait.
+/// How long the TUI waits for input before it looks at `TERMINATE` again. A
+/// signal ends the wait only if it arrives while the wait is in progress: one
+/// that arrives just before it starts would go unnoticed for the whole wait,
+/// and crossterm restarts its own poll when a signal interrupts it.
 const SIGNAL_CHECK: Duration = Duration::from_millis(100);
 
 extern "C" fn request_terminate(_signal: libc::c_int) {
@@ -207,20 +215,125 @@ fn install_terminate_handlers() {
     }
 }
 
-/// Waits for terminal input until `deadline`. Returns `None` when the deadline
-/// passes or a termination signal arrives first.
-fn next_event(deadline: Instant) -> io::Result<Option<Event>> {
+/// What the terminal had for the TUI at the end of a wait.
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalInput {
+    /// There are bytes to read.
+    Ready,
+    /// Nothing to read: the timeout passed, or a signal cut the wait short.
+    Quiet,
+    /// The terminal is gone: nothing will ever be read from it again.
+    Gone,
+}
+
+/// Waits up to `timeout` for input on the terminal open as `fd`.
+///
+/// The TUI does this wait itself and only hands crossterm a terminal that is
+/// still there. crossterm 0.29 does not survive one that goes away: reading it
+/// returns end of file from then on, and the read loop of crossterm's event
+/// source (`UnixInternalEventSource::try_read`) leaves only with an event or
+/// with "would block". It never returns, so `event::poll` outlives its timeout,
+/// `TERMINATE` is never looked at again, and the orphaned process keeps one
+/// core busy until it is killed.
+///
+/// A terminal goes away in two ways, and poll(2) reports both (measured on
+/// macOS 27):
+///
+/// * its window is closed or the connection drops (the pty master closes):
+///   `POLLHUP`;
+/// * the shell dies while the terminal emulator lives on (the kernel revokes
+///   the terminal of a session that lost its leader): `POLLNVAL`.
+fn wait_for_terminal(fd: libc::c_int, timeout: Duration) -> io::Result<TerminalInput> {
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Rounded up: a wait that ends before its deadline is repeated with 0 ms
+    // and spins until the deadline arrives.
+    let timeout_ms = timeout.as_nanos().div_ceil(1_000_000);
+    let mut timeout_ms = libc::c_int::try_from(timeout_ms).unwrap_or(libc::c_int::MAX);
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        // Polled at least once even when the deadline has already passed, so
-        // that slow frames cannot starve the keyboard.
-        if event::poll(left.min(SIGNAL_CHECK))? {
+        // SAFETY: `poll_fd` is one valid `pollfd`, and 1 is the count passed.
+        if unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) } >= 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        // A signal cut the wait short. The waiting is over, the caller has a
+        // flag to look at, but the answer must still come from the terminal:
+        // the SIGHUP of a terminal that goes away arrives before poll reports
+        // it gone, and "nothing to read" would send the caller to crossterm.
+        timeout_ms = 0;
+    }
+    if poll_fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Ok(TerminalInput::Gone);
+    }
+    Ok(if poll_fd.revents & libc::POLLIN != 0 {
+        TerminalInput::Ready
+    } else {
+        TerminalInput::Quiet
+    })
+}
+
+/// The descriptor crossterm reads the keyboard from, if the TUI can watch it:
+/// stdin, when it is a terminal that poll(2) can wait on.
+///
+/// crossterm reads stdin only when it is a terminal and opens the controlling
+/// terminal itself otherwise, and poll(2) reports `/dev/tty` (`macpow
+/// </dev/tty`) as invalid from the start. In both cases there is nothing to
+/// watch and the waiting stays with crossterm, which on macOS fails to set up
+/// its reader for either: the TUI then ends at once with that error.
+fn watched_keyboard() -> Option<libc::c_int> {
+    // SAFETY: isatty only inspects the descriptor.
+    if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        return None;
+    }
+    match wait_for_terminal(libc::STDIN_FILENO, Duration::ZERO) {
+        Ok(TerminalInput::Ready | TerminalInput::Quiet) => Some(libc::STDIN_FILENO),
+        Ok(TerminalInput::Gone) | Err(_) => None,
+    }
+}
+
+/// Waits for terminal input until `deadline`. Returns `None` when the deadline
+/// passes first, a termination signal arrives or the terminal goes away;
+/// `TERMINATE` is set in the last two cases.
+///
+/// `keyboard` is what [`watched_keyboard`] found when the TUI started. Asking
+/// again here would be asking a terminal that may be gone by now, and one that
+/// is gone no longer counts as a terminal.
+fn next_event(deadline: Instant, keyboard: Option<libc::c_int>) -> io::Result<Option<Event>> {
+    // Not waited for the first time round: crossterm may hold events it has
+    // already parsed, and the keyboard is looked at once even when the
+    // deadline has passed, so that slow frames cannot starve it.
+    let mut wait = Duration::ZERO;
+    loop {
+        let crossterm_wait = match keyboard {
+            Some(fd) => {
+                if wait_for_terminal(fd, wait)? == TerminalInput::Gone {
+                    // Nobody is left to tell us to stop.
+                    TERMINATE.store(true, Ordering::Relaxed);
+                }
+                // Checked before crossterm is asked, not only after: the
+                // signal that set it may be the SIGHUP of a terminal on its
+                // way out, which crossterm must not be given to read.
+                if TERMINATE.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                Duration::ZERO
+            }
+            None => wait,
+        };
+        if event::poll(crossterm_wait)? {
             return event::read().map(Some);
         }
-        // `left <= SIGNAL_CHECK` means the whole remainder has been waited out.
-        if left <= SIGNAL_CHECK || TERMINATE.load(Ordering::Relaxed) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || TERMINATE.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        wait = left.min(SIGNAL_CHECK);
     }
 }
 
@@ -234,12 +347,17 @@ fn run_tui(interval_ms: u64) -> Result<()> {
     let _tui_mode = TuiMode::enter()?;
     install_panic_hook();
 
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    // Never dropped on purpose. All its `Drop` does is show the cursor again,
+    // which `restore_terminal` does as well, and it reports a failure with
+    // `eprintln!`: that panics when stderr is a terminal that has gone away,
+    // and the TUI would end with a panic instead of ending quietly.
+    let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(stdout()))?);
     let mut app = App::new(interval_ms);
     // Show the still empty screen before starting the sampler: its start-up
     // reads take several hundred milliseconds.
     terminal.draw(|f| app.draw(f))?;
     let sampler = start_sampler(interval_ms, App::SAMPLER_OPTIONS);
+    let keyboard = watched_keyboard();
     let mut last_update = Instant::now();
 
     while !TERMINATE.load(Ordering::Relaxed) {
@@ -250,7 +368,7 @@ fn run_tui(interval_ms: u64) -> Result<()> {
         }
         terminal.draw(|f| app.draw(f))?;
         // Wait for input only until the next frame is due.
-        match next_event(last_update + refresh)? {
+        match next_event(last_update + refresh, keyboard)? {
             Some(Event::Key(key)) if key.kind == KeyEventKind::Press && app.handle_key(key) => {
                 break;
             }
@@ -289,6 +407,8 @@ fn run_dump_smc() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     /// A writer whose reader has gone away.
     struct ClosedPipe;
@@ -299,6 +419,73 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// A pseudo-terminal: the terminal emulator's end, then the end a program
+    /// reads its keyboard from.
+    fn pseudo_terminal() -> (OwnedFd, OwnedFd) {
+        let (mut emulator, mut keyboard) = (0, 0);
+        // SAFETY: openpty(3) stores two new descriptors in the out-parameters
+        // and accepts null for the name, the termios and the window size.
+        let rc = unsafe {
+            libc::openpty(
+                &mut emulator,
+                &mut keyboard,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        // SAFETY: both descriptors were just created and have no other owner.
+        unsafe {
+            (
+                OwnedFd::from_raw_fd(emulator),
+                OwnedFd::from_raw_fd(keyboard),
+            )
+        }
+    }
+
+    fn terminal_input(keyboard: &OwnedFd, timeout: Duration) -> TerminalInput {
+        wait_for_terminal(keyboard.as_raw_fd(), timeout).unwrap()
+    }
+
+    #[test]
+    fn terminal_wait_tells_input_from_silence() {
+        let (emulator, keyboard) = pseudo_terminal();
+        assert_eq!(
+            terminal_input(&keyboard, Duration::ZERO),
+            TerminalInput::Quiet
+        );
+
+        // A whole line: a terminal that is not in raw mode hands over nothing less.
+        File::from(emulator.try_clone().unwrap())
+            .write_all(b"q\n")
+            .unwrap();
+        assert_eq!(
+            terminal_input(&keyboard, Duration::from_secs(60)),
+            TerminalInput::Ready
+        );
+    }
+
+    #[test]
+    fn terminal_wait_does_not_end_before_its_timeout() {
+        let (_emulator, keyboard) = pseudo_terminal();
+        // 1.5 ms cut down to poll's whole milliseconds would be a wait of 1 ms.
+        let timeout = Duration::from_micros(1500);
+        let started = Instant::now();
+        assert_eq!(terminal_input(&keyboard, timeout), TerminalInput::Quiet);
+        assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn terminal_wait_reports_a_closed_terminal_as_gone() {
+        let (emulator, keyboard) = pseudo_terminal();
+        drop(emulator);
+        // At once, whatever the timeout, and every time it is asked.
+        for timeout in [Duration::ZERO, Duration::from_secs(60)] {
+            assert_eq!(terminal_input(&keyboard, timeout), TerminalInput::Gone);
         }
     }
 
