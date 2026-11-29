@@ -79,7 +79,6 @@ cargo build --release      # rustup first installs the Rust release pinned in ru
 ### Homebrew
 
 ```bash
-brew tap k06a/tap
 brew install macpow
 ```
 
