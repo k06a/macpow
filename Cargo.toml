@@ -76,11 +76,18 @@ criterion = { version = "0.5", default-features = false, features = ["cargo_benc
 name = "data_sources"
 harness = false
 
-# Every line here buys download and on-disk size, not speed: 20 s of `macpow --json` costs
-# the same CPU time before and after, because that time goes to system calls. Measured on
-# 0.1.20 with rustc 1.100.1 the binary shrinks from 2,562,960 to 1,570,336 bytes, and a
-# release build on an M5 Max takes about 45 s instead of 20 s.
+# Every line here buys download and on-disk size. `strip`, `lto` and `codegen-units` cost
+# no speed: 20 s of `macpow --json` takes the same CPU time with and without them, because
+# that time goes to system calls. Measured on 0.1.20 with rustc 1.100.1 they shrink the
+# binary from 2,562,960 to 1,570,336 bytes.
+#
+# `opt-level = "z"` is the one trade. Measured on 0.1.22 with rustc 1.100.0 it takes the
+# binary from 1,571,280 to 1,129,056 bytes for 1.5-3 % more CPU time: over 60 s side by
+# side the TUI used 5.91-5.96 s against 5.74-5.84 s, and `--json` 7.15 s against 7.05 s.
+# ("s" costs no CPU time and stops at 1,373,424 bytes.) A clean release build on an M5 Max
+# takes about 14 s.
 [profile.release]
+opt-level = "z"   # -442 KB: optimise for size, not speed (see the CPU cost above)
 strip = true      # -531 KB: no symbol table (panic messages keep their file:line)
 lto = true        # -379 KB: inlining and dead-code removal across crates
 codegen-units = 1 # -83 KB: LLVM optimises the whole program as one unit
