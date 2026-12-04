@@ -20,6 +20,14 @@ pub struct Metrics {
     pub bluetooth_power_w: f32,
     pub power_assertions: Vec<PowerAssertion>,
     pub top_processes: Vec<ProcessPower>,
+    /// Union of top processes by cumulative energy, current power, and memory
+    /// footprint for TUI slice switching without altering the `--json` contract.
+    #[serde(skip)]
+    pub process_candidates: Vec<ProcessPower>,
+    /// Count of processes whose `proc_pid_rusage` returned `EPERM` (other UIDs
+    /// when running without root).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub unreadable_process_count: u32,
     pub all_procs_power_w: f32,
     pub all_procs_energy_mj: f64,
     pub fans: Vec<FanInfo>,
@@ -44,6 +52,67 @@ pub struct Metrics {
     /// of the `pcpu_cluster` cores. Logical CPU order is chip-specific; empty
     /// when the device tree couldn't be read.
     pub cpu_high_tier: Vec<bool>,
+    /// Monotonic cumulative energy (Wh) and I/O byte counters integrated at the
+    /// native sampling rate of each hardware source so stretching UI refresh
+    /// never drops or aliases samples.
+    #[serde(skip)]
+    pub cumulative: CumulativeTotals,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CumulativeTotals {
+    pub ecpu_wh: f64,
+    pub pcpu_wh: f64,
+    pub cpu_wh: f64,
+    pub ecpu_cores_wh: Vec<f64>,
+    pub pcpu_cores_wh: Vec<f64>,
+    pub gpu_wh: f64,
+    pub ane_wh: f64,
+    pub ane_parts_wh: Vec<f64>,
+    pub dram_wh: f64,
+    pub gpu_sram_wh: f64,
+    pub isp_wh: f64,
+    pub display_soc_wh: f64,
+    pub display_ext_wh: f64,
+    pub pcie_wh: f64,
+    pub media_wh: f64,
+    pub fabric_wh: f64,
+    pub ssd_wh: f64,
+    pub display_est_wh: f64,
+    pub backlight_wh: f64,
+    pub keyboard_wh: f64,
+    pub audio_wh: f64,
+    pub fans_wh: f64,
+    pub per_fan_wh: Vec<f64>,
+    pub wifi_smc_wh: f64,
+    pub wifi_est_wh: f64,
+    pub usb_smc_wh: f64,
+    pub bluetooth_wh: f64,
+    pub sys_wh: f64,
+    /// Net signed battery energy in Wh: positive = drained from battery,
+    /// negative = charged into battery.
+    pub battery_net_wh: f64,
+    pub battery_drained_wh: f64,
+    pub battery_charged_wh: f64,
+    pub adapter_smc_wh: f64,
+    pub net_down_bytes: u64,
+    pub net_up_bytes: u64,
+    pub eth_down_bytes: u64,
+    pub eth_up_bytes: u64,
+    pub wifi_down_bytes: u64,
+    pub wifi_up_bytes: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+    /// Cumulative Wh per USB device keyed by `location_id`.
+    pub usb_device_wh: std::collections::HashMap<u32, f64>,
+    /// Data rates `(read_bps, write_bps)` per USB device keyed by `location_id`.
+    pub usb_device_rates: std::collections::HashMap<u32, (f64, f64)>,
+    /// Cumulative Wh per unidentified sourcing USB port keyed by `port_index`.
+    pub usb_port_wh: std::collections::HashMap<u32, f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -354,4 +423,14 @@ pub struct ProcessPower {
     pub phys_mem_bytes: u64,
     pub net_rx_bytes: u64,
     pub net_tx_bytes: u64,
+    #[serde(skip)]
+    pub start_abstime: u64,
+    #[serde(skip)]
+    pub disk_read_bps: f64,
+    #[serde(skip)]
+    pub disk_write_bps: f64,
+    #[serde(skip)]
+    pub net_rx_bps: f64,
+    #[serde(skip)]
+    pub net_tx_bps: f64,
 }

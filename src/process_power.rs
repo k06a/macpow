@@ -146,6 +146,8 @@ pub struct ProcessSample {
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
     pub phys_mem_bytes: u64,
+    /// Kernel start timestamp (`ri_proc_start_abstime`), 0 when synthetic.
+    pub start_abstime: u64,
 }
 
 /// Counters of every readable process, by pid.
@@ -153,41 +155,83 @@ pub type ProcessScan = HashMap<i32, ProcessSample>;
 
 const MAX_PIDS: usize = 4096;
 
+/// Stateful scanner that caches `(start_abstime, ri_uuid) -> process_name`
+/// across ticks so `proc_name(pid)` is only called when a new process appears
+/// or executes a new binary, eliminating ~2,000 syscalls/s at 250 ms polling.
+/// Also counts PIDs hidden by `EPERM` (other users' / system processes).
+#[derive(Default)]
+pub struct ProcessScanner {
+    name_cache: HashMap<i32, (u64, [u8; 16], String)>,
+}
+
+impl ProcessScanner {
+    /// Scans all processes, returning `(readable_scan, unreadable_eperm_count)`.
+    pub fn scan(&mut self) -> (ProcessScan, u32) {
+        let flavor = rusage_flavor();
+        let mut pids = [0i32; MAX_PIDS];
+        // SAFETY: the buffer is writable for the byte size we pass; the call
+        // returns how many pids it stored there.
+        let stored = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids) as c_int,
+            )
+        };
+        let stored = usize::try_from(stored).unwrap_or(0).min(pids.len());
+
+        let mut scan = ProcessScan::with_capacity(stored);
+        let mut unreadable = 0u32;
+        for &pid in &pids[..stored] {
+            if pid <= 0 {
+                continue;
+            }
+            let Some(info) = read_rusage(pid, flavor) else {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                    unreadable += 1;
+                }
+                continue;
+            };
+            let identity_valid = info.ri_proc_start_abstime != 0 || info.ri_uuid != [0; 16];
+            let name = match self.name_cache.get(&pid) {
+                Some((start, uuid, cached))
+                    if identity_valid
+                        && *start == info.ri_proc_start_abstime
+                        && *uuid == info.ri_uuid =>
+                {
+                    cached.clone()
+                }
+                _ => {
+                    let fresh = process_name(pid);
+                    if identity_valid {
+                        self.name_cache.insert(
+                            pid,
+                            (info.ri_proc_start_abstime, info.ri_uuid, fresh.clone()),
+                        );
+                    }
+                    fresh
+                }
+            };
+            scan.insert(
+                pid,
+                ProcessSample {
+                    name,
+                    energy_nj: info.energy_nj(flavor),
+                    disk_read_bytes: info.ri_diskio_bytesread,
+                    disk_write_bytes: info.ri_diskio_byteswritten,
+                    phys_mem_bytes: info.ri_phys_footprint,
+                    start_abstime: info.ri_proc_start_abstime,
+                },
+            );
+        }
+        self.name_cache.retain(|pid, _| scan.contains_key(pid));
+        (scan, unreadable)
+    }
+}
+
 /// Scans all processes. Without root only the current user's processes are
 /// readable; the rest are left out.
 pub fn read_all_process_energy() -> ProcessScan {
-    let flavor = rusage_flavor();
-    let mut pids = [0i32; MAX_PIDS];
-    // SAFETY: the buffer is writable for the byte size we pass; the call
-    // returns how many pids it stored there.
-    let stored = unsafe {
-        libc::proc_listallpids(
-            pids.as_mut_ptr().cast(),
-            std::mem::size_of_val(&pids) as c_int,
-        )
-    };
-    let stored = usize::try_from(stored).unwrap_or(0).min(pids.len());
-
-    let mut scan = ProcessScan::with_capacity(stored);
-    for &pid in &pids[..stored] {
-        if pid <= 0 {
-            continue;
-        }
-        let Some(info) = read_rusage(pid, flavor) else {
-            continue;
-        };
-        scan.insert(
-            pid,
-            ProcessSample {
-                name: process_name(pid),
-                energy_nj: info.energy_nj(flavor),
-                disk_read_bytes: info.ri_diskio_bytesread,
-                disk_write_bytes: info.ri_diskio_byteswritten,
-                phys_mem_bytes: info.ri_phys_footprint,
-            },
-        );
-    }
-    scan
+    ProcessScanner::default().scan().0
 }
 
 // ── Accounting ───────────────────────────────────────────────────────────────
@@ -242,6 +286,7 @@ impl EnergyWindow {
 /// What the tracker remembers about one process.
 struct Tracked {
     name: String,
+    start_abstime: u64,
     /// Last kernel counter value, to form the next delta.
     energy_nj: u64,
     /// Energy used since the tracker first saw the process.
@@ -250,6 +295,8 @@ struct Tracked {
     last_seen: Instant,
     disk_read_bytes: u64,
     disk_write_bytes: u64,
+    disk_prev: (u64, u64, Instant),
+    disk_rates: (f64, f64),
     phys_mem_bytes: u64,
 }
 
@@ -261,13 +308,39 @@ impl Tracked {
         window.push(now, 0);
         Self {
             name: sample.name.clone(),
+            start_abstime: sample.start_abstime,
             energy_nj: sample.energy_nj,
             session_nj: 0,
             window,
             last_seen: now,
             disk_read_bytes: sample.disk_read_bytes,
             disk_write_bytes: sample.disk_write_bytes,
+            disk_prev: (sample.disk_read_bytes, sample.disk_write_bytes, now),
+            disk_rates: (0.0, 0.0),
             phys_mem_bytes: sample.phys_mem_bytes,
+        }
+    }
+
+    fn to_process_power(&self, pid: i32, alive: bool) -> ProcessPower {
+        ProcessPower {
+            pid,
+            name: self.name.clone(),
+            // An exited process draws nothing. Its window describes
+            // the past and would otherwise repeat its last power for
+            // as long as the process stays listed.
+            power_w: if alive { self.window.power_w() } else { 0.0 },
+            energy_mj: self.session_nj as f64 / 1e6,
+            alive,
+            disk_read_bytes: self.disk_read_bytes,
+            disk_write_bytes: self.disk_write_bytes,
+            phys_mem_bytes: self.phys_mem_bytes,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            start_abstime: self.start_abstime,
+            disk_read_bps: if alive { self.disk_rates.0 } else { 0.0 },
+            disk_write_bps: if alive { self.disk_rates.1 } else { 0.0 },
+            net_rx_bps: 0.0,
+            net_tx_bps: 0.0,
         }
     }
 }
@@ -278,6 +351,9 @@ pub struct ProcessReport {
     /// Top processes by session energy, highest first. Network counters are
     /// left at zero; the tracker does not know them.
     pub processes: Vec<ProcessPower>,
+    /// Union of top processes by session energy, current power, and memory
+    /// footprint so alternate UI slices never miss a newly active process.
+    pub candidates: Vec<ProcessPower>,
     /// Power of all tracked processes together: their energy over the last
     /// [`POWER_WINDOW`] divided by that whole window. A process's own power is
     /// divided only by the part of the window it has been seen in, so for one
@@ -310,10 +386,15 @@ impl ProcessTracker {
                     continue;
                 }
             };
-            // A different name or a counter that went backwards means the pid
-            // now belongs to another process: start over instead of billing
-            // the newcomer for the difference between two unrelated counters.
-            if tracked.name != sample.name || sample.energy_nj < tracked.energy_nj {
+            // A different start_abstime, a different name or a counter that
+            // went backwards means the pid now belongs to another process:
+            // start over instead of billing the newcomer for the difference
+            // between two unrelated counters.
+            let start_changed = sample.start_abstime != 0
+                && tracked.start_abstime != 0
+                && sample.start_abstime != tracked.start_abstime;
+            if start_changed || tracked.name != sample.name || sample.energy_nj < tracked.energy_nj
+            {
                 *tracked = Tracked::new(sample, now);
                 continue;
             }
@@ -322,6 +403,21 @@ impl ProcessTracker {
             tracked.session_nj += delta_nj;
             tracked.window.push(now, tracked.session_nj);
             tracked.last_seen = now;
+
+            let cur_disk = (sample.disk_read_bytes, sample.disk_write_bytes);
+            let (pr, pw, prev_t) = tracked.disk_prev;
+            let elapsed = now.duration_since(prev_t).as_secs_f64();
+            if cur_disk != (pr, pw) {
+                let dt_s = elapsed.max(0.01);
+                tracked.disk_rates = (
+                    sample.disk_read_bytes.saturating_sub(pr) as f64 / dt_s,
+                    sample.disk_write_bytes.saturating_sub(pw) as f64 / dt_s,
+                );
+                tracked.disk_prev = (sample.disk_read_bytes, sample.disk_write_bytes, now);
+            } else if elapsed > 2.0 {
+                tracked.disk_rates = (0.0, 0.0);
+            }
+
             tracked.disk_read_bytes = sample.disk_read_bytes;
             tracked.disk_write_bytes = sample.disk_write_bytes;
             tracked.phys_mem_bytes = sample.phys_mem_bytes;
@@ -339,32 +435,51 @@ impl ProcessTracker {
             .collect();
         // Ties broken by pid so the order does not depend on hash order.
         top.sort_unstable_by(|a, b| b.1.session_nj.cmp(&a.1.session_nj).then(a.0.cmp(&b.0)));
+
+        let mut candidate_pids: std::collections::HashSet<i32> =
+            top.iter().take(MAX_REPORTED).map(|(pid, _)| *pid).collect();
+
+        // Also include top active processes by current power and by physical memory
+        // so switching slices in the UI immediately surfaces new heavy processes.
+        let mut by_power: Vec<(i32, f32)> = self
+            .known
+            .iter()
+            .filter(|(pid, _)| scan.contains_key(pid))
+            .map(|(&pid, tr)| (pid, tr.window.power_w()))
+            .filter(|(_, w)| *w > 0.0)
+            .collect();
+        by_power.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        candidate_pids.extend(by_power.into_iter().take(MAX_REPORTED).map(|(pid, _)| pid));
+
+        let mut by_mem: Vec<(i32, u64)> = self
+            .known
+            .iter()
+            .filter(|(pid, tr)| scan.contains_key(pid) && tr.phys_mem_bytes > 0)
+            .map(|(&pid, tr)| (pid, tr.phys_mem_bytes))
+            .collect();
+        by_mem.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        candidate_pids.extend(by_mem.into_iter().take(MAX_REPORTED).map(|(pid, _)| pid));
+
         top.truncate(MAX_REPORTED);
 
-        let processes = top
+        let processes: Vec<ProcessPower> = top
             .into_iter()
-            .map(|(pid, tracked)| {
-                let alive = scan.contains_key(&pid);
-                ProcessPower {
-                    pid,
-                    name: tracked.name.clone(),
-                    // An exited process draws nothing. Its window describes
-                    // the past and would otherwise repeat its last power for
-                    // as long as the process stays listed.
-                    power_w: if alive { tracked.window.power_w() } else { 0.0 },
-                    energy_mj: tracked.session_nj as f64 / 1e6,
-                    alive,
-                    disk_read_bytes: tracked.disk_read_bytes,
-                    disk_write_bytes: tracked.disk_write_bytes,
-                    phys_mem_bytes: tracked.phys_mem_bytes,
-                    net_rx_bytes: 0,
-                    net_tx_bytes: 0,
-                }
+            .map(|(pid, tracked)| tracked.to_process_power(pid, scan.contains_key(&pid)))
+            .collect();
+
+        let mut candidates: Vec<ProcessPower> = candidate_pids
+            .into_iter()
+            .filter_map(|pid| {
+                let tr = self.known.get(&pid)?;
+                Some(tr.to_process_power(pid, scan.contains_key(&pid)))
             })
             .collect();
+        candidates
+            .sort_unstable_by(|a, b| b.energy_mj.total_cmp(&a.energy_mj).then(a.pid.cmp(&b.pid)));
 
         ProcessReport {
             processes,
+            candidates,
             total_power_w: self.window.power_w(),
             total_energy_mj: self.session_nj as f64 / 1e6,
         }

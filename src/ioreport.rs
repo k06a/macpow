@@ -2179,6 +2179,13 @@ pub struct Sample {
     ts: Instant,
 }
 
+impl Sample {
+    /// Wall-clock seconds elapsed between `earlier` and `self`.
+    pub fn duration_since_secs(&self, earlier: &Self) -> f64 {
+        self.ts.saturating_duration_since(earlier.ts).as_secs_f64()
+    }
+}
+
 unsafe impl Send for Sample {}
 
 impl Drop for Sample {

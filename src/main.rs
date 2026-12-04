@@ -1,4 +1,5 @@
 mod app;
+mod ui;
 
 use macpow::metrics::{Sampler, SamplerOptions};
 use macpow::types::Metrics;
@@ -87,9 +88,9 @@ fn main() -> Result<()> {
 // use one, so it always shows the newest published state, never a queued one:
 //
 // - `--json` prints one snapshot every `--interval`;
-// - the TUI takes one snapshot per refresh. The refresh interval starts at
-//   `--interval`; the `l` key stretches it to 2x, 4x and 8x. That only slows
-//   the screen down, the sources keep sampling every `--interval`.
+// - the TUI ingests one snapshot every `--interval` (keeping SMA and sparkline
+//   history at uniform sampling cadence) and redraws the screen every refresh
+//   interval (`i` stretches redraws to 2x, 4x and 8x) or on user input.
 
 /// Starts the sampler threads; they run until the process exits.
 ///
@@ -358,21 +359,33 @@ fn run_tui(interval_ms: u64) -> Result<()> {
     terminal.draw(|f| app.draw(f))?;
     let sampler = start_sampler(interval_ms, App::SAMPLER_OPTIONS);
     let keyboard = watched_keyboard();
-    let mut last_update = Instant::now();
+    let sample_period = Duration::from_millis(interval_ms);
+    // Quick initial snapshot shortly after startup so sources that read
+    // immediately (Battery, SMC, Display, Keyboard, Memory, WiFi) appear
+    // without waiting a full `--interval`.
+    let mut next_sample = Instant::now() + Duration::from_millis(50).min(sample_period);
+    let mut next_draw = next_sample;
 
     while !TERMINATE.load(Ordering::Relaxed) {
-        let refresh = app.refresh_interval();
-        if last_update.elapsed() >= refresh {
-            app.update(sampler.snapshot());
-            last_update = Instant::now();
+        let now = Instant::now();
+        if now >= next_sample {
+            app.ingest(sampler.snapshot());
+            next_sample = now + sample_period;
         }
-        terminal.draw(|f| app.draw(f))?;
-        // Wait for input only until the next frame is due.
-        match next_event(last_update + refresh, keyboard)? {
+        if now >= next_draw {
+            app.mark_dirty();
+            next_draw = now + app.refresh_interval();
+        }
+        if app.take_dirty() {
+            terminal.draw(|f| app.draw(f))?;
+        }
+        let deadline = next_sample.min(next_draw);
+        match next_event(deadline, keyboard)? {
             Some(Event::Key(key)) if key.kind == KeyEventKind::Press && app.handle_key(key) => {
                 break;
             }
             Some(Event::Mouse(mouse)) => app.handle_mouse(mouse),
+            Some(Event::Resize(_, _)) => app.mark_dirty(),
             _ => {}
         }
     }

@@ -123,6 +123,9 @@ fn compute_usb_parents(devices: &mut [UsbDevice]) {
 
 /// Walk child tree of a USB device to find IOBlockStorageDriver Statistics.
 unsafe fn find_storage_stats(entry: u32) -> (u64, u64) {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+
     const KIO_REGISTRY_ITERATE_RECURSIVELY: u32 = 1;
     let mut child_iter: u32 = 0;
     let plane = b"IOService\0".as_ptr() as *const i8;
@@ -135,27 +138,29 @@ unsafe fn find_storage_stats(entry: u32) -> (u64, u64) {
     {
         return (0, 0);
     }
+    let stats_key = CFString::new("Statistics");
     let mut result = (0u64, 0u64);
     loop {
         let child = IOIteratorNext(child_iter);
         if child == 0 {
             break;
         }
-        let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
-        if IORegistryEntryCreateCFProperties(child, &mut props, std::ptr::null(), 0) == 0
-            && !props.is_null()
-        {
-            let dict = props as CFDictionaryRef;
-            let stats = cf_utils::cfdict_get(dict, "Statistics");
-            if !stats.is_null() {
-                let stats_dict = stats as CFDictionaryRef;
-                let br = cf_utils::cfdict_get_i64(stats_dict, "Bytes (Read)").unwrap_or(0) as u64;
-                let bw = cf_utils::cfdict_get_i64(stats_dict, "Bytes (Write)").unwrap_or(0) as u64;
-                if br > 0 || bw > 0 {
-                    result = (br, bw);
-                }
+        // Fetch only the "Statistics" property instead of copying every
+        // property dictionary of every child node in the USB subtree.
+        let stats = IORegistryEntryCreateCFProperty(
+            child,
+            stats_key.as_concrete_TypeRef(),
+            std::ptr::null(),
+            0,
+        );
+        if !stats.is_null() {
+            let stats_dict = stats as CFDictionaryRef;
+            let br = cf_utils::cfdict_get_i64(stats_dict, "Bytes (Read)").unwrap_or(0) as u64;
+            let bw = cf_utils::cfdict_get_i64(stats_dict, "Bytes (Write)").unwrap_or(0) as u64;
+            cf_utils::cf_release(stats);
+            if br > 0 || bw > 0 {
+                result = (br, bw);
             }
-            cf_utils::cf_release(props as _);
         }
         IOObjectRelease(child);
         if result.0 > 0 || result.1 > 0 {
@@ -170,6 +175,84 @@ unsafe fn find_storage_stats(entry: u32) -> (u64, u64) {
 
 pub fn list_power_assertions() -> Vec<PowerAssertion> {
     unsafe { list_assertions_inner().unwrap_or_default() }
+}
+
+/// Fast path for front ends (like the TUI) that only need `(device_active, playing)`
+/// for audio power estimation without allocating `PowerAssertion` structs/strings
+/// for every process assertion on the system.
+pub fn read_audio_assertion_flags() -> (bool, bool) {
+    unsafe {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+
+        let mut dict: CFDictionaryRef = std::ptr::null();
+        let kr = IOPMCopyAssertionsByProcess(&mut dict);
+        if kr != 0 || dict.is_null() {
+            return (false, false);
+        }
+        let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
+        if count == 0 {
+            cf_utils::cf_release(dict as _);
+            return (false, false);
+        }
+
+        let mut vals = vec![std::ptr::null(); count as usize];
+        core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
+            dict,
+            std::ptr::null_mut(),
+            vals.as_mut_ptr(),
+        );
+
+        let speaker_needle = CFString::new("BuiltInSpeakerDevice");
+        let audio_out_needle = CFString::new("audio-out");
+        let tap_needle = CFString::new("AudioTap");
+        let assert_name_key = CFString::new("AssertName");
+
+        let mut device_active = false;
+        let mut playing = false;
+
+        'outer: for val in vals {
+            let arr = val as CFArrayRef;
+            let arr_len = cf_utils::cfarray_len(arr);
+            for j in 0..arr_len {
+                let entry = cf_utils::cfarray_get(arr, j) as CFDictionaryRef;
+                if entry.is_null() {
+                    continue;
+                }
+                let raw_name = core_foundation_sys::dictionary::CFDictionaryGetValue(
+                    entry,
+                    assert_name_key.as_concrete_TypeRef() as _,
+                );
+                if raw_name.is_null()
+                    || core_foundation_sys::base::CFGetTypeID(raw_name)
+                        != core_foundation_sys::string::CFStringGetTypeID()
+                {
+                    continue;
+                }
+                let s = raw_name as core_foundation_sys::string::CFStringRef;
+                let has = |needle: &CFString| {
+                    let r = core_foundation_sys::string::CFStringFind(
+                        s,
+                        needle.as_concrete_TypeRef(),
+                        0,
+                    );
+                    r.length > 0
+                };
+                if !device_active && (has(&speaker_needle) || has(&audio_out_needle)) {
+                    device_active = true;
+                }
+                if !playing && has(&tap_needle) {
+                    playing = true;
+                }
+                if device_active && playing {
+                    break 'outer;
+                }
+            }
+        }
+
+        cf_utils::cf_release(dict as _);
+        (device_active, playing)
+    }
 }
 
 unsafe fn list_assertions_inner() -> Option<Vec<PowerAssertion>> {
@@ -506,14 +589,22 @@ pub struct WifiReader {
 }
 
 impl WifiReader {
-    /// The current Wi-Fi state.
+    /// The current Wi-Fi state, resolving SSID via `ipconfig` fallback if needed.
     pub fn read(&mut self) -> WifiInfo {
+        self.read_with_ssid(true)
+    }
+
+    /// Like [`Self::read`], optionally skipping the `ipconfig` subprocess
+    /// fallback when the caller (e.g. TUI) never displays the SSID.
+    pub fn read_with_ssid(&mut self, resolve_ssid: bool) -> WifiInfo {
         let mut info = read_wifi_corewlan();
-        self.fill_ssid(
-            &mut info,
-            std::time::Instant::now(),
-            read_wifi_ssid_ipconfig,
-        );
+        if resolve_ssid {
+            self.fill_ssid(
+                &mut info,
+                std::time::Instant::now(),
+                read_wifi_ssid_ipconfig,
+            );
+        }
         info
     }
 
@@ -804,7 +895,8 @@ mod network_tests {
 pub const BLUETOOTH_POLL_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether a reading is due at `now`; if so, the next one is scheduled a
-/// period later. This lets the source run slower than the thread that drives it.
+/// period later. Kept for unit-tested cadence scheduling.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn bluetooth_poll_due(
     next_poll: &mut std::time::Instant,
     now: std::time::Instant,

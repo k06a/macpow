@@ -30,7 +30,7 @@ struct SmcPLimitData {
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmcKeyInfoData {
     pub data_size: u32,
     pub data_type: u32,
@@ -327,16 +327,30 @@ fn temp_category(key: &str) -> &'static str {
         .map_or(TEMP_CATEGORY_OTHER, |(_, category)| category)
 }
 
-/// The discovered `(key, category)` pairs that are read on every sample.
+/// Discovered metadata of one SMC temperature sensor, cached across samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredTempKey {
+    key_fcc: u32,
+    key: String,
+    category: &'static str,
+    info: SmcKeyInfoData,
+}
+
+struct TempSensorSlot {
+    spec: DiscoveredTempKey,
+    last_celsius: Option<f32>,
+}
+
+/// The discovered temperature sensors that are read on every sample.
 ///
 /// Without `uncategorized` the sensors of no known category are left out, but
 /// only where categorized ones exist: on a Mac whose sensors are all unknown
 /// to macpow, an empty list would look like a discovery that never finished.
 fn selected_temp_keys(
-    mut keys: Vec<(String, String)>,
+    mut keys: Vec<DiscoveredTempKey>,
     uncategorized: bool,
-) -> Vec<(String, String)> {
-    let known = |(_, category): &(String, String)| category != TEMP_CATEGORY_OTHER;
+) -> Vec<DiscoveredTempKey> {
+    let known = |k: &DiscoveredTempKey| k.category != TEMP_CATEGORY_OTHER;
     if !uncategorized && keys.iter().any(known) {
         keys.retain(known);
     }
@@ -347,11 +361,10 @@ fn selected_temp_keys(
 
 pub struct SmcConnection {
     conn: u32,
-    temp_keys: Option<Vec<(String, String)>>,
+    temp_slots: Option<Vec<TempSensorSlot>>,
     /// Whether `read_temperatures` covers the sensors of no known category.
     uncategorized_temps: bool,
     key_info_cache: std::collections::HashMap<u32, SmcKeyInfoData>,
-    temp_value_cache: std::collections::HashMap<String, (String, f32)>,
 }
 
 unsafe impl Send for SmcConnection {}
@@ -376,17 +389,16 @@ impl SmcConnection {
             }
             Ok(Self {
                 conn,
-                temp_keys: None,
+                temp_slots: None,
                 uncategorized_temps: true,
                 key_info_cache: std::collections::HashMap::new(),
-                temp_value_cache: std::collections::HashMap::new(),
             })
         }
     }
 
     /// Start async temperature key discovery. Call `finish_temp_discovery`
     /// later to collect results without blocking.
-    pub fn start_temp_discovery(&self) -> std::thread::JoinHandle<Vec<(String, String)>> {
+    pub fn start_temp_discovery(&self) -> std::thread::JoinHandle<Vec<DiscoveredTempKey>> {
         // The thread enumerates over a connection of its own, so its thousands
         // of calls never delay a sample on `self`. It is an ordinary
         // `SmcConnection`: dropping it when the closure returns closes the
@@ -399,10 +411,22 @@ impl SmcConnection {
 
     pub fn finish_temp_discovery(
         &mut self,
-        handle: std::thread::JoinHandle<Vec<(String, String)>>,
+        handle: std::thread::JoinHandle<Vec<DiscoveredTempKey>>,
     ) {
         if let Ok(keys) = handle.join() {
-            self.temp_keys = Some(selected_temp_keys(keys, self.uncategorized_temps));
+            let selected = selected_temp_keys(keys, self.uncategorized_temps);
+            for k in &selected {
+                self.key_info_cache.insert(k.key_fcc, k.info);
+            }
+            self.temp_slots = Some(
+                selected
+                    .into_iter()
+                    .map(|spec| TempSensorSlot {
+                        spec,
+                        last_celsius: None,
+                    })
+                    .collect(),
+            );
         }
     }
 
@@ -558,19 +582,28 @@ impl SmcConnection {
     // ── temperatures ─────────────────────────────────────────────────────────
 
     pub fn read_temperatures(&mut self) -> Vec<TempSensor> {
-        let keys = match self.temp_keys.clone() {
-            Some(k) => k,
-            None => return Vec::new(),
+        // Take the slot vector temporarily so `self.call` can run with zero
+        // per-tick cloning of key strings or HashMap lookups.
+        let Some(mut slots) = self.temp_slots.take() else {
+            return Vec::new();
         };
-        let mut result = Vec::with_capacity(keys.len());
-        for (key_str, category) in &keys {
-            if let Ok(val) = self.read_f32(key_str) {
+        let mut result = Vec::with_capacity(slots.len());
+        for slot in &mut slots {
+            let mut input = SmcKeyData::default();
+            input.key = slot.spec.key_fcc;
+            input.data8 = SMC_CMD_READ_BYTES;
+            input.key_info = slot.spec.info;
+
+            let fresh = self.call(&input).ok().and_then(|out| {
+                let size = (slot.spec.info.data_size as usize).min(out.bytes.len());
+                decode_f32(slot.spec.info.data_type, &out.bytes[..size])
+            });
+            if let Some(val) = fresh {
                 if val > 0.0 && val < 150.0 {
-                    self.temp_value_cache
-                        .insert(key_str.clone(), (category.clone(), val));
+                    slot.last_celsius = Some(val);
                     result.push(TempSensor {
-                        key: key_str.clone(),
-                        category: category.clone(),
+                        key: slot.spec.key.clone(),
+                        category: slot.spec.category.to_string(),
                         value_celsius: val,
                         stale: false,
                     });
@@ -578,29 +611,36 @@ impl SmcConnection {
                 }
             }
             // Read failed or value out of range — use cached value if available
-            if let Some((cached_cat, cached_val)) = self.temp_value_cache.get(key_str) {
+            if let Some(cached_val) = slot.last_celsius {
                 result.push(TempSensor {
-                    key: key_str.clone(),
-                    category: cached_cat.clone(),
-                    value_celsius: *cached_val,
+                    key: slot.spec.key.clone(),
+                    category: slot.spec.category.to_string(),
+                    value_celsius: cached_val,
                     stale: true,
                 });
             }
         }
+        self.temp_slots = Some(slots);
         result
     }
 
-    fn discover_temp_keys(&mut self) -> Vec<(String, String)> {
+    fn discover_temp_keys(&mut self) -> Vec<DiscoveredTempKey> {
         let count = bounded_key_count(self.key_count());
         (0..count)
             .filter_map(|i| {
                 let key_fcc = self.key_at_index(i)?;
                 ((key_fcc >> 24) as u8 == b'T').then_some(())?;
-                let key_str = fourcc_to_str(key_fcc);
+                let key = fourcc_to_str(key_fcc);
                 let info = self.read_key_info(key_fcc).ok()?;
-                matches!(info.data_type, TYPE_FLT | TYPE_IOFT | TYPE_SP78).then_some(())?;
-                let category = temp_category(&key_str).to_string();
-                Some((key_str, category))
+                (info.data_size > 0 && matches!(info.data_type, TYPE_FLT | TYPE_IOFT | TYPE_SP78))
+                    .then_some(())?;
+                let category = temp_category(&key);
+                Some(DiscoveredTempKey {
+                    key_fcc,
+                    key,
+                    category,
+                    info,
+                })
             })
             .collect()
     }
@@ -906,9 +946,18 @@ mod tests {
         }
     }
 
-    fn discovered(keys: &[&str]) -> Vec<(String, String)> {
+    fn discovered(keys: &[&str]) -> Vec<DiscoveredTempKey> {
         keys.iter()
-            .map(|key| (key.to_string(), temp_category(key).to_string()))
+            .map(|key| DiscoveredTempKey {
+                key_fcc: fourcc(key),
+                key: (*key).to_string(),
+                category: temp_category(key),
+                info: SmcKeyInfoData {
+                    data_size: 4,
+                    data_type: TYPE_FLT,
+                    data_attributes: 0,
+                },
+            })
             .collect()
     }
 

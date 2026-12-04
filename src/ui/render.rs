@@ -1,0 +1,403 @@
+use crate::ui::format::*;
+use crate::ui::state::{ProcessSlice, SessionState};
+use crate::ui::tree::TreeRow;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use std::collections::HashSet;
+use unicode_width::UnicodeWidthStr;
+
+pub struct TreeViewport {
+    pub data_y: u16,
+    pub scroll: usize,
+    pub vis_h: usize,
+    pub tree_x: u16,
+}
+
+fn right_str(buf: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) {
+    let tw = text.width() as u16;
+    let start = if tw >= width { x } else { x + width - tw };
+    buf.set_string(start, y, text, style);
+}
+
+fn fill_char(buf: &mut Buffer, x_start: u16, x_end: u16, y: u16, ch: char, style: Style) {
+    for x in x_start..x_end {
+        if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+            cell.set_char(ch).set_style(style);
+        }
+    }
+}
+
+fn set_cell_char(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color) {
+    if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+        cell.set_char(ch).set_fg(fg);
+    }
+}
+
+pub fn scroll_offset(cursor: usize, vis_h: usize, total: usize) -> usize {
+    if cursor < vis_h / 3 {
+        0
+    } else if cursor > total.saturating_sub(vis_h * 2 / 3) {
+        total.saturating_sub(vis_h)
+    } else {
+        cursor.saturating_sub(vis_h / 3)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tree_buf(
+    f: &mut Frame,
+    area: Rect,
+    rows: &[TreeRow],
+    cursor: usize,
+    collapsed: &HashSet<&'static str>,
+    session: &SessionState,
+) -> TreeViewport {
+    let elapsed = fmt_elapsed(session.started_at.elapsed());
+    let block = Block::default().borders(Borders::ALL).title(format!(
+        " Power Tree ({}/{}) · {} ",
+        cursor + 1,
+        rows.len(),
+        elapsed
+    ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let pin_w: u16 = 2;
+    let tree_x = inner.x + pin_w;
+    if inner.width < 20 || inner.height < 3 {
+        return TreeViewport {
+            data_y: inner.y + 1,
+            scroll: 0,
+            vis_h: 0,
+            tree_x,
+        };
+    }
+
+    let buf = f.buffer_mut();
+    let hdr_y = inner.y;
+    let right = inner.right();
+    let spark_gap: u16 = if inner.width > 90 { 1 } else { 0 };
+    let spark_w = if inner.width > 90 {
+        (inner.width - 90 - 1).min(60)
+    } else {
+        0
+    };
+    let tot_x = right
+        .saturating_sub(COL_TOT)
+        .saturating_sub(spark_w)
+        .saturating_sub(spark_gap);
+    let cur_x = tot_x.saturating_sub(COL_CUR);
+    let tmp_x = cur_x.saturating_sub(COL_TEMP);
+    let frq_x = tmp_x.saturating_sub(COL_FREQ);
+    let spark_x = right.saturating_sub(spark_w);
+
+    buf.set_string(inner.x + 2, hdr_y, "Component", BOLD);
+    right_str(buf, frq_x, hdr_y, COL_FREQ, "Freq", BOLD);
+    right_str(buf, tmp_x, hdr_y, COL_TEMP, "Temp", BOLD);
+    right_str(buf, cur_x, hdr_y, COL_CUR, "Power", BOLD);
+    right_str(buf, tot_x, hdr_y, COL_TOT, "Cumulative", BOLD);
+    if spark_w > 0 {
+        right_str(buf, spark_x, hdr_y, spark_w, "History", BOLD);
+    }
+
+    let data_y = hdr_y + 1;
+    let vis_h = inner.height.saturating_sub(1) as usize;
+    let total = rows.len();
+    let scroll = scroll_offset(cursor, vis_h, total);
+
+    for (vi, row) in rows.iter().skip(scroll).take(vis_h).enumerate() {
+        let y = data_y + vi as u16;
+        let abs_idx = scroll + vi;
+
+        if row.is_sep {
+            fill_char(buf, inner.x, inner.right(), y, '─', TREE_STYLE);
+            continue;
+        }
+
+        if row.pinned {
+            buf.set_string(inner.x, y, PIN_MARKER, Style::default().fg(Color::Cyan));
+        }
+
+        buf.set_string(tree_x, y, &row.prefix, TREE_STYLE);
+
+        let label_x = tree_x + row.prefix.width() as u16;
+        let indicator = if row.has_children {
+            if row.key.is_some_and(|k| collapsed.contains(k)) {
+                "▸ "
+            } else {
+                "▾ "
+            }
+        } else {
+            ""
+        };
+
+        // Truncate label cleanly with `…` before the first occupied column on
+        // this row so `Freq` and `Temp` never chop words mid-character.
+        let right_col_x = if !row.freq.is_empty() {
+            frq_x
+        } else if !row.temp.is_empty() {
+            tmp_x
+        } else if !row.current.is_empty() {
+            cur_x
+        } else if !row.total.is_empty() {
+            tot_x
+        } else {
+            right.saturating_sub(spark_w).saturating_sub(spark_gap)
+        };
+        let max_label_w = right_col_x.saturating_sub(label_x.saturating_add(1)) as usize;
+
+        if row.has_children {
+            buf.set_string(label_x, y, indicator, TREE_STYLE);
+            let lbl_start = label_x + indicator.width() as u16;
+            let lbl_text = truncate_str(&row.label, max_label_w.saturating_sub(indicator.width()));
+            buf.set_string(lbl_start, y, &lbl_text, row.label_style);
+        } else {
+            let truncated = truncate_str(&row.label, max_label_w);
+            buf.set_string(label_x, y, &truncated, row.label_style);
+        }
+
+        if !row.freq.is_empty() {
+            right_str(buf, frq_x, y, COL_FREQ, &row.freq, DIM);
+        }
+        if !row.temp.is_empty() {
+            right_str(buf, tmp_x, y, COL_TEMP, &row.temp, DIM);
+        }
+        if !row.current.is_empty() {
+            right_str(buf, cur_x, y, COL_CUR, &row.current, row.current_style);
+        }
+        if !row.total.is_empty() {
+            right_str(buf, tot_x, y, COL_TOT, &row.total, DIM);
+        }
+
+        // Zero-allocation inline sparkline column
+        if spark_w > 0 {
+            if let Some(key) = row.key {
+                if let Some(hist) = session.history.get(key) {
+                    let w = spark_w as usize;
+                    let skip = hist.len().saturating_sub(w);
+                    let vis_len = hist.len() - skip;
+                    let vis_max = hist
+                        .iter()
+                        .skip(skip)
+                        .copied()
+                        .fold(0.0f64, f64::max)
+                        .max(1e-6);
+                    let is_data = is_data_rate_key(key);
+                    for (ci, &val) in hist.iter().skip(skip).enumerate() {
+                        let x = spark_x + (w - vis_len + ci) as u16;
+                        let level = (val / vis_max * 7.0).round() as usize;
+                        let ch = SPARK_CHARS[level.min(7)];
+                        let color = if is_data {
+                            Color::Rgb(80, 140, 255)
+                        } else {
+                            power_color(val as f32)
+                        };
+                        set_cell_char(buf, x, y, ch, color);
+                    }
+                }
+            }
+        }
+
+        if abs_idx == cursor {
+            for cx in inner.x..inner.right() {
+                if let Some(cell) = buf.cell_mut(Position::new(cx, y)) {
+                    cell.set_bg(CURSOR_BG);
+                }
+            }
+        }
+    }
+
+    TreeViewport {
+        data_y,
+        scroll,
+        vis_h,
+        tree_x,
+    }
+}
+
+pub fn draw_charts(
+    f: &mut Frame,
+    area: Rect,
+    keys: &[&'static str],
+    pinned: &[&'static str],
+    session: &SessionState,
+) {
+    if keys.is_empty() || area.height == 0 {
+        return;
+    }
+
+    let max_slots = (area.height / CHART_HEIGHT).max(1) as usize;
+    let shown_keys = &keys[..keys.len().min(max_slots)];
+
+    let constraints: Vec<Constraint> = shown_keys
+        .iter()
+        .map(|_| Constraint::Length(CHART_HEIGHT))
+        .collect();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    for (i, &key) in shown_keys.iter().enumerate() {
+        if i >= chunks.len() {
+            break;
+        }
+        let data = session.history.get(key);
+        let current = session
+            .current_by_key
+            .get(key)
+            .copied()
+            .or_else(|| data.and_then(|b| b.back().copied()))
+            .unwrap_or(0.0);
+
+        let is_pinned = pinned.contains(&key);
+        let title_style = if is_pinned {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::Reset)
+        };
+        let pin_icon = if is_pinned { " [pinned]" } else { "" };
+
+        let chart_area = chunks[i];
+        let inner = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(6), Constraint::Min(0)])
+            .split(chart_area);
+
+        let vis_w = inner[1].width.saturating_sub(2) as usize;
+        let (skip, vis_len, vis_max) = match data {
+            Some(b) => {
+                let s = b.len().saturating_sub(vis_w);
+                let mx = b.iter().skip(s).copied().fold(0.0f64, f64::max);
+                (s, b.len() - s, mx)
+            }
+            None => (0, 0, 0.0),
+        };
+        let scale_max = nice_scale(vis_max);
+        let is_data = is_data_rate_key(key);
+
+        let scale_h = inner[0].height;
+        let fmt_axis = |v: f64| -> String {
+            if is_data {
+                human_rate(v)
+            } else {
+                fmt_axis_power(v)
+            }
+        };
+        let scale_lines: Vec<Line> = (0..scale_h)
+            .map(|row| {
+                if row == 0 {
+                    Line::from(Span::styled(fmt_axis(scale_max), DIM))
+                } else if row == scale_h / 2 {
+                    Line::from(Span::styled(fmt_axis(scale_max / 2.0), DIM))
+                } else if row == scale_h - 1 {
+                    Line::from(Span::styled(fmt_axis(0.0), DIM))
+                } else {
+                    Line::from("")
+                }
+            })
+            .collect();
+        f.render_widget(Paragraph::new(scale_lines), inner[0]);
+
+        let title_value = if is_data {
+            human_rate(current)
+        } else if current.abs() < 0.1 && current.abs() > 0.0 {
+            format!("{:.1} mW", current * 1000.0)
+        } else {
+            format!("{:.3} W", current)
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(DIM)
+            .title(Span::styled(
+                format!(
+                    " {} — {}{}",
+                    session.labels.get(key).map(String::as_str).unwrap_or(key),
+                    title_value,
+                    pin_icon
+                ),
+                title_style,
+            ));
+        let chart_inner = block.inner(inner[1]);
+        f.render_widget(block, inner[1]);
+
+        if chart_inner.width == 0 || chart_inner.height == 0 || scale_max <= 0.0 {
+            continue;
+        }
+
+        let Some(hist) = data else {
+            continue;
+        };
+        let buf = f.buffer_mut();
+        let inner_h = chart_inner.height as usize;
+        let max_eighths = inner_h * 8;
+        let bottom_y = chart_inner.y + chart_inner.height - 1;
+
+        for (ci, &val) in hist.iter().skip(skip).enumerate() {
+            let x = chart_inner.x + (vis_w.saturating_sub(vis_len) + ci) as u16;
+            if x >= chart_inner.right() {
+                continue;
+            }
+            let color = if is_data {
+                Color::Rgb(80, 140, 255)
+            } else {
+                power_color(val as f32)
+            };
+            let bar_eighths =
+                ((val / scale_max * max_eighths as f64).round() as usize).min(max_eighths);
+            let full_rows = bar_eighths / 8;
+            let remainder = bar_eighths % 8;
+
+            for row in 0..full_rows {
+                let y = bottom_y.saturating_sub(row as u16);
+                if y >= chart_inner.y {
+                    set_cell_char(buf, x, y, '█', color);
+                }
+            }
+            if remainder > 0 {
+                let y = bottom_y.saturating_sub(full_rows as u16);
+                if y >= chart_inner.y {
+                    set_cell_char(buf, x, y, BAR_EIGHTHS[remainder], color);
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_footer(
+    f: &mut Frame,
+    area: Rect,
+    sma_window: u32,
+    interval_ms: u64,
+    proc_slice: ProcessSlice,
+) {
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(" q", Style::default().fg(Color::Yellow)),
+        Span::raw(" quit  "),
+        Span::styled("r", Style::default().fg(Color::Yellow)),
+        Span::raw(" reset  "),
+        Span::styled("s", Style::default().fg(Color::Yellow)),
+        Span::raw(format!(" sort:{}  ", proc_slice.label())),
+        Span::styled("a", Style::default().fg(Color::Yellow)),
+        Span::raw(format!(" avg:{sma_window}s  ")),
+        Span::styled("i", Style::default().fg(Color::Yellow)),
+        Span::raw(format!(" {interval_ms}ms  ")),
+        Span::styled("↑↓←→/hjkl", Style::default().fg(Color::Yellow)),
+        Span::raw(" tree  "),
+        Span::styled("space", Style::default().fg(Color::Yellow)),
+        Span::raw(" pin    "),
+        Span::styled("■", Style::default().fg(LOW_POWER_GREEN)),
+        Span::raw("<1W "),
+        Span::styled("■", Style::default().fg(Color::Rgb(220, 180, 0))),
+        Span::raw("<5W "),
+        Span::styled("■", Style::default().fg(Color::Rgb(255, 140, 0))),
+        Span::raw("<10W "),
+        Span::styled("■", Style::default().fg(Color::Rgb(255, 50, 50))),
+        Span::raw("≥10W"),
+    ]));
+    f.render_widget(footer, area);
+}

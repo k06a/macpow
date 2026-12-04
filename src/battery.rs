@@ -11,7 +11,34 @@ pub fn read_battery() -> BatteryInfo {
 }
 
 pub fn read_adapter() -> AdapterInfo {
-    unsafe { read_adapter_inner().unwrap_or_default() }
+    unsafe {
+        let Some(dict) = copy_service_properties(c"AppleSmartBattery") else {
+            return AdapterInfo::default();
+        };
+        let info = adapter_from_dict(dict);
+        cf_utils::cf_release(dict as _);
+        info
+    }
+}
+
+/// Reads battery, power adapter, and per-port USB power-out from a single
+/// `AppleSmartBattery` registry snapshot instead of copying that dictionary
+/// three separate times per tick.
+pub fn read_power_delivery_snapshot() -> (BatteryInfo, AdapterInfo, Vec<UsbPortPower>) {
+    unsafe {
+        let Some(battery_dict) = copy_service_properties(c"AppleSmartBattery") else {
+            return Default::default();
+        };
+        let pack_dict = copy_service_properties(c"AppleSmartBatteryPack");
+        let readings = readings_from(battery_dict, pack_dict);
+        let adapter = adapter_from_dict(battery_dict);
+        let ports = usb_ports_from_dict(battery_dict);
+        cf_utils::cf_release(battery_dict as _);
+        if let Some(pack) = pack_dict {
+            cf_utils::cf_release(pack as _);
+        }
+        (battery_info(&readings), adapter, ports)
+    }
 }
 
 /// Capacity and temperature readings of the battery's fuel gauge, as one
@@ -214,13 +241,10 @@ unsafe fn gauge_values(dict: Option<CFDictionaryRef>) -> GaugeValues {
     }
 }
 
-unsafe fn read_adapter_inner() -> Option<AdapterInfo> {
-    let dict = copy_service_properties(c"AppleSmartBattery")?;
+unsafe fn adapter_from_dict(dict: CFDictionaryRef) -> AdapterInfo {
     let external = cf_utils::cfdict_get_bool(dict, "ExternalConnected").unwrap_or(false);
-
     if !external {
-        cf_utils::cf_release(dict as _);
-        return Some(AdapterInfo::default());
+        return AdapterInfo::default();
     }
 
     let adapter = cf_utils::cfdict_get_dict(dict, "AdapterDetails");
@@ -234,26 +258,29 @@ unsafe fn read_adapter_inner() -> Option<AdapterInfo> {
         (0, 0, 0, false)
     };
 
-    cf_utils::cf_release(dict as _);
-
-    Some(AdapterInfo {
+    AdapterInfo {
         connected: true,
         watts,
         voltage_mv,
         current_ma,
         is_wireless,
-    })
+    }
 }
 
 /// Read USB power output per port from PowerOutDetails in AppleSmartBattery.
 pub fn read_usb_power_out_per_port() -> Vec<UsbPortPower> {
-    unsafe { read_usb_power_per_port_inner().unwrap_or_default() }
+    unsafe {
+        let Some(dict) = copy_service_properties(c"AppleSmartBattery") else {
+            return Vec::new();
+        };
+        let ports = usb_ports_from_dict(dict);
+        cf_utils::cf_release(dict as _);
+        ports
+    }
 }
 
-unsafe fn read_usb_power_per_port_inner() -> Option<Vec<UsbPortPower>> {
+unsafe fn usb_ports_from_dict(dict: CFDictionaryRef) -> Vec<UsbPortPower> {
     use core_foundation_sys::array::CFArrayRef;
-
-    let dict = copy_service_properties(c"AppleSmartBattery")?;
 
     // PowerOutDetails carries the measured watts per port, but the battery
     // firmware only lists the port(s) currently winning USB-PD negotiation —
@@ -328,8 +355,7 @@ unsafe fn read_usb_power_per_port_inner() -> Option<Vec<UsbPortPower>> {
         }
     }
 
-    cf_utils::cf_release(dict as _);
-    Some(ports)
+    ports
 }
 
 #[cfg(test)]

@@ -114,7 +114,8 @@ pub fn read_net_counters() -> NetCounters {
 
 /// Compute network rates from two counter snapshots.
 pub fn compute_net_rates(prev: &NetCounters, cur: &NetCounters, dt_s: f64) -> NetworkInfo {
-    compute_net_rates_for(prev, cur, dt_s, |_| true)
+    let (bi, bo) = compute_net_deltas(prev, cur);
+    rates_from_deltas(bi, bo, dt_s)
 }
 
 /// Compute network rates for a single interface.
@@ -124,28 +125,42 @@ pub fn compute_net_rates_iface(
     dt_s: f64,
     iface: &str,
 ) -> NetworkInfo {
-    let name = iface.to_string();
-    compute_net_rates_for(prev, cur, dt_s, |n| n == &name)
+    let (bi, bo) = compute_net_deltas_iface(prev, cur, iface);
+    rates_from_deltas(bi, bo, dt_s)
 }
 
-fn compute_net_rates_for(
-    prev: &NetCounters,
-    cur: &NetCounters,
-    dt_s: f64,
-    filter: impl Fn(&String) -> bool,
-) -> NetworkInfo {
-    if dt_s <= 0.0 || prev.is_empty() {
+/// Exact `(bytes_in, bytes_out)` delta across all non-loopback interfaces.
+pub fn compute_net_deltas(prev: &NetCounters, cur: &NetCounters) -> (u64, u64) {
+    compute_net_deltas_for(prev, cur, |_| true)
+}
+
+/// Exact `(bytes_in, bytes_out)` delta for a single interface.
+pub fn compute_net_deltas_iface(prev: &NetCounters, cur: &NetCounters, iface: &str) -> (u64, u64) {
+    compute_net_deltas_for(prev, cur, |n| n == iface)
+}
+
+fn rates_from_deltas(total_in: u64, total_out: u64, dt_s: f64) -> NetworkInfo {
+    if dt_s <= 0.0 {
         return NetworkInfo::default();
     }
-    let (total_in, total_out) = cur
-        .iter()
-        .filter(|(iface, _)| filter(iface))
-        .filter_map(|(iface, c)| prev.get(iface).map(|p| c.bytes_since(p)))
-        .fold((0u64, 0u64), |(ai, ao), (di, do_)| (ai + di, ao + do_));
     NetworkInfo {
         bytes_in_per_sec: total_in as f64 / dt_s,
         bytes_out_per_sec: total_out as f64 / dt_s,
     }
+}
+
+fn compute_net_deltas_for(
+    prev: &NetCounters,
+    cur: &NetCounters,
+    filter: impl Fn(&str) -> bool,
+) -> (u64, u64) {
+    if prev.is_empty() {
+        return (0, 0);
+    }
+    cur.iter()
+        .filter(|(iface, _)| filter(iface.as_str()))
+        .filter_map(|(iface, c)| prev.get(iface).map(|p| c.bytes_since(p)))
+        .fold((0u64, 0u64), |(ai, ao), (di, do_)| (ai + di, ao + do_))
 }
 
 /// Cumulative disk byte counters from IOBlockStorageDriver Statistics.

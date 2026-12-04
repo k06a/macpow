@@ -47,13 +47,13 @@ Real-time power consumption monitor for Apple Silicon Macs (M1–M5+).
 - **Battery** — voltage, amperage, charge %, time remaining, temperature, drain/charge rate
 - **SSD** — model, interconnect (Apple Fabric/PCIe), power estimation from IORegistry disk counters
 - **Peripherals** — Thunderbolt/PCIe (IOReport measured), Ethernet (link speed, per-interface traffic), WiFi (signal/mode/channel, per-interface traffic), Bluetooth devices with battery levels, USB devices (speed/power/I/O counters)
-- **Per-process energy** — dynamically-sized top processes by session energy (from `proc_pid_rusage`), with per-process disk I/O rates, network traffic (via nettop), RAM footprint, dead process detection
+- **Per-process energy** — dynamically-sized top processes with switchable sort slice (`total` energy, active `power`, or `mem` footprint), per-process disk I/O rates, network traffic (via nettop), RAM footprint, dead process detection
 - **Fans** — RPM and cubic power model per fan
-- **Collapsible tree** — fold/unfold with arrows, `+`/`-` for all
+- **Collapsible tree** — fold/unfold with arrows or `h`/`l`/`Enter`, `+`/`-` for all
 - **Sparkline charts** — pin any resource with Space, inline 1-line history column at wide terminals
 - **Time-based SMA** — toggle 0s/5s/10s smoothing window
-- **Latency control** — toggle UI refresh rate: 1x / 2x / 4x / 8x of `--interval` (`l`)
-- **Mouse support** — click to select rows
+- **Refresh rate control** — toggle UI redraw interval: 1x / 2x / 4x / 8x of `--interval` (`i`) without losing intermediate samples
+- **Mouse support** — click rows to select, click `▸`/`▾` (or double-click) to fold/unfold
 - **JSON mode** — pipe structured data for scripts and dashboards
 - **No sudo** — runs entirely with user-level permissions
 
@@ -102,7 +102,7 @@ macpow --dump             # Dump IOReport channel names (diagnostics)
 macpow --dump-smc         # Dump every SMC key with type and value (diagnostics)
 ```
 
-`--interval` is the base sampling period of every source. Three sources that each start a subprocess refresh no more often than their own period: Bluetooth batteries every 10 s, per-process network counters every 2 s and the Wi-Fi SSID fallback every 30 s. `--interval` is also the TUI's initial refresh interval (shown in the footer, changed with `l`) and the period of the `--json` stream.
+`--interval` is the base sampling period of every source. Three sources that each start a subprocess refresh no more often than their own period: Bluetooth batteries every 10 s, per-process network counters every 2 s and the Wi-Fi SSID fallback (`--json` only) every 30 s. `--interval` is also the TUI's initial redraw interval (shown in the footer, changed with `i`) and the period of the `--json` stream.
 
 `--json` writes one object per `--interval`. Each object is compact JSON on a single line ([JSON Lines](https://jsonlines.org)), flushed as soon as it is produced, so `while read`, `grep` and `jq -c` can consume the stream record by record. When the reader closes the pipe (`macpow --json | head -1`) macpow exits with status 0; Ctrl+C ends it by SIGINT like any other filter.
 
@@ -112,18 +112,20 @@ macpow --dump-smc         # Dump every SMC key with type and value (diagnostics)
 |-----|--------|
 | `q` / `Esc` | Quit |
 | `Up` / `Down` / `j` / `k` | Move cursor |
-| `Left` / `Right` / `h` | Collapse / expand tree node |
+| `Left` / `h` | Collapse node or jump to parent |
+| `Right` / `l` / `Enter` | Expand node or jump to first child |
 | `+` / `=` | Expand all nodes |
 | `-` | Collapse all nodes |
 | `Space` | Pin/unpin resource chart |
+| `s` | Cycle Software sort slice: `total` / `power` / `mem` |
 | `a` | Cycle SMA window: 0s / 5s / 10s |
-| `l` | Cycle refresh interval: 1x / 2x / 4x / 8x of `--interval` (250ms / 500ms / 1s / 2s by default) |
-| `r` | Reset all totals and min/max |
+| `i` | Cycle UI redraw interval: 1x / 2x / 4x / 8x of `--interval` (250ms / 500ms / 1s / 2s by default) |
+| `r` | Reset session totals, timer, and min/max |
 | `PgUp` / `PgDn` | Scroll by 10 rows |
-| `Home` | Jump to top |
-| Mouse click | Select row |
+| `Home` / `End` | Jump to top / bottom |
+| Mouse click | Select row (click `▸`/`▾` or double-click to fold/unfold) |
 
-Letter keys are matched by the Latin letter they type, so on a non-Latin layout (Russian, for example) switch to a Latin one, or use the arrow keys and `Esc`.
+Letter shortcuts are case-insensitive and also recognize physical equivalents on standard Cyrillic (JCUKEN) layouts (`й`, `к`, `ы`, `ф`, `ш`, `р`/`о`/`л`/`д`).
 
 ## Architecture
 

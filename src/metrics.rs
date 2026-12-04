@@ -598,49 +598,43 @@ pub fn read_backlight_brightness() -> Option<(i64, i64, i64, i64)> {
 /// Read current BrightnessMicroAmps from AppleARMBacklight IODisplayParameters.
 /// Returns (current_ua, max_ua) or None if unavailable.
 pub fn read_backlight_current() -> Option<(i64, i64)> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+
     unsafe {
         let matching = IOServiceMatching(b"AppleARMBacklight\0".as_ptr() as *const i8);
         if matching.is_null() {
             return None;
         }
-        let mut iter: u32 = 0;
-        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-            return None;
-        }
-        let service = IOIteratorNext(iter);
+        let service = IOServiceGetMatchingService(0, matching);
         if service == 0 {
-            IOObjectRelease(iter);
             return None;
         }
 
-        let mut props = std::ptr::null_mut();
-        let kr = IORegistryEntryCreateCFProperties(service, &mut props, std::ptr::null(), 0);
+        let key = CFString::new("IODisplayParameters");
+        let params = IORegistryEntryCreateCFProperty(
+            service,
+            key.as_concrete_TypeRef(),
+            std::ptr::null(),
+            0,
+        );
         IOObjectRelease(service);
-        IOObjectRelease(iter);
-        if kr != 0 || props.is_null() {
-            return None;
-        }
-
-        let dict = props as core_foundation_sys::dictionary::CFDictionaryRef;
-        let params = cf_utils::cfdict_get(dict, "IODisplayParameters");
         if params.is_null() {
-            cf_utils::cf_release(props as _);
             return None;
         }
-        let ua = cf_utils::cfdict_get(params as _, "BrightnessMicroAmps");
-        if ua.is_null() {
-            cf_utils::cf_release(props as _);
-            return None;
-        }
-        let cur = cf_utils::cfdict_get_i64(ua as _, "value").unwrap_or(0);
-        let max = cf_utils::cfdict_get_i64(ua as _, "max").unwrap_or(0);
-        cf_utils::cf_release(props as _);
 
-        if max > 0 {
-            Some((cur, max))
+        let ua = cf_utils::cfdict_get(params as _, "BrightnessMicroAmps");
+        let (cur, max) = if !ua.is_null() {
+            (
+                cf_utils::cfdict_get_i64(ua as _, "value").unwrap_or(0),
+                cf_utils::cfdict_get_i64(ua as _, "max").unwrap_or(0),
+            )
         } else {
-            None
-        }
+            (0, 0)
+        };
+        cf_utils::cf_release(params);
+
+        (max > 0).then_some((cur, max))
     }
 }
 
@@ -780,67 +774,79 @@ mod display_tests {
 }
 
 /// Keyboard backlight: reverse-map PWM duty cycle through the nits-to-pwm table
-/// to recover the actual 0-100% brightness level.
-fn read_keyboard_brightness() -> Option<f32> {
-    unsafe {
-        let matching = IOServiceMatching(b"AppleARMPWMDevice\0".as_ptr() as *const i8);
-        if matching.is_null() {
-            return None;
-        }
+/// to recover the actual 0-100% brightness level. Caches the normalized PWM
+/// calibration curve (`0.0..=1.0` fractions of `total_period`) so the `CFData`
+/// table is decoded only once instead of every tick.
+#[derive(Default)]
+struct KeyboardBrightnessReader {
+    normalized_pwm_curve: Option<Vec<f32>>,
+}
 
-        let mut iter: u32 = 0;
-        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-            return None;
-        }
-
-        let mut result: Option<f32> = None;
-
-        loop {
-            let service = IOIteratorNext(iter);
-            if service == 0 {
-                break;
+impl KeyboardBrightnessReader {
+    fn read(&mut self) -> Option<f32> {
+        unsafe {
+            let matching = IOServiceMatching(b"AppleARMPWMDevice\0".as_ptr() as *const i8);
+            if matching.is_null() {
+                return None;
             }
 
-            let mut name_buf = [0i8; 128];
-            name_buf[127] = 0;
-            if IORegistryEntryGetName(service, name_buf.as_mut_ptr()) != 0 {
-                IOObjectRelease(service);
-                continue;
+            let mut iter: u32 = 0;
+            if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
+                return None;
             }
-            let name = std::ffi::CStr::from_ptr(name_buf.as_ptr()).to_string_lossy();
 
-            if name.contains("kbd-backlight") {
-                let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
-                if IORegistryEntryCreateCFProperties(service, &mut props, std::ptr::null(), 0) == 0
-                    && !props.is_null()
-                {
-                    let dict = props as CFDictionaryRef;
-                    let high = cf_utils::cfdict_get_i64(dict, "high-period").unwrap_or(0) as f64;
-                    let low = cf_utils::cfdict_get_i64(dict, "low-period").unwrap_or(0) as f64;
-                    let total = high + low;
+            let mut result: Option<f32> = None;
 
-                    if total > 0.0 {
-                        // Build the PWM lookup table from the nits-to-pwm data
-                        let pwm_table = read_pwm_table(dict, total);
-                        if !pwm_table.is_empty() {
-                            result = Some(reverse_lookup_brightness(&pwm_table, high as f32));
-                        } else {
-                            // Fallback: raw duty cycle
-                            result = Some((high / total) as f32);
+            loop {
+                let service = IOIteratorNext(iter);
+                if service == 0 {
+                    break;
+                }
+
+                let mut name_buf = [0i8; 128];
+                name_buf[127] = 0;
+                if IORegistryEntryGetName(service, name_buf.as_mut_ptr()) != 0 {
+                    IOObjectRelease(service);
+                    continue;
+                }
+                let name = std::ffi::CStr::from_ptr(name_buf.as_ptr()).to_string_lossy();
+
+                if name.contains("kbd-backlight") {
+                    let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
+                    if IORegistryEntryCreateCFProperties(service, &mut props, std::ptr::null(), 0)
+                        == 0
+                        && !props.is_null()
+                    {
+                        let dict = props as CFDictionaryRef;
+                        let high =
+                            cf_utils::cfdict_get_i64(dict, "high-period").unwrap_or(0) as f64;
+                        let low = cf_utils::cfdict_get_i64(dict, "low-period").unwrap_or(0) as f64;
+                        let total = high + low;
+
+                        if total > 0.0 {
+                            let curve = self
+                                .normalized_pwm_curve
+                                .get_or_insert_with(|| read_pwm_table(dict, 1.0));
+                            if !curve.is_empty() {
+                                let duty = (high / total) as f32;
+                                result = Some(reverse_lookup_brightness(curve, duty));
+                            } else {
+                                result = Some((high / total) as f32);
+                            }
                         }
+                        cf_utils::cf_release(props as _);
                     }
-                    cf_utils::cf_release(props as _);
+                }
+
+                IOObjectRelease(service);
+                if result.is_some() {
+                    break;
                 }
             }
 
-            IOObjectRelease(service);
-            if result.is_some() {
-                break;
-            }
+            IOObjectRelease(iter);
+            result
         }
-
-        IOObjectRelease(iter);
-        result
     }
 }
 
@@ -994,6 +1000,7 @@ pub fn read_audio_volume() -> (Option<f32>, bool) {
     }
 }
 
+#[allow(dead_code)]
 fn detect_audio_from_assertions(assertions: &[crate::types::PowerAssertion]) -> (bool, bool) {
     let device_active = assertions
         .iter()
@@ -1002,9 +1009,14 @@ fn detect_audio_from_assertions(assertions: &[crate::types::PowerAssertion]) -> 
     (device_active, playing)
 }
 
+#[allow(dead_code)]
 fn read_audio_info(assertions: &[crate::types::PowerAssertion]) -> AudioInfo {
-    let (volume, muted) = read_audio_volume();
     let (device_active, playing) = detect_audio_from_assertions(assertions);
+    build_audio_info(device_active, playing)
+}
+
+fn build_audio_info(device_active: bool, playing: bool) -> AudioInfo {
+    let (volume, muted) = read_audio_volume();
 
     let effective_vol = if muted {
         0.0
@@ -1437,8 +1449,99 @@ fn compute_cpu_usage(prev: &[(u64, u64)], cur: &[(u64, u64)]) -> Vec<f32> {
         .collect()
 }
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Cooperative shutdown signal that wakes sleeping sampler threads immediately
+/// on `Drop` instead of blocking up to a full sampling period (or 10 s for
+/// Bluetooth).
+#[derive(Default)]
+struct StopSignal {
+    stopped: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl StopSignal {
+    fn is_running(&self) -> bool {
+        !*self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits up to `timeout`, returning `true` if the sampler is still running
+    /// and `false` immediately once `stop()` is called.
+    fn wait(&self, timeout: Duration) -> bool {
+        let guard = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return false;
+        }
+        let (guard, _) = self
+            .cvar
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        !*guard
+    }
+
+    fn stop(&self) {
+        let mut guard = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.cvar.notify_all();
+    }
+}
+
+/// Assign `PowerOutDetails` entries to USB devices without duplicates.
+/// Returns one `Option<f32>` per device (matched only by exact `location_id` or
+/// by controller ID) plus the indices of sourcing ports that matched no
+/// enumerated device (charging-only devices, issue #15).
+pub fn assign_usb_port_power(
+    ports: &[UsbPortPower],
+    devices: &[UsbDevice],
+) -> (Vec<Option<f32>>, Vec<usize>) {
+    let mut result = vec![None; devices.len()];
+    if ports.is_empty() {
+        return (result, Vec::new());
+    }
+    let mut claimed = vec![false; ports.len()];
+
+    // Pass 1: exact location_id match
+    for (di, dev) in devices.iter().enumerate() {
+        if dev.location_id == 0 {
+            continue;
+        }
+        for (pi, port) in ports.iter().enumerate() {
+            if !claimed[pi] && port.location_id != 0 && port.location_id == dev.location_id {
+                if port.power_w > 0.0 {
+                    result[di] = Some(port.power_w);
+                }
+                claimed[pi] = true;
+                break;
+            }
+        }
+    }
+
+    // Pass 2: match by (controller_id + 1) where controller_id = location_id >> 24.
+    // On Apple Silicon Macs, USB controller IDs are 0-indexed while PowerOutDetails
+    // PortIndex is 1-indexed, so port_index = controller_id + 1.
+    for (di, dev) in devices.iter().enumerate() {
+        if result[di].is_some() || dev.location_id == 0 {
+            continue;
+        }
+        let controller_id = (dev.location_id >> 24) & 0xFF;
+        let expected_port = controller_id + 1;
+        for (pi, port) in ports.iter().enumerate() {
+            if !claimed[pi] && port.port_index == expected_port {
+                if port.power_w > 0.0 {
+                    result[di] = Some(port.power_w);
+                }
+                claimed[pi] = true;
+                break;
+            }
+        }
+    }
+
+    let orphans: Vec<usize> = (0..ports.len())
+        .filter(|pi| !claimed[*pi] && ports[*pi].sourcing)
+        .collect();
+
+    (result, orphans)
+}
 
 /// The shortest sampling period, in milliseconds. The sources do not change
 /// faster, and a shorter period only makes every source thread spin. The CLI
@@ -1462,18 +1565,17 @@ struct StaticSnapshot {
 
 fn spawn_periodic(
     handles: &mut Vec<std::thread::JoinHandle<()>>,
-    running: &Arc<AtomicBool>,
+    stop: &Arc<StopSignal>,
     period: Duration,
     mut tick: impl FnMut() + Send + 'static,
 ) {
-    let running = running.clone();
+    let stop = stop.clone();
     handles.push(std::thread::spawn(move || {
-        // Why this helper exists:
-        // it enforces one shutdown policy for all sources, so we don't end up
-        // with subtly different loop/exit behaviors across threads.
-        while running.load(Ordering::Relaxed) {
+        while stop.is_running() {
             tick();
-            std::thread::sleep(period);
+            if !stop.wait(period) {
+                break;
+            }
         }
     }));
 }
@@ -1488,12 +1590,22 @@ pub struct SamplerOptions {
     /// end that shows temperatures by category only, like macpow's TUI,
     /// turns them off: the SMC thread then used 31 % less CPU time there.
     pub uncategorized_temps: bool,
+    /// Fall back to `/usr/sbin/ipconfig getsummary` to resolve the Wi-Fi SSID
+    /// when CoreWLAN withholds it. On by default for `--json`; off in the TUI,
+    /// which does not display the SSID.
+    pub wifi_ssid: bool,
+    /// Populate the full `Metrics::power_assertions` vector on every tick. On
+    /// by default for `--json`; off in the TUI, which only needs the two audio
+    /// playback booleans.
+    pub full_power_assertions: bool,
 }
 
 impl Default for SamplerOptions {
     fn default() -> Self {
         Self {
             uncategorized_temps: true,
+            wifi_ssid: true,
+            full_power_assertions: true,
         }
     }
 }
@@ -1501,14 +1613,14 @@ impl Default for SamplerOptions {
 pub struct Sampler {
     shared: Arc<Mutex<Metrics>>,
     static_snapshot: StaticSnapshot,
-    running: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Sampler {
     /// Starts one thread per source. Each wakes every `interval_ms`, raised to
     /// `MIN_INTERVAL_MS`; the slow sources (Bluetooth batteries, per-process
-    /// network counters, the Wi-Fi SSID) refresh only every few wake-ups.
+    /// network counters, the Wi-Fi SSID) refresh at their own cadence.
     pub fn new(interval_ms: u64) -> Self {
         Self::with_options(interval_ms, SamplerOptions::default())
     }
@@ -1551,14 +1663,14 @@ impl Sampler {
             cpu_tier_names: crate::topology::tier_names().to_vec(),
             cpu_high_tier: crate::topology::CpuTopology::read().high_tier_mask(),
         };
-        let running = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(StopSignal::default());
         let mut handles = Vec::new();
         let dt = sampling_period(interval_ms);
 
         // ── IOReport (SoC power + frequencies) ───────────────────────────
         {
             let m = shared.clone();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 let Ok(ior) = IOReportSampler::new() else {
                     // No IOReport at all (any virtual machine, a sandbox):
@@ -1570,36 +1682,57 @@ impl Sampler {
                     return;
                 };
                 let mut prev = ior.sample().ok();
-                // Remembers across ticks whether the Energy Model is gated
-                // (macOS 27+) and which live source replaces it.
                 let mut estimator = ior.estimator();
                 if let Some(ref p) = prev {
                     estimator.seed_core_shares(ior.core_share_prior(p));
                 }
-                while running.load(Ordering::Relaxed) {
-                    std::thread::sleep(dt);
+                while stop.wait(dt) {
                     if let Ok(cur) = ior.sample() {
                         let backlight = ior.parse_backlight(&cur);
                         if let Some(ref p) = prev {
+                            let sample_dt_h = cur.duration_since_secs(p) / 3600.0;
                             if let Ok(raw) = ior.parse_raw(p, &cur) {
                                 let mut soc = estimator.assemble(raw);
                                 if let Ok(mut mg) = m.lock() {
-                                    // The system-stats source owns these two fields.
                                     soc.gpu_util_renderer = mg.soc.gpu_util_renderer;
                                     soc.gpu_util_tiler = mg.soc.gpu_util_tiler;
+
+                                    let c = &mut mg.cumulative;
+                                    c.ecpu_wh += soc.ecpu_total_w() as f64 * sample_dt_h;
+                                    c.pcpu_wh += soc.pcpu_total_w() as f64 * sample_dt_h;
+                                    c.cpu_wh += soc.cpu_w as f64 * sample_dt_h;
+                                    let e_cores: Vec<f32> = soc
+                                        .ecpu_clusters
+                                        .iter()
+                                        .flat_map(|cl| cl.cores.iter().map(|core| core.watts))
+                                        .collect();
+                                    c.ecpu_cores_wh.resize(e_cores.len(), 0.0);
+                                    for (i, w) in e_cores.into_iter().enumerate() {
+                                        c.ecpu_cores_wh[i] += w as f64 * sample_dt_h;
+                                    }
+                                    c.pcpu_cores_wh.resize(soc.pcpu_cluster.cores.len(), 0.0);
+                                    for (i, core) in soc.pcpu_cluster.cores.iter().enumerate() {
+                                        c.pcpu_cores_wh[i] += core.watts as f64 * sample_dt_h;
+                                    }
+                                    c.gpu_wh += soc.gpu_w as f64 * sample_dt_h;
+                                    c.ane_wh += soc.ane_w as f64 * sample_dt_h;
+                                    c.ane_parts_wh.resize(soc.ane_parts.len(), 0.0);
+                                    for (i, (_, w)) in soc.ane_parts.iter().enumerate() {
+                                        c.ane_parts_wh[i] += *w as f64 * sample_dt_h;
+                                    }
+                                    c.dram_wh += soc.dram_w as f64 * sample_dt_h;
+                                    c.gpu_sram_wh += soc.gpu_sram_w as f64 * sample_dt_h;
+                                    c.isp_wh += soc.isp_w as f64 * sample_dt_h;
+                                    c.display_soc_wh += soc.display_soc_w as f64 * sample_dt_h;
+                                    c.display_ext_wh += soc.display_ext_w as f64 * sample_dt_h;
+                                    c.pcie_wh += soc.pcie_w as f64 * sample_dt_h;
+                                    c.media_wh += soc.media_w as f64 * sample_dt_h;
+                                    c.fabric_wh += soc.fabric_w as f64 * sample_dt_h;
+
                                     mg.soc = soc;
                                     let dpb = backlight.dpb_factor();
                                     mg.display.dpb_factor = dpb;
-                                    // Treat anything materially above 1.0 as
-                                    // "HDR engaged"; the 1.05 threshold filters
-                                    // tiny fixed-point rounding noise around 1.0.
                                     mg.display.hdr_active = dpb > 1.05;
-                                    // NOTE: AppleARMBacklight `MilliNits value`
-                                    // is published but doesn't update with the
-                                    // slider on Apple Silicon (it only refreshes
-                                    // on certain backlight events), so we don't
-                                    // use it for live nits. The display thread
-                                    // computes nits from the slider × preset cap.
                                 }
                             }
                         }
@@ -1612,16 +1745,15 @@ impl Sampler {
         // ── SMC (temps, fans, system power) ──────────────────────────────
         {
             let m = shared.clone();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 let Some(mut smc) = SmcConnection::open().ok() else {
                     return;
                 };
                 smc.set_uncategorized_temps(options.uncategorized_temps);
-                let mut disc_handle: Option<std::thread::JoinHandle<Vec<(String, String)>>> =
-                    Some(smc.start_temp_discovery());
-                while running.load(Ordering::Relaxed) {
-                    // Non-blocking: check if temp discovery finished
+                let mut disc_handle = Some(smc.start_temp_discovery());
+                let mut last_at: Option<Instant> = None;
+                while stop.is_running() {
                     if let Some(ref h) = disc_handle {
                         if h.is_finished() {
                             if let Some(h) = disc_handle.take() {
@@ -1632,10 +1764,6 @@ impl Sampler {
                     let temps = smc.read_temperatures();
                     let fans = smc.read_fans();
                     let sys_power = smc.read_system_power();
-                    // PBwo is the new backlight rail on M5 Pro/Max/Neo (and A18);
-                    // PDBR ("Power Delivery Brightness") is the older XDR rail on M1-M4.
-                    // Try the new key first; on hardware where it doesn't exist
-                    // the call errors and we fall back transparently.
                     let backlight_power = smc
                         .read_f32("PBwo")
                         .or_else(|_| smc.read_f32("PDBR"))
@@ -1643,20 +1771,39 @@ impl Sampler {
                     let adapter_power = smc.read_f32("PDTR").unwrap_or(0.0);
                     let wifi_power = smc.read_f32("wiPm").unwrap_or(0.0);
                     let usb_power_smc = smc.read_f32("PUSB").unwrap_or(0.0);
+                    let now = Instant::now();
+                    let dt_h = last_at
+                        .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                        .unwrap_or(0.0);
+                    last_at = Some(now);
+
                     if let Ok(mut mg) = m.lock() {
+                        let eff_sys = sys_power.max(mg.soc.total_w);
+                        if dt_h > 0.0 {
+                            let c = &mut mg.cumulative;
+                            c.sys_wh += eff_sys as f64 * dt_h;
+                            c.backlight_wh += backlight_power as f64 * dt_h;
+                            c.adapter_smc_wh += adapter_power as f64 * dt_h;
+                            c.wifi_smc_wh += wifi_power as f64 * dt_h;
+                            c.usb_smc_wh += usb_power_smc as f64 * dt_h;
+                            c.fans_wh +=
+                                fans.iter().map(|f| f.estimated_power_w as f64).sum::<f64>() * dt_h;
+                            c.per_fan_wh.resize(fans.len(), 0.0);
+                            for (i, fan) in fans.iter().enumerate() {
+                                c.per_fan_wh[i] += fan.estimated_power_w as f64 * dt_h;
+                            }
+                        }
                         mg.temperatures = temps;
                         mg.fans = fans;
-                        mg.sys_power_w = if sys_power > mg.soc.total_w {
-                            sys_power
-                        } else {
-                            mg.soc.total_w
-                        };
+                        mg.sys_power_w = eff_sys;
                         mg.backlight_power_w = backlight_power;
                         mg.adapter_power_w = adapter_power;
                         mg.wifi_power_w = wifi_power;
                         mg.usb_power_smc_w = usb_power_smc;
                     }
-                    std::thread::sleep(dt);
+                    if !stop.wait(dt) {
+                        break;
+                    }
                 }
                 if let Some(h) = disc_handle.take() {
                     if h.is_finished() {
@@ -1667,14 +1814,11 @@ impl Sampler {
         }
 
         // ── System stats (CPU usage, memory, GPU utilisation) ────────────
-        // Kept apart from the SMC source: that one ends at once where the SMC
-        // cannot be opened, and none of these values depends on it.
         {
             let m = shared.clone();
             let mut reader = SystemStatsReader::default();
             let mut gpu_filter = GpuCollisionFilter::default();
-            spawn_periodic(&mut handles, &running, dt, move || {
-                // Every system call is made here, before the lock is taken.
+            spawn_periodic(&mut handles, &stop, dt, move || {
                 let stats = reader.read();
                 if let Ok(mut mg) = m.lock() {
                     mg.cpu_usage_pct = stats.cpu_usage_pct;
@@ -1689,24 +1833,47 @@ impl Sampler {
             });
         }
 
-        // ── Battery ──────────────────────────────────────────────────────
+        // ── Battery + Adapter + USB PowerOut (single AppleSmartBattery read) ──
         {
             let m = shared.clone();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                let mut power_sma = crate::sma::TimeSma::new(300.0); // 5-minute window
-                while running.load(Ordering::Relaxed) {
-                    let mut b = battery::read_battery();
+                let mut power_sma = crate::sma::TimeSma::new(300.0);
+                let mut last_port_w: std::collections::HashMap<u32, (f32, Instant)> =
+                    std::collections::HashMap::new();
+                const PORT_W_GRACE: Duration = Duration::from_secs(8);
+                let mut last_at: Option<Instant> = None;
+
+                while stop.is_running() {
+                    let (mut b, adapter, mut usb_ports) = battery::read_power_delivery_snapshot();
+                    let now = Instant::now();
+                    let dt_h = last_at
+                        .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                        .unwrap_or(0.0);
+                    last_at = Some(now);
+
+                    // Bridge transient PowerOutDetails gaps during USB-PD renegotiation
+                    let live: std::collections::HashSet<u32> =
+                        usb_ports.iter().map(|p| p.port_index).collect();
+                    last_port_w.retain(|k, _| live.contains(k));
+                    for p in usb_ports.iter_mut() {
+                        if p.power_w > 0.0 {
+                            last_port_w.insert(p.port_index, (p.power_w, now));
+                        } else if let Some(&(w, t)) = last_port_w.get(&p.port_index) {
+                            if now.duration_since(t) <= PORT_W_GRACE {
+                                p.power_w = w;
+                            }
+                        }
+                    }
+
                     if let Ok(mg) = m.lock() {
                         if b.present && !b.external_connected && mg.sys_power_w > 0.0 {
                             b.drain_w = mg.sys_power_w as f64;
                         }
                     }
-                    // Feed absolute power into 5-min SMA for time estimation
                     if b.present {
                         power_sma.push(b.drain_w.abs() as f32);
                     }
-                    // Compute time remaining from SMA when macOS doesn't provide it
                     if b.present && b.time_remaining_min <= 0 && b.capacity_wh > 0.0 {
                         let avg_power = power_sma.get() as f64;
                         if avg_power > 0.5 {
@@ -1719,70 +1886,72 @@ impl Sampler {
                             };
                         }
                     }
-                    // Read before the lock: it copies AppleSmartBattery's
-                    // properties again, which takes a few hundred microseconds.
-                    let adapter = battery::read_adapter();
+
                     if let Ok(mut mg) = m.lock() {
+                        if dt_h > 0.0 && b.present {
+                            mg.cumulative.battery_net_wh += b.drain_w * dt_h;
+                            if b.external_connected && b.drain_w < 0.0 {
+                                mg.cumulative.battery_charged_wh += (-b.drain_w) * dt_h;
+                            } else if !b.external_connected && b.drain_w > 0.0 {
+                                mg.cumulative.battery_drained_wh += b.drain_w * dt_h;
+                            }
+                        }
                         mg.battery = b;
                         mg.adapter = adapter;
+                        mg.usb_power_out_w = usb_ports.iter().fold(0.0, |w, p| w + p.power_w);
+                        mg.usb_power_per_port = usb_ports;
                     }
-                    std::thread::sleep(dt);
+                    if !stop.wait(dt) {
+                        break;
+                    }
                 }
             }));
         }
 
         // ── Display brightness + class/refresh/ProMotion ─────────────────
-        // Static panel class is computed once from peak millinits. Refresh rate
-        // and ProMotion support are read from CGDisplay APIs (in-process, no
-        // subprocess). Together with `hdr_active` (live from IOReport DPB factor
-        // in the IOReport thread above) this fully replaces the old Python EDR
-        // subprocess that caused issue #9 Dock flashing.
         {
             let m = shared.clone();
             let cal_max_ma = read_backlight_max_current_ma();
             let panel_class = classify_panel(max_nits);
             let supports_promotion = read_supports_promotion();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                while running.load(Ordering::Relaxed) {
+                // Cache static physical geometry per display ID so scaled modes
+                // ("More Space") don't enumerate all CGDisplayModes every tick.
+                let mut cached_geom: Option<(u32, (u32, u32), f32)> = None;
+                let mut last_at: Option<Instant> = None;
+
+                while stop.is_running() {
                     let brightness = read_display_brightness();
                     let panel_nits =
                         read_panel_nits().filter(|&nits| panel_nits_plausible(nits, max_nits));
                     let backlight_current = read_backlight_current();
                     let refresh_hz = read_display_refresh_hz();
-                    let pixel_size = read_display_native_pixel_size();
                     let preset = read_display_preset();
+                    let display_id = unsafe { CGMainDisplayID() };
+                    let (pixel_size, diag_inches) = match cached_geom {
+                        Some((id, px, diag)) if id == display_id && px != (0, 0) => (px, diag),
+                        _ => {
+                            let px = read_display_native_pixel_size().unwrap_or_default();
+                            let size_mm = unsafe { CGDisplayScreenSize(display_id) };
+                            let diag_mm = (size_mm.width.powi(2) + size_mm.height.powi(2)).sqrt();
+                            let diag = (diag_mm / 25.4 * 10.0).round() as f32 / 10.0;
+                            cached_geom = Some((display_id, px, diag));
+                            (px, diag)
+                        }
+                    };
+                    let now = Instant::now();
+                    let dt_h = last_at
+                        .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                        .unwrap_or(0.0);
+                    last_at = Some(now);
+
                     if let Ok(mut mg) = m.lock() {
-                        // The measured level, independent of the slider-based
-                        // `nits` below.
                         mg.display.panel_nits = panel_nits;
                         if let Some(br) = brightness {
                             mg.display.available = true;
                             mg.display.brightness_pct = br * 100.0;
                             mg.display.max_nits = max_nits;
-                            // Map the slider linearly to the active Reference
-                            // Mode's full peak (e.g. 1600 in "P3-1600",
-                            // 600 in "P3-600"). This matches the user's
-                            // mental model: slider 100% = mode's stated peak,
-                            // exactly the number shown in System Settings.
-                            //
-                            // We deliberately don't try to reflect the
-                            // SDR-vs-HDR-boost split: physically, an SDR
-                            // pixel at slider 100% in "P3-1600" tops out near
-                            // 600 nits and only HDR content can push to 1600
-                            // via DPB boost — but that's confusing UX. Apple's
-                            // own Settings UI labels the peak as the slider
-                            // ceiling, so we follow that convention.
-                            //
-                            // Limitation: AppleARMBacklight's `MilliNits` /
-                            // `MicroAmps` channels don't refresh on slider
-                            // movement on Apple Silicon (event-driven, often
-                            // stale for many seconds), so we can't use the
-                            // actual measured brightness for live display.
-                            // Thermal throttling on XDR mini-LED can also
-                            // reduce achievable nits ~10–15% under sustained
-                            // peak HDR, but we have no clean live signal for
-                            // that.
                             let sdr_cap = if mg.display.preset_max_sdr_nits > 0.0 {
                                 mg.display.preset_max_sdr_nits
                             } else {
@@ -1804,7 +1973,6 @@ impl Sampler {
                                 mg.display.preset_max_hdr_nits = p.max_hdr_nits;
                                 mg.display.preset_max_edr_headroom = p.max_edr_headroom;
                             }
-                            // Power from backlight current or linear estimate
                             mg.display.estimated_power_w =
                                 if let Some((cur_ua, max_ua)) = backlight_current {
                                     if max_ua > 0 {
@@ -1817,25 +1985,22 @@ impl Sampler {
                                 } else {
                                     br * MAX_DISPLAY_W
                                 };
-                            let display = unsafe { CGMainDisplayID() };
-                            // The panel's native pixels; 0 x 0 = unknown.
-                            (mg.display.width_px, mg.display.height_px) =
-                                pixel_size.unwrap_or_default();
-                            // The diagonal is derived from the panel's physical
-                            // size in millimetres, so it does not depend on
-                            // the display mode either.
-                            let size_mm = unsafe { CGDisplayScreenSize(display) };
-                            let diag_mm = (size_mm.width.powi(2) + size_mm.height.powi(2)).sqrt();
-                            mg.display.diagonal_inches =
-                                (diag_mm / 25.4 * 10.0).round() as f32 / 10.0;
+                            (mg.display.width_px, mg.display.height_px) = pixel_size;
+                            mg.display.diagonal_inches = diag_inches;
                         } else {
                             mg.display.brightness_pct = 0.0;
                             mg.display.estimated_power_w = 0.0;
                             mg.display.nits = 0.0;
                             mg.display.available = false;
                         }
+                        if dt_h > 0.0 {
+                            mg.cumulative.display_est_wh +=
+                                mg.display.estimated_power_w as f64 * dt_h;
+                        }
                     }
-                    std::thread::sleep(dt);
+                    if !stop.wait(dt) {
+                        break;
+                    }
                 }
             }));
         }
@@ -1843,12 +2008,22 @@ impl Sampler {
         // ── Keyboard backlight ───────────────────────────────────────────
         {
             let m = shared.clone();
-            let running = running.clone();
-            spawn_periodic(&mut handles, &running, dt, move || {
-                if let Some(kbd_level) = read_keyboard_brightness() {
+            let mut kbd_reader = KeyboardBrightnessReader::default();
+            let mut last_at: Option<Instant> = None;
+            spawn_periodic(&mut handles, &stop, dt, move || {
+                let now = Instant::now();
+                let dt_h = last_at
+                    .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                    .unwrap_or(0.0);
+                last_at = Some(now);
+                if let Some(kbd_level) = kbd_reader.read() {
+                    let est_w = kbd_level * MAX_KEYBOARD_W;
                     if let Ok(mut mg) = m.lock() {
                         mg.keyboard.brightness_pct = kbd_level * 100.0;
-                        mg.keyboard.estimated_power_w = kbd_level * MAX_KEYBOARD_W;
+                        mg.keyboard.estimated_power_w = est_w;
+                        if dt_h > 0.0 {
+                            mg.cumulative.keyboard_wh += est_w as f64 * dt_h;
+                        }
                     }
                 }
             });
@@ -1857,15 +2032,29 @@ impl Sampler {
         // ── Audio ────────────────────────────────────────────────────────
         {
             let m = shared.clone();
-            let running = running.clone();
-            spawn_periodic(&mut handles, &running, dt, move || {
-                let assertions = m
-                    .lock()
-                    .ok()
-                    .map(|mg| mg.power_assertions.clone())
-                    .unwrap_or_default();
-                let audio = read_audio_info(&assertions);
+            let full_assertions = options.full_power_assertions;
+            let mut last_at: Option<Instant> = None;
+            spawn_periodic(&mut handles, &stop, dt, move || {
+                let now = Instant::now();
+                let dt_h = last_at
+                    .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                    .unwrap_or(0.0);
+                last_at = Some(now);
+
+                let (active, playing) = if full_assertions {
+                    m.lock()
+                        .ok()
+                        .filter(|mg| !mg.power_assertions.is_empty())
+                        .map(|mg| detect_audio_from_assertions(&mg.power_assertions))
+                        .unwrap_or_else(peripherals::read_audio_assertion_flags)
+                } else {
+                    peripherals::read_audio_assertion_flags()
+                };
+                let audio = build_audio_info(active, playing);
                 if let Ok(mut mg) = m.lock() {
+                    if dt_h > 0.0 {
+                        mg.cumulative.audio_wh += audio.estimated_power_w as f64 * dt_h;
+                    }
                     mg.audio = audio;
                 }
             });
@@ -1874,15 +2063,17 @@ impl Sampler {
         // ── Network counters ─────────────────────────────────────────────
         {
             let m = shared.clone();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 let mut prev: Option<(Instant, powermetrics::NetCounters)> = None;
-                while running.load(Ordering::Relaxed) {
+                while stop.is_running() {
                     let cur = powermetrics::read_net_counters();
+                    let now = Instant::now();
                     if let Some((prev_time, ref prev_counters)) = prev {
-                        let dt_s = prev_time.elapsed().as_secs_f64();
+                        let dt_s = now.duration_since(prev_time).as_secs_f64();
+                        let (net_in, net_out) =
+                            powermetrics::compute_net_deltas(prev_counters, &cur);
                         let net = powermetrics::compute_net_rates(prev_counters, &cur, dt_s);
-                        // Read interface names from shared state (set by WiFi+Ethernet thread)
                         let (eth_iface, wifi_iface) = m
                             .lock()
                             .map(|mg| {
@@ -1892,110 +2083,173 @@ impl Sampler {
                                 )
                             })
                             .unwrap_or_default();
-                        let eth_net = if !eth_iface.is_empty() {
-                            powermetrics::compute_net_rates_iface(
+                        let (eth_in, eth_out, eth_net) = if !eth_iface.is_empty() {
+                            let (bi, bo) = powermetrics::compute_net_deltas_iface(
+                                prev_counters,
+                                &cur,
+                                &eth_iface,
+                            );
+                            let r = powermetrics::compute_net_rates_iface(
                                 prev_counters,
                                 &cur,
                                 dt_s,
                                 &eth_iface,
-                            )
+                            );
+                            (bi, bo, r)
                         } else {
-                            Default::default()
+                            (0, 0, Default::default())
                         };
-                        let wifi_net = if !wifi_iface.is_empty() {
-                            powermetrics::compute_net_rates_iface(
+                        let (wifi_in, wifi_out, wifi_net) = if !wifi_iface.is_empty() {
+                            let (bi, bo) = powermetrics::compute_net_deltas_iface(
+                                prev_counters,
+                                &cur,
+                                &wifi_iface,
+                            );
+                            let r = powermetrics::compute_net_rates_iface(
                                 prev_counters,
                                 &cur,
                                 dt_s,
                                 &wifi_iface,
-                            )
+                            );
+                            (bi, bo, r)
                         } else {
-                            Default::default()
+                            (0, 0, Default::default())
                         };
                         if let Ok(mut mg) = m.lock() {
                             mg.network = net;
                             mg.eth_network = eth_net;
                             mg.wifi_network = wifi_net;
+                            mg.cumulative.net_down_bytes += net_in;
+                            mg.cumulative.net_up_bytes += net_out;
+                            mg.cumulative.eth_down_bytes += eth_in;
+                            mg.cumulative.eth_up_bytes += eth_out;
+                            mg.cumulative.wifi_down_bytes += wifi_in;
+                            mg.cumulative.wifi_up_bytes += wifi_out;
                         }
                     }
-                    prev = Some((Instant::now(), cur));
-                    std::thread::sleep(dt);
+                    prev = Some((now, cur));
+                    if !stop.wait(dt) {
+                        break;
+                    }
                 }
             }));
         }
 
-        // ── USB + Power assertions ───────────────────────────────────────
+        // ── USB enumeration (+ optional full power assertions) ───────────
         {
             let m = shared.clone();
-            let running = running.clone();
-            // Per-port last measured watts (+ timestamp) for hysteresis.
-            let mut last_port_w: std::collections::HashMap<u32, (f32, Instant)> =
+            let full_assertions = options.full_power_assertions;
+            let mut prev_usb_bytes: std::collections::HashMap<u32, (u64, u64, Instant)> =
                 std::collections::HashMap::new();
-            const PORT_W_GRACE: Duration = Duration::from_secs(8);
-            spawn_periodic(&mut handles, &running, dt, move || {
+            let mut last_at: Option<Instant> = None;
+            spawn_periodic(&mut handles, &stop, dt, move || {
                 let usb = peripherals::list_usb_devices();
-                let asserts = peripherals::list_power_assertions();
-                let mut usb_ports = battery::read_usb_power_out_per_port();
-                // Bridge transient PowerOutDetails gaps: hold the last measured
-                // watts for a short grace window so a still-sourcing port doesn't
-                // flicker to 0 W while USB-PD renegotiates. Presence itself is
-                // governed by the sourcing flag, so an unplugged port (dropped
-                // from PortControllerInfo) disappears immediately regardless.
+                let asserts = if full_assertions {
+                    Some(peripherals::list_power_assertions())
+                } else {
+                    None
+                };
                 let now = Instant::now();
-                let live: std::collections::HashSet<u32> =
-                    usb_ports.iter().map(|p| p.port_index).collect();
-                last_port_w.retain(|k, _| live.contains(k));
-                for p in usb_ports.iter_mut() {
-                    if p.power_w > 0.0 {
-                        last_port_w.insert(p.port_index, (p.power_w, now));
-                    } else if let Some(&(w, t)) = last_port_w.get(&p.port_index) {
-                        if now.duration_since(t) <= PORT_W_GRACE {
-                            p.power_w = w;
+                let dt_h = last_at
+                    .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                    .unwrap_or(0.0);
+                last_at = Some(now);
+
+                let live_locs: std::collections::HashSet<u32> = usb
+                    .iter()
+                    .map(|d| d.location_id)
+                    .filter(|&loc| loc != 0)
+                    .collect();
+                prev_usb_bytes.retain(|loc, _| live_locs.contains(loc));
+
+                if let Ok(mut mg) = m.lock() {
+                    let (port_power, orphan_ports) =
+                        assign_usb_port_power(&mg.usb_power_per_port, &usb);
+                    mg.cumulative
+                        .usb_device_rates
+                        .retain(|loc, _| live_locs.contains(loc));
+
+                    for (i, d) in usb.iter().enumerate() {
+                        let watts = port_power[i]
+                            .unwrap_or(d.power_ma.unwrap_or(0) as f32 * 5.0 / 1000.0)
+                            as f64;
+                        if d.location_id != 0 {
+                            if dt_h > 0.0 {
+                                *mg.cumulative
+                                    .usb_device_wh
+                                    .entry(d.location_id)
+                                    .or_default() += watts * dt_h;
+                            }
+                            if let Some(&(pr, pw, pt)) = prev_usb_bytes.get(&d.location_id) {
+                                let dt_s = now.duration_since(pt).as_secs_f64();
+                                if (pr > 0 || pw > 0) && dt_s > 0.001 {
+                                    mg.cumulative.usb_device_rates.insert(
+                                        d.location_id,
+                                        (
+                                            d.bytes_read.saturating_sub(pr) as f64 / dt_s,
+                                            d.bytes_written.saturating_sub(pw) as f64 / dt_s,
+                                        ),
+                                    );
+                                }
+                            }
+                            prev_usb_bytes
+                                .insert(d.location_id, (d.bytes_read, d.bytes_written, now));
                         }
                     }
-                }
-                if let Ok(mut mg) = m.lock() {
+                    if dt_h > 0.0 {
+                        for &pi in &orphan_ports {
+                            let port = &mg.usb_power_per_port[pi];
+                            let (port_index, power_w) = (port.port_index, port.power_w);
+                            *mg.cumulative.usb_port_wh.entry(port_index).or_default() +=
+                                power_w as f64 * dt_h;
+                        }
+                    }
+
                     mg.usb_devices = usb;
-                    mg.power_assertions = asserts;
-                    // Not `.sum()`: a float sum over no ports is -0.0, which
-                    // JSON prints as "-0.0".
-                    mg.usb_power_out_w = usb_ports.iter().fold(0.0, |w, p| w + p.power_w);
-                    mg.usb_power_per_port = usb_ports;
+                    if let Some(a) = asserts {
+                        mg.power_assertions = a;
+                    }
                 }
             });
         }
 
-        // ── Bluetooth ────────────────────────────────────────────────────
+        // ── Bluetooth (sleeps full 10 s; StopSignal wakes immediately on Drop)
         {
             let m = shared.clone();
-            let running = running.clone();
-            // Read every BLUETOOTH_POLL_PERIOD, not every tick. The thread keeps
-            // ticking at `dt` and skips in between: spawn_periodic sleeps a whole
-            // period at a time and Drop joins the thread, so passing the 10 s
-            // period here would make dropping a Sampler take up to 10 s.
-            let mut next_poll = Instant::now();
-            spawn_periodic(&mut handles, &running, dt, move || {
-                if !peripherals::bluetooth_poll_due(&mut next_poll, Instant::now()) {
-                    return;
-                }
-                let devs = peripherals::read_bluetooth_devices();
-                let pw: f32 = devs.len() as f32 * BT_PERIPHERAL_W;
-                if let Ok(mut mg) = m.lock() {
-                    mg.bluetooth_devices = devs;
-                    mg.bluetooth_power_w = pw;
-                }
-            });
+            spawn_periodic(
+                &mut handles,
+                &stop,
+                peripherals::BLUETOOTH_POLL_PERIOD,
+                move || {
+                    let devs = peripherals::read_bluetooth_devices();
+                    let pw: f32 = devs.len() as f32 * BT_PERIPHERAL_W;
+                    if let Ok(mut mg) = m.lock() {
+                        mg.bluetooth_devices = devs;
+                        mg.bluetooth_power_w = pw;
+                    }
+                },
+            );
         }
 
-        // ── WiFi + Ethernet ──────────────────────────────────────────────
+        // ── WiFi + Ethernet (also integrates WiFi & BT estimated Wh every dt)
         {
             let m = shared.clone();
-            let running = running.clone();
             let mut wifi_reader = peripherals::WifiReader::default();
-            spawn_periodic(&mut handles, &running, dt, move || {
-                let wifi = wifi_reader.read();
+            let resolve_ssid = options.wifi_ssid;
+            let mut last_at: Option<Instant> = None;
+            spawn_periodic(&mut handles, &stop, dt, move || {
+                let wifi = wifi_reader.read_with_ssid(resolve_ssid);
                 let ethernet = peripherals::read_ethernet_info(&wifi.interface_name);
+                let now = Instant::now();
+                let dt_h = last_at
+                    .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
+                    .unwrap_or(0.0);
+                last_at = Some(now);
                 if let Ok(mut mg) = m.lock() {
+                    if dt_h > 0.0 {
+                        mg.cumulative.wifi_est_wh += wifi.estimated_power_w as f64 * dt_h;
+                        mg.cumulative.bluetooth_wh += mg.bluetooth_power_w as f64 * dt_h;
+                    }
                     mg.wifi = wifi;
                     mg.ethernet = ethernet;
                 }
@@ -2005,15 +2259,16 @@ impl Sampler {
         // ── Disk I/O → SSD power estimation (IORegistry counters, no subprocess)
         {
             let m = shared.clone();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 let mut prev = powermetrics::read_disk_counters();
                 let mut prev_time = Instant::now();
-                while running.load(Ordering::Relaxed) {
-                    std::thread::sleep(dt);
+                while stop.wait(dt) {
                     let cur = powermetrics::read_disk_counters();
                     let now = Instant::now();
                     let dt_s = now.duration_since(prev_time).as_secs_f64();
+                    let dr_delta = cur.0.saturating_sub(prev.0);
+                    let dw_delta = cur.1.saturating_sub(prev.1);
                     let disk = powermetrics::compute_disk_rates(&prev, &cur, dt_s);
                     let total_bps = disk.read_bytes_per_sec + disk.write_bytes_per_sec;
                     let max_bps = 3_000.0 * 1024.0 * 1024.0;
@@ -2022,6 +2277,9 @@ impl Sampler {
                     if let Ok(mut mg) = m.lock() {
                         mg.disk = disk;
                         mg.ssd_power_w = power;
+                        mg.cumulative.disk_read_bytes += dr_delta;
+                        mg.cumulative.disk_write_bytes += dw_delta;
+                        mg.cumulative.ssd_wh += power as f64 * (dt_s / 3600.0);
                     }
                     prev = cur;
                     prev_time = now;
@@ -2032,14 +2290,23 @@ impl Sampler {
         // ── Per-process energy ───────────────────────────────────────────
         {
             let m = shared.clone();
-            let running = running.clone();
+            let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                use crate::process_power::{refresh_due, ProcessTracker, NET_COUNTERS_REFRESH};
+                use crate::process_power::{
+                    refresh_due, ProcessScanner, ProcessTracker, NET_COUNTERS_IDLE_SECS,
+                    NET_COUNTERS_REFRESH,
+                };
+                let mut scanner = ProcessScanner::default();
                 let mut tracker = ProcessTracker::default();
                 let mut net = powermetrics::ProcNetCounters::new();
                 let mut net_read_at = None;
-                while running.load(Ordering::Relaxed) {
-                    let scan = read_all_process_energy();
+                let mut net_prev: std::collections::HashMap<(i32, u64), (u64, u64, Instant)> =
+                    std::collections::HashMap::new();
+                let mut net_rates: std::collections::HashMap<(i32, u64), (f64, f64)> =
+                    std::collections::HashMap::new();
+
+                while stop.is_running() {
+                    let (scan, unreadable) = scanner.scan();
                     // Stamp the scan before anything slower runs, so the time
                     // between two stamps is the time the energy deltas cover.
                     let now = Instant::now();
@@ -2049,19 +2316,76 @@ impl Sampler {
                     }
 
                     let mut report = tracker.update(&scan, now);
+
+                    // Update per-process network rates keyed by (pid, start_abstime)
+                    // and prune entries that are no longer among reported candidates.
+                    let live_identities: std::collections::HashSet<(i32, u64)> = report
+                        .candidates
+                        .iter()
+                        .map(|p| (p.pid, p.start_abstime))
+                        .collect();
+                    net_prev.retain(|id, _| live_identities.contains(id));
+                    net_rates.retain(|id, _| live_identities.contains(id));
+
+                    let mut fill_net = |p: &mut ProcessPower| {
+                        let id = (p.pid, p.start_abstime);
+                        if let Some(&(rx, tx)) = net.get(&p.pid) {
+                            p.net_rx_bytes = rx;
+                            p.net_tx_bytes = tx;
+                            if let Some(&(prx, ptx, pt)) = net_prev.get(&id) {
+                                let elapsed = now.duration_since(pt).as_secs_f64();
+                                if (rx, tx) != (prx, ptx) {
+                                    let dt_s = elapsed.max(0.01);
+                                    net_rates.insert(
+                                        id,
+                                        (
+                                            rx.saturating_sub(prx) as f64 / dt_s,
+                                            tx.saturating_sub(ptx) as f64 / dt_s,
+                                        ),
+                                    );
+                                    net_prev.insert(id, (rx, tx, now));
+                                } else if elapsed > NET_COUNTERS_IDLE_SECS {
+                                    net_rates.insert(id, (0.0, 0.0));
+                                }
+                            } else {
+                                net_prev.insert(id, (rx, tx, now));
+                            }
+                        }
+                        if p.alive {
+                            if let Some(&(nr, nt)) = net_rates.get(&id) {
+                                p.net_rx_bps = nr;
+                                p.net_tx_bps = nt;
+                            }
+                        }
+                    };
+                    for p in &mut report.candidates {
+                        fill_net(p);
+                    }
                     for p in &mut report.processes {
+                        let id = (p.pid, p.start_abstime);
                         if let Some(&(rx, tx)) = net.get(&p.pid) {
                             p.net_rx_bytes = rx;
                             p.net_tx_bytes = tx;
                         }
+                        if p.alive {
+                            if let Some(&(nr, nt)) = net_rates.get(&id) {
+                                p.net_rx_bps = nr;
+                                p.net_tx_bps = nt;
+                            }
+                        }
                     }
+
                     if let Ok(mut mg) = m.lock() {
+                        mg.unreadable_process_count = unreadable;
                         mg.all_procs_power_w = report.total_power_w;
                         mg.all_procs_energy_mj = report.total_energy_mj;
                         mg.top_processes = report.processes;
+                        mg.process_candidates = report.candidates;
                     }
 
-                    std::thread::sleep(dt);
+                    if !stop.wait(dt) {
+                        break;
+                    }
                 }
             }));
         }
@@ -2069,7 +2393,7 @@ impl Sampler {
         Self {
             shared,
             static_snapshot,
-            running,
+            stop,
             handles,
         }
     }
@@ -2081,9 +2405,6 @@ impl Sampler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // Why keep static fields outside shared mutex:
-        // they never change after startup, so reading them here avoids extra
-        // mutable traffic through the shared state that all workers contend on.
         m.gpu_cores = self.static_snapshot.gpu_cores;
         m.dram_gb = self.static_snapshot.dram_gb;
         m.ssd_model = self.static_snapshot.ssd_model.clone();
@@ -2095,7 +2416,7 @@ impl Sampler {
 
 impl Drop for Sampler {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.stop.stop();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
