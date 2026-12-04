@@ -7,13 +7,15 @@ use macpow::types::Metrics;
 use anyhow::Result;
 use app::App;
 use clap::Parser;
-use crossterm::cursor::Show;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
-use crossterm::terminal::{
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
+use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use crossterm::ExecutableCommand;
-use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::ExecutableCommand;
 use ratatui::Terminal;
 use std::io::{self, stdout, Write};
 use std::mem::ManuallyDrop;
@@ -230,7 +232,7 @@ enum TerminalInput {
 /// Waits up to `timeout` for input on the terminal open as `fd`.
 ///
 /// The TUI does this wait itself and only hands crossterm a terminal that is
-/// still there. crossterm 0.29 does not survive one that goes away: reading it
+/// still there. crossterm does not survive one that goes away: reading it
 /// returns end of file from then on, and the read loop of crossterm's event
 /// source (`UnixInternalEventSource::try_read`) leaves only with an event or
 /// with "would block". It never returns, so `event::poll` outlives its timeout,

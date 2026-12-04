@@ -2,7 +2,7 @@ use crate::ui::format::*;
 use crate::ui::state::{ProcessSlice, SessionState};
 use crate::ui::tree::TreeRow;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -233,19 +233,22 @@ pub fn draw_charts(
     let max_slots = (area.height / CHART_HEIGHT).max(1) as usize;
     let shown_keys = &keys[..keys.len().min(max_slots)];
 
-    let constraints: Vec<Constraint> = shown_keys
-        .iter()
-        .map(|_| Constraint::Length(CHART_HEIGHT))
-        .collect();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
-
     for (i, &key) in shown_keys.iter().enumerate() {
-        if i >= chunks.len() {
+        let y_offset = (i as u16).saturating_mul(CHART_HEIGHT);
+        if y_offset >= area.height {
             break;
         }
+        let slot_h = CHART_HEIGHT.min(area.height - y_offset);
+        let chart_area = Rect::new(area.x, area.y + y_offset, area.width, slot_h);
+        let axis_w = chart_area.width.min(6);
+        let axis_area = Rect::new(chart_area.x, chart_area.y, axis_w, chart_area.height);
+        let plot_area = Rect::new(
+            chart_area.x + axis_w,
+            chart_area.y,
+            chart_area.width - axis_w,
+            chart_area.height,
+        );
+
         let data = session.history.get(key);
         let current = session
             .current_by_key
@@ -262,13 +265,7 @@ pub fn draw_charts(
         };
         let pin_icon = if is_pinned { " [pinned]" } else { "" };
 
-        let chart_area = chunks[i];
-        let inner = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(6), Constraint::Min(0)])
-            .split(chart_area);
-
-        let vis_w = inner[1].width.saturating_sub(2) as usize;
+        let vis_w = plot_area.width.saturating_sub(2) as usize;
         let (skip, vis_len, vis_max) = match data {
             Some(b) => {
                 let s = b.len().saturating_sub(vis_w);
@@ -280,7 +277,7 @@ pub fn draw_charts(
         let scale_max = nice_scale(vis_max);
         let is_data = is_data_rate_key(key);
 
-        let scale_h = inner[0].height;
+        let scale_h = axis_area.height;
         let fmt_axis = |v: f64| -> String {
             if is_data {
                 human_rate(v)
@@ -301,7 +298,7 @@ pub fn draw_charts(
                 }
             })
             .collect();
-        f.render_widget(Paragraph::new(scale_lines), inner[0]);
+        f.render_widget(Paragraph::new(scale_lines), axis_area);
 
         let title_value = if is_data {
             human_rate(current)
@@ -322,8 +319,8 @@ pub fn draw_charts(
                 ),
                 title_style,
             ));
-        let chart_inner = block.inner(inner[1]);
-        f.render_widget(block, inner[1]);
+        let chart_inner = block.inner(plot_area);
+        f.render_widget(block, plot_area);
 
         if chart_inner.width == 0 || chart_inner.height == 0 || scale_max <= 0.0 {
             continue;

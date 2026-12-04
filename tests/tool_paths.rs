@@ -9,7 +9,7 @@ fn per_process_network_counters_do_not_depend_on_path() {
     // Process-wide, which is why this file holds a single test.
     std::env::set_var("PATH", "/nonexistent");
 
-    let counters = macpow::powermetrics::read_proc_net_counters();
+    let counters = macpow::io_counters::read_proc_net_counters();
 
     assert!(
         !counters.is_empty(),

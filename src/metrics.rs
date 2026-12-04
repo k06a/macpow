@@ -1,9 +1,9 @@
 use crate::battery;
 use crate::cf_utils;
+use crate::io_counters;
 use crate::iokit_ffi::*;
 use crate::ioreport::IOReportSampler;
 use crate::peripherals;
-use crate::powermetrics;
 use crate::smc::SmcConnection;
 use crate::types::*;
 use core_foundation_sys::dictionary::{CFDictionaryRef, CFMutableDictionaryRef};
@@ -1000,19 +1000,12 @@ pub fn read_audio_volume() -> (Option<f32>, bool) {
     }
 }
 
-#[allow(dead_code)]
 fn detect_audio_from_assertions(assertions: &[crate::types::PowerAssertion]) -> (bool, bool) {
     let device_active = assertions
         .iter()
         .any(|a| a.name.contains("BuiltInSpeakerDevice") || a.name.contains("audio-out"));
     let playing = assertions.iter().any(|a| a.name.contains("AudioTap"));
     (device_active, playing)
-}
-
-#[allow(dead_code)]
-fn read_audio_info(assertions: &[crate::types::PowerAssertion]) -> AudioInfo {
-    let (device_active, playing) = detect_audio_from_assertions(assertions);
-    build_audio_info(device_active, playing)
 }
 
 fn build_audio_info(device_active: bool, playing: bool) -> AudioInfo {
@@ -2065,15 +2058,15 @@ impl Sampler {
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                let mut prev: Option<(Instant, powermetrics::NetCounters)> = None;
+                let mut prev: Option<(Instant, io_counters::NetCounters)> = None;
                 while stop.is_running() {
-                    let cur = powermetrics::read_net_counters();
+                    let cur = io_counters::read_net_counters();
                     let now = Instant::now();
                     if let Some((prev_time, ref prev_counters)) = prev {
                         let dt_s = now.duration_since(prev_time).as_secs_f64();
                         let (net_in, net_out) =
-                            powermetrics::compute_net_deltas(prev_counters, &cur);
-                        let net = powermetrics::compute_net_rates(prev_counters, &cur, dt_s);
+                            io_counters::compute_net_deltas(prev_counters, &cur);
+                        let net = io_counters::compute_net_rates(prev_counters, &cur, dt_s);
                         let (eth_iface, wifi_iface) = m
                             .lock()
                             .map(|mg| {
@@ -2084,12 +2077,12 @@ impl Sampler {
                             })
                             .unwrap_or_default();
                         let (eth_in, eth_out, eth_net) = if !eth_iface.is_empty() {
-                            let (bi, bo) = powermetrics::compute_net_deltas_iface(
+                            let (bi, bo) = io_counters::compute_net_deltas_iface(
                                 prev_counters,
                                 &cur,
                                 &eth_iface,
                             );
-                            let r = powermetrics::compute_net_rates_iface(
+                            let r = io_counters::compute_net_rates_iface(
                                 prev_counters,
                                 &cur,
                                 dt_s,
@@ -2100,12 +2093,12 @@ impl Sampler {
                             (0, 0, Default::default())
                         };
                         let (wifi_in, wifi_out, wifi_net) = if !wifi_iface.is_empty() {
-                            let (bi, bo) = powermetrics::compute_net_deltas_iface(
+                            let (bi, bo) = io_counters::compute_net_deltas_iface(
                                 prev_counters,
                                 &cur,
                                 &wifi_iface,
                             );
-                            let r = powermetrics::compute_net_rates_iface(
+                            let r = io_counters::compute_net_rates_iface(
                                 prev_counters,
                                 &cur,
                                 dt_s,
@@ -2261,15 +2254,15 @@ impl Sampler {
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                let mut prev = powermetrics::read_disk_counters();
+                let mut prev = io_counters::read_disk_counters();
                 let mut prev_time = Instant::now();
                 while stop.wait(dt) {
-                    let cur = powermetrics::read_disk_counters();
+                    let cur = io_counters::read_disk_counters();
                     let now = Instant::now();
                     let dt_s = now.duration_since(prev_time).as_secs_f64();
                     let dr_delta = cur.0.saturating_sub(prev.0);
                     let dw_delta = cur.1.saturating_sub(prev.1);
-                    let disk = powermetrics::compute_disk_rates(&prev, &cur, dt_s);
+                    let disk = io_counters::compute_disk_rates(&prev, &cur, dt_s);
                     let total_bps = disk.read_bytes_per_sec + disk.write_bytes_per_sec;
                     let max_bps = 3_000.0 * 1024.0 * 1024.0;
                     let utilization = (total_bps / max_bps).clamp(0.0, 1.0) as f32;
@@ -2298,7 +2291,7 @@ impl Sampler {
                 };
                 let mut scanner = ProcessScanner::default();
                 let mut tracker = ProcessTracker::default();
-                let mut net = powermetrics::ProcNetCounters::new();
+                let mut net = io_counters::ProcNetCounters::new();
                 let mut net_read_at = None;
                 let mut net_prev: std::collections::HashMap<(i32, u64), (u64, u64, Instant)> =
                     std::collections::HashMap::new();
@@ -2311,7 +2304,7 @@ impl Sampler {
                     // between two stamps is the time the energy deltas cover.
                     let now = Instant::now();
                     if refresh_due(net_read_at, now, NET_COUNTERS_REFRESH) {
-                        net = powermetrics::read_proc_net_counters();
+                        net = io_counters::read_proc_net_counters();
                         net_read_at = Some(now);
                     }
 

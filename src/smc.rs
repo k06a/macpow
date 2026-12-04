@@ -61,7 +61,6 @@ fn fourcc(s: &str) -> u32 {
     (b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | (b[3] as u32)
 }
 
-#[allow(dead_code)]
 fn fourcc_to_str(v: u32) -> String {
     let bytes = [(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8];
     String::from_utf8_lossy(&bytes).into_owned()
@@ -74,7 +73,7 @@ const TYPE_IOFT: u32 = u32::from_be_bytes(*b"ioft");
 /// FourCC for `sp78` (signed fixed-point 7.8).
 const TYPE_SP78: u32 = 0x73703738;
 /// FourCC for `ui32`.
-#[allow(dead_code)]
+#[cfg(test)]
 const TYPE_UI32: u32 = 0x75693332;
 
 /// Decode the payload of a numeric SMC key (`flt `, `ioft`, `sp78`).
@@ -676,26 +675,6 @@ impl SmcConnection {
                 })
             })
             .collect()
-    }
-
-    // ── keyboard backlight ───────────────────────────────────────────────────
-
-    /// Read keyboard backlight level (0.0–1.0). Returns 0 if not available.
-    #[allow(dead_code)]
-    pub fn read_keyboard_backlight(&mut self) -> f32 {
-        // Try LKSB key first, then LKBR
-        if let Ok((info, bytes)) = self.read_key_raw("LKSB") {
-            if info.data_size >= 2 {
-                return bytes[1] as f32 / 255.0;
-            }
-            if info.data_size == 1 {
-                return bytes[0] as f32 / 255.0;
-            }
-        }
-        if let Ok(v) = self.read_f32("LKBR") {
-            return v;
-        }
-        0.0
     }
 
     // ── system power ─────────────────────────────────────────────────────────

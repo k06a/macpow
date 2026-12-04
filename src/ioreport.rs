@@ -69,18 +69,14 @@ extern "C" {
     ) -> CFDictionaryRef;
 
     fn IOReportChannelGetGroup(ch: CFDictionaryRef) -> CFStringRef;
-    #[allow(dead_code)]
     fn IOReportChannelGetSubGroup(ch: CFDictionaryRef) -> CFStringRef;
     fn IOReportChannelGetChannelName(ch: CFDictionaryRef) -> CFStringRef;
     fn IOReportChannelGetUnitLabel(ch: CFDictionaryRef) -> CFStringRef;
     fn IOReportChannelGetChannelID(ch: CFDictionaryRef) -> u64;
     fn IOReportSimpleGetIntegerValue(ch: CFDictionaryRef, idx: i32) -> i64;
 
-    #[allow(dead_code)]
     fn IOReportStateGetCount(ch: CFDictionaryRef) -> i32;
-    #[allow(dead_code)]
     fn IOReportStateGetNameForIndex(ch: CFDictionaryRef, idx: i32) -> CFStringRef;
-    #[allow(dead_code)]
     fn IOReportStateGetResidency(ch: CFDictionaryRef, idx: i32) -> i64;
 }
 

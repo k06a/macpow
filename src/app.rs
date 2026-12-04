@@ -4,7 +4,8 @@ use crate::ui::state::{MetricsSma, ProcessSlice, SessionState};
 use crate::ui::tree::build_visible_rows;
 use macpow::metrics::SamplerOptions;
 use macpow::types::*;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::crossterm;
+use ratatui::layout::Rect;
 use ratatui::Frame;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -483,18 +484,17 @@ impl App {
         };
         let chart_h = chart_slots as u16 * CHART_HEIGHT;
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(0),
-                Constraint::Length(chart_h),
-                Constraint::Length(1),
-            ])
-            .split(area);
+        let footer_h = area.height.min(1);
+        let chart_h = chart_h.min(area.height.saturating_sub(footer_h));
+        let tree_h = area.height.saturating_sub(chart_h + footer_h);
+
+        let tree_area = Rect::new(area.x, area.y, area.width, tree_h);
+        let chart_area = Rect::new(area.x, area.y + tree_h, area.width, chart_h);
+        let footer_area = Rect::new(area.x, area.y + tree_h + chart_h, area.width, footer_h);
 
         let vp = draw_tree_buf(
             f,
-            chunks[0],
+            tree_area,
             &rows,
             self.cursor,
             &self.collapsed,
@@ -509,11 +509,11 @@ impl App {
             .collect();
 
         if chart_h > 0 {
-            draw_charts(f, chunks[1], &chart_keys, &self.pinned, &self.session);
+            draw_charts(f, chart_area, &chart_keys, &self.pinned, &self.session);
         }
         draw_footer(
             f,
-            chunks[2],
+            footer_area,
             self.sma_window,
             self.interval_ms,
             self.proc_slice,
