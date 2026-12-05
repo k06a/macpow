@@ -295,14 +295,22 @@ struct Tracked {
     last_seen: Instant,
     disk_read_bytes: u64,
     disk_write_bytes: u64,
+    session_disk_read: u64,
+    session_disk_write: u64,
     disk_prev: (u64, u64, Instant),
     disk_rates: (f64, f64),
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    session_net_rx: u64,
+    session_net_tx: u64,
+    net_prev: Option<(u64, u64, Instant)>,
+    net_rates: (f64, f64),
     phys_mem_bytes: u64,
 }
 
 impl Tracked {
-    /// Starts tracking at the current counter value: energy the process used
-    /// before we first saw it is not part of this session.
+    /// Starts tracking at the current counter value: energy and I/O the process
+    /// did before we first saw it are not part of this session.
     fn new(sample: &ProcessSample, now: Instant) -> Self {
         let mut window = EnergyWindow::default();
         window.push(now, 0);
@@ -315,8 +323,16 @@ impl Tracked {
             last_seen: now,
             disk_read_bytes: sample.disk_read_bytes,
             disk_write_bytes: sample.disk_write_bytes,
+            session_disk_read: 0,
+            session_disk_write: 0,
             disk_prev: (sample.disk_read_bytes, sample.disk_write_bytes, now),
             disk_rates: (0.0, 0.0),
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            session_net_rx: 0,
+            session_net_tx: 0,
+            net_prev: None,
+            net_rates: (0.0, 0.0),
             phys_mem_bytes: sample.phys_mem_bytes,
         }
     }
@@ -334,13 +350,17 @@ impl Tracked {
             disk_read_bytes: self.disk_read_bytes,
             disk_write_bytes: self.disk_write_bytes,
             phys_mem_bytes: self.phys_mem_bytes,
-            net_rx_bytes: 0,
-            net_tx_bytes: 0,
+            net_rx_bytes: self.net_rx_bytes,
+            net_tx_bytes: self.net_tx_bytes,
             start_abstime: self.start_abstime,
+            session_disk_read_bytes: self.session_disk_read,
+            session_disk_write_bytes: self.session_disk_write,
+            session_net_rx_bytes: self.session_net_rx,
+            session_net_tx_bytes: self.session_net_tx,
             disk_read_bps: if alive { self.disk_rates.0 } else { 0.0 },
             disk_write_bps: if alive { self.disk_rates.1 } else { 0.0 },
-            net_rx_bps: 0.0,
-            net_tx_bps: 0.0,
+            net_rx_bps: if alive { self.net_rates.0 } else { 0.0 },
+            net_tx_bps: if alive { self.net_rates.1 } else { 0.0 },
         }
     }
 }
@@ -348,54 +368,78 @@ impl Tracked {
 /// Result of one [`ProcessTracker::update`].
 #[derive(Debug, Default)]
 pub struct ProcessReport {
-    /// Top processes by session energy, highest first. Network counters are
-    /// left at zero; the tracker does not know them.
+    /// Top processes by session energy, highest first.
     pub processes: Vec<ProcessPower>,
-    /// Union of top processes by session energy, current power, and memory
-    /// footprint so alternate UI slices never miss a newly active process.
+    /// Union of top processes across CPU energy/power, Disk I/O, Network I/O,
+    /// and memory footprint so switching UI modes/slices never misses a process.
     pub candidates: Vec<ProcessPower>,
     /// Power of all tracked processes together: their energy over the last
-    /// [`POWER_WINDOW`] divided by that whole window. A process's own power is
-    /// divided only by the part of the window it has been seen in, so for one
-    /// window after a process appears the total counts it at less than its
-    /// row (and for one window after it exits, at more).
+    /// [`POWER_WINDOW`] divided by that whole window.
     pub total_power_w: f32,
     /// Energy of all tracked processes since the tracker started. Never
     /// decreases, also not when exited processes are forgotten.
     pub total_energy_mj: f64,
+    /// Combined disk throughput (`read + write`, B/s) across alive tracked processes.
+    pub total_disk_bps: f64,
+    /// Monotonic session disk bytes (`read + write`) across all tracked processes.
+    pub total_disk_bytes: u64,
+    /// Combined network throughput (`rx + tx`, B/s) across alive tracked processes.
+    pub total_net_bps: f64,
+    /// Monotonic session network bytes (`rx + tx`) across all tracked processes.
+    pub total_net_bytes: u64,
 }
 
-/// Turns successive process scans into per-process power and session energy.
+/// Turns successive process scans into per-process power, disk, and network accounting.
 #[derive(Default)]
 pub struct ProcessTracker {
     known: HashMap<i32, Tracked>,
     /// Every delta ever attributed, summed. Kept apart from `known` so that
     /// forgetting a process cannot lower the total.
     session_nj: u64,
+    session_disk_bytes: u64,
+    session_net_bytes: u64,
     window: EnergyWindow,
 }
 
 impl ProcessTracker {
-    /// Accounts for one scan taken at `now`.
+    /// Accounts for one scan taken at `now` (without per-process network counters).
     pub fn update(&mut self, scan: &ProcessScan, now: Instant) -> ProcessReport {
+        self.update_with_net(scan, &HashMap::new(), now)
+    }
+
+    /// Accounts for one scan and optional `nettop` per-process byte counters at `now`.
+    pub fn update_with_net(
+        &mut self,
+        scan: &ProcessScan,
+        net: &HashMap<i32, (u64, u64)>,
+        now: Instant,
+    ) -> ProcessReport {
         for (&pid, sample) in scan {
             let tracked = match self.known.entry(pid) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    entry.insert(Tracked::new(sample, now));
+                    let mut tr = Tracked::new(sample, now);
+                    if let Some(&(rx, tx)) = net.get(&pid) {
+                        tr.net_rx_bytes = rx;
+                        tr.net_tx_bytes = tx;
+                        tr.net_prev = Some((rx, tx, now));
+                    }
+                    entry.insert(tr);
                     continue;
                 }
             };
-            // A different start_abstime, a different name or a counter that
-            // went backwards means the pid now belongs to another process:
-            // start over instead of billing the newcomer for the difference
-            // between two unrelated counters.
             let start_changed = sample.start_abstime != 0
                 && tracked.start_abstime != 0
                 && sample.start_abstime != tracked.start_abstime;
             if start_changed || tracked.name != sample.name || sample.energy_nj < tracked.energy_nj
             {
-                *tracked = Tracked::new(sample, now);
+                let mut tr = Tracked::new(sample, now);
+                if let Some(&(rx, tx)) = net.get(&pid) {
+                    tr.net_rx_bytes = rx;
+                    tr.net_tx_bytes = tx;
+                    tr.net_prev = Some((rx, tx, now));
+                }
+                *tracked = tr;
                 continue;
             }
             let delta_nj = sample.energy_nj - tracked.energy_nj;
@@ -403,6 +447,16 @@ impl ProcessTracker {
             tracked.session_nj += delta_nj;
             tracked.window.push(now, tracked.session_nj);
             tracked.last_seen = now;
+
+            let d_read = sample
+                .disk_read_bytes
+                .saturating_sub(tracked.disk_read_bytes);
+            let d_write = sample
+                .disk_write_bytes
+                .saturating_sub(tracked.disk_write_bytes);
+            tracked.session_disk_read += d_read;
+            tracked.session_disk_write += d_write;
+            self.session_disk_bytes += d_read + d_write;
 
             let cur_disk = (sample.disk_read_bytes, sample.disk_write_bytes);
             let (pr, pw, prev_t) = tracked.disk_prev;
@@ -421,11 +475,54 @@ impl ProcessTracker {
             tracked.disk_read_bytes = sample.disk_read_bytes;
             tracked.disk_write_bytes = sample.disk_write_bytes;
             tracked.phys_mem_bytes = sample.phys_mem_bytes;
+
+            if let Some(&(rx, tx)) = net.get(&pid) {
+                match tracked.net_prev {
+                    Some((prx, ptx, pt)) => {
+                        let d_rx = rx.saturating_sub(tracked.net_rx_bytes);
+                        let d_tx = tx.saturating_sub(tracked.net_tx_bytes);
+                        tracked.session_net_rx += d_rx;
+                        tracked.session_net_tx += d_tx;
+                        self.session_net_bytes += d_rx + d_tx;
+
+                        let net_elapsed = now.duration_since(pt).as_secs_f64();
+                        if (rx, tx) != (prx, ptx) {
+                            let dt_s = net_elapsed.max(0.01);
+                            tracked.net_rates = (
+                                rx.saturating_sub(prx) as f64 / dt_s,
+                                tx.saturating_sub(ptx) as f64 / dt_s,
+                            );
+                            tracked.net_prev = Some((rx, tx, now));
+                        } else if net_elapsed > NET_COUNTERS_IDLE_SECS {
+                            tracked.net_rates = (0.0, 0.0);
+                        }
+                    }
+                    None => {
+                        tracked.net_prev = Some((rx, tx, now));
+                    }
+                }
+                tracked.net_rx_bytes = rx;
+                tracked.net_tx_bytes = tx;
+            } else if let Some((_, _, pt)) = tracked.net_prev {
+                if now.duration_since(pt).as_secs_f64() > NET_COUNTERS_IDLE_SECS {
+                    tracked.net_rates = (0.0, 0.0);
+                }
+            }
+
             self.session_nj += delta_nj;
         }
         self.known
             .retain(|_, tracked| now.duration_since(tracked.last_seen) < KEEP_DEAD_FOR);
         self.window.push(now, self.session_nj);
+
+        let mut total_disk_bps = 0.0f64;
+        let mut total_net_bps = 0.0f64;
+        for (pid, tr) in &self.known {
+            if scan.contains_key(pid) {
+                total_disk_bps += tr.disk_rates.0 + tr.disk_rates.1;
+                total_net_bps += tr.net_rates.0 + tr.net_rates.1;
+            }
+        }
 
         let mut top: Vec<(i32, &Tracked)> = self
             .known
@@ -433,32 +530,46 @@ impl ProcessTracker {
             .filter(|(_, tracked)| tracked.session_nj > 0)
             .map(|(&pid, tracked)| (pid, tracked))
             .collect();
-        // Ties broken by pid so the order does not depend on hash order.
         top.sort_unstable_by(|a, b| b.1.session_nj.cmp(&a.1.session_nj).then(a.0.cmp(&b.0)));
 
         let mut candidate_pids: std::collections::HashSet<i32> =
             top.iter().take(MAX_REPORTED).map(|(pid, _)| *pid).collect();
 
-        // Also include top active processes by current power and by physical memory
-        // so switching slices in the UI immediately surfaces new heavy processes.
-        let mut by_power: Vec<(i32, f32)> = self
-            .known
-            .iter()
-            .filter(|(pid, _)| scan.contains_key(pid))
-            .map(|(&pid, tr)| (pid, tr.window.power_w()))
-            .filter(|(_, w)| *w > 0.0)
-            .collect();
-        by_power.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        candidate_pids.extend(by_power.into_iter().take(MAX_REPORTED).map(|(pid, _)| pid));
+        let mut pick_top_f64 = |f: fn(&Tracked, bool) -> f64| {
+            let mut v: Vec<(i32, f64)> = self
+                .known
+                .iter()
+                .map(|(&pid, tr)| (pid, f(tr, scan.contains_key(&pid))))
+                .filter(|(_, val)| *val > 0.0)
+                .collect();
+            v.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            candidate_pids.extend(v.into_iter().take(MAX_REPORTED).map(|(pid, _)| pid));
+        };
 
-        let mut by_mem: Vec<(i32, u64)> = self
-            .known
-            .iter()
-            .filter(|(pid, tr)| scan.contains_key(pid) && tr.phys_mem_bytes > 0)
-            .map(|(&pid, tr)| (pid, tr.phys_mem_bytes))
-            .collect();
-        by_mem.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        candidate_pids.extend(by_mem.into_iter().take(MAX_REPORTED).map(|(pid, _)| pid));
+        pick_top_f64(|tr, alive| {
+            if alive {
+                tr.window.power_w() as f64
+            } else {
+                0.0
+            }
+        });
+        pick_top_f64(|tr, alive| if alive { tr.phys_mem_bytes as f64 } else { 0.0 });
+        pick_top_f64(|tr, _| (tr.session_disk_read + tr.session_disk_write) as f64);
+        pick_top_f64(|tr, alive| {
+            if alive {
+                tr.disk_rates.0 + tr.disk_rates.1
+            } else {
+                0.0
+            }
+        });
+        pick_top_f64(|tr, _| (tr.session_net_rx + tr.session_net_tx) as f64);
+        pick_top_f64(|tr, alive| {
+            if alive {
+                tr.net_rates.0 + tr.net_rates.1
+            } else {
+                0.0
+            }
+        });
 
         top.truncate(MAX_REPORTED);
 
@@ -482,6 +593,10 @@ impl ProcessTracker {
             candidates,
             total_power_w: self.window.power_w(),
             total_energy_mj: self.session_nj as f64 / 1e6,
+            total_disk_bps,
+            total_disk_bytes: self.session_disk_bytes,
+            total_net_bps,
+            total_net_bytes: self.session_net_bytes,
         }
     }
 }

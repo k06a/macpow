@@ -187,9 +187,10 @@ pub fn usage_bar(pct: f32) -> &'static str {
 pub fn normalize_shortcut_char(c: char) -> char {
     match c {
         // Cyrillic JCUKEN physical equivalents of Latin shortcuts:
-        // q -> й, r -> к, s -> ы, a -> ф, i -> ш, h -> р, j -> о, k -> л, l -> д
+        // q -> й, r -> к, m -> ь, s -> ы, a -> ф, i -> ш, h -> р, j -> о, k -> л, l -> д
         'й' | 'Й' => 'q',
         'к' | 'К' => 'r',
+        'ь' | 'Ь' => 'm',
         'ы' | 'Ы' => 's',
         'ф' | 'Ф' => 'a',
         'ш' | 'Ш' => 'i',
@@ -204,7 +205,14 @@ pub fn normalize_shortcut_char(c: char) -> char {
 pub fn is_data_rate_key(key: &str) -> bool {
     matches!(
         key,
-        "eth_down" | "eth_up" | "wifi_down" | "wifi_up" | "disk_read" | "disk_write"
+        "eth_down"
+            | "eth_up"
+            | "wifi_down"
+            | "wifi_up"
+            | "disk_read"
+            | "disk_write"
+            | "software_disk"
+            | "software_net"
     ) || key.starts_with("usb_r.")
         || key.starts_with("usb_w.")
         || key.starts_with("pio.")

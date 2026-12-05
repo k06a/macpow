@@ -2280,23 +2280,18 @@ impl Sampler {
             }));
         }
 
-        // ── Per-process energy ───────────────────────────────────────────
+        // ── Per-process energy + Disk/Network I/O ────────────────────────
         {
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 use crate::process_power::{
-                    refresh_due, ProcessScanner, ProcessTracker, NET_COUNTERS_IDLE_SECS,
-                    NET_COUNTERS_REFRESH,
+                    refresh_due, ProcessScanner, ProcessTracker, NET_COUNTERS_REFRESH,
                 };
                 let mut scanner = ProcessScanner::default();
                 let mut tracker = ProcessTracker::default();
                 let mut net = io_counters::ProcNetCounters::new();
                 let mut net_read_at = None;
-                let mut net_prev: std::collections::HashMap<(i32, u64), (u64, u64, Instant)> =
-                    std::collections::HashMap::new();
-                let mut net_rates: std::collections::HashMap<(i32, u64), (f64, f64)> =
-                    std::collections::HashMap::new();
 
                 while stop.is_running() {
                     let (scan, unreadable) = scanner.scan();
@@ -2308,70 +2303,16 @@ impl Sampler {
                         net_read_at = Some(now);
                     }
 
-                    let mut report = tracker.update(&scan, now);
-
-                    // Update per-process network rates keyed by (pid, start_abstime)
-                    // and prune entries that are no longer among reported candidates.
-                    let live_identities: std::collections::HashSet<(i32, u64)> = report
-                        .candidates
-                        .iter()
-                        .map(|p| (p.pid, p.start_abstime))
-                        .collect();
-                    net_prev.retain(|id, _| live_identities.contains(id));
-                    net_rates.retain(|id, _| live_identities.contains(id));
-
-                    let mut fill_net = |p: &mut ProcessPower| {
-                        let id = (p.pid, p.start_abstime);
-                        if let Some(&(rx, tx)) = net.get(&p.pid) {
-                            p.net_rx_bytes = rx;
-                            p.net_tx_bytes = tx;
-                            if let Some(&(prx, ptx, pt)) = net_prev.get(&id) {
-                                let elapsed = now.duration_since(pt).as_secs_f64();
-                                if (rx, tx) != (prx, ptx) {
-                                    let dt_s = elapsed.max(0.01);
-                                    net_rates.insert(
-                                        id,
-                                        (
-                                            rx.saturating_sub(prx) as f64 / dt_s,
-                                            tx.saturating_sub(ptx) as f64 / dt_s,
-                                        ),
-                                    );
-                                    net_prev.insert(id, (rx, tx, now));
-                                } else if elapsed > NET_COUNTERS_IDLE_SECS {
-                                    net_rates.insert(id, (0.0, 0.0));
-                                }
-                            } else {
-                                net_prev.insert(id, (rx, tx, now));
-                            }
-                        }
-                        if p.alive {
-                            if let Some(&(nr, nt)) = net_rates.get(&id) {
-                                p.net_rx_bps = nr;
-                                p.net_tx_bps = nt;
-                            }
-                        }
-                    };
-                    for p in &mut report.candidates {
-                        fill_net(p);
-                    }
-                    for p in &mut report.processes {
-                        let id = (p.pid, p.start_abstime);
-                        if let Some(&(rx, tx)) = net.get(&p.pid) {
-                            p.net_rx_bytes = rx;
-                            p.net_tx_bytes = tx;
-                        }
-                        if p.alive {
-                            if let Some(&(nr, nt)) = net_rates.get(&id) {
-                                p.net_rx_bps = nr;
-                                p.net_tx_bps = nt;
-                            }
-                        }
-                    }
+                    let report = tracker.update_with_net(&scan, &net, now);
 
                     if let Ok(mut mg) = m.lock() {
                         mg.unreadable_process_count = unreadable;
                         mg.all_procs_power_w = report.total_power_w;
                         mg.all_procs_energy_mj = report.total_energy_mj;
+                        mg.all_procs_disk_bps = report.total_disk_bps;
+                        mg.all_procs_disk_bytes = report.total_disk_bytes;
+                        mg.all_procs_net_bps = report.total_net_bps;
+                        mg.all_procs_net_bytes = report.total_net_bytes;
                         mg.top_processes = report.processes;
                         mg.process_candidates = report.candidates;
                     }

@@ -1,5 +1,5 @@
 use crate::ui::format::*;
-use crate::ui::state::{ProcessSlice, SessionState};
+use crate::ui::state::{ProcessSlice, SessionState, SoftwareMode};
 use crate::ui::tree::TreeRow;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -222,9 +222,9 @@ pub fn draw_tree_buf(
             right_str(buf, tot_x, y, COL_TOT, &row.total, DIM);
         }
 
-        // Zero-allocation inline sparkline column
+        // Zero-allocation inline sparkline column (uses mode-specific chart_key)
         if spark_w > 0 {
-            if let Some(key) = row.key {
+            if let Some(key) = row.chart_key.or(row.key) {
                 if let Some(hist) = session.history.get(key) {
                     let w = spark_w as usize;
                     let skip = hist.len().saturating_sub(w);
@@ -413,6 +413,7 @@ pub fn draw_footer(
     area: Rect,
     sma_window: u32,
     interval_ms: u64,
+    sw_mode: SoftwareMode,
     proc_slice: ProcessSlice,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -420,15 +421,18 @@ pub fn draw_footer(
     }
     let key_style = Style::default().fg(Color::Yellow);
     let plain = Style::default();
-    let sort_lbl = format!(" sort:{}  ", proc_slice.label());
+    let mode_lbl = format!(" sw:{}  ", sw_mode.short_label());
+    let sort_lbl = format!(" sort:{}  ", proc_slice.label_for(sw_mode));
     let avg_lbl = format!(" avg:{sma_window}s  ");
     let int_lbl = format!(" {interval_ms}ms  ");
 
-    let segments: [(&str, Style); 22] = [
+    let segments: [(&str, Style); 24] = [
         (" q", key_style),
         (" quit  ", plain),
         ("r", key_style),
         (" reset  ", plain),
+        ("m/tab", key_style),
+        (&mode_lbl, plain),
         ("s", key_style),
         (&sort_lbl, plain),
         ("a", key_style),

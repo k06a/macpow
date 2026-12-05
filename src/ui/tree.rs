@@ -24,6 +24,7 @@ pub struct TreeRow {
     pub label_style: Style,
     pub current_style: Style,
     pub key: Option<&'static str>,
+    pub chart_key: Option<&'static str>,
     pub parent: Option<&'static str>,
     pub has_children: bool,
     pub pinned: bool,
@@ -207,6 +208,7 @@ impl TreeRow {
             label_style: style.fg(style.fg.unwrap_or(power_color(w.abs()))),
             current_style: Style::default().fg(power_color(w.abs())),
             key: Some(key),
+            chart_key: Some(key),
             parent,
             has_children: false,
             pinned,
@@ -234,6 +236,7 @@ impl TreeRow {
             label_style: style,
             current_style: style,
             key,
+            chart_key: key,
             parent,
             has_children: false,
             pinned: false,
@@ -253,6 +256,7 @@ impl TreeRow {
             label_style: DIM,
             current_style: DIM,
             key: None,
+            chart_key: None,
             parent: None,
             has_children: false,
             pinned: false,
@@ -338,6 +342,7 @@ pub fn build_visible_rows(
     session: &mut SessionState,
     collapsed: &mut HashSet<&'static str>,
     pinned: &[&'static str],
+    sw_mode: SoftwareMode,
     proc_slice: ProcessSlice,
     machine_name: &str,
     term_height: u16,
@@ -2009,9 +2014,16 @@ pub fn build_visible_rows(
         }
     }
 
-    // ── Software (standalone collapsible section after the hardware tree)
+    // ── Software (standalone collapsible section with Power / Disk / Network modes)
     rows.push(TreeRow::separator());
     let all_sw_energy = (m.all_procs_energy_mj - session.proc_total_baseline).max(0.0);
+    let all_sw_disk = m
+        .all_procs_disk_bytes
+        .saturating_sub(session.proc_disk_total_baseline);
+    let all_sw_net = m
+        .all_procs_net_bytes
+        .saturating_sub(session.proc_net_total_baseline);
+
     let visible_tree_rows = rows.len();
     let max_chart_h = (term_height.saturating_sub(MIN_TREE_HEIGHT + 1)) as usize;
     let max_charts = (max_chart_h / CHART_HEIGHT as usize).max(1);
@@ -2026,37 +2038,89 @@ pub fn build_visible_rows(
     session
         .current_by_key
         .insert("software", m.all_procs_power_w as f64);
+    session
+        .current_by_key
+        .insert("software_disk", m.all_procs_disk_bps);
+    session
+        .current_by_key
+        .insert("software_net", m.all_procs_net_bps);
+
     let hidden_note = if m.unreadable_process_count > 0 {
         format!(", {} sys hidden", m.unreadable_process_count)
     } else {
         String::new()
     };
-    let sw_color = power_color(m.all_procs_power_w);
-    let mut sw_row = TreeRow::pw(
-        "software",
-        None,
-        "",
-        &format!(
-            "Software (top {} by {}{})",
-            proc_limit,
-            proc_slice.label(),
-            hidden_note
-        ),
-        m.all_procs_power_w + 0.0,
-        all_sw_energy / 3600.0 / 1000.0,
-        Style::default().fg(sw_color).add_modifier(Modifier::BOLD),
-        pin("software"),
-    )
+    let sw_header_label = format!(
+        "Software · {} (top {} by {}{})",
+        sw_mode.title_tag(),
+        proc_limit,
+        proc_slice.label_for(sw_mode),
+        hidden_note
+    );
+
+    let mut sw_row = match sw_mode {
+        SoftwareMode::Power => {
+            let sw_color = power_color(m.all_procs_power_w);
+            let mut r = TreeRow::pw(
+                "software",
+                None,
+                "",
+                &sw_header_label,
+                m.all_procs_power_w + 0.0,
+                all_sw_energy / 3600.0 / 1000.0,
+                Style::default().fg(sw_color).add_modifier(Modifier::BOLD),
+                pin("software"),
+            );
+            r.current = fmt_adaptive_power(m.all_procs_power_w);
+            r.current_style = Style::default().fg(sw_color);
+            r
+        }
+        SoftwareMode::Disk => {
+            session
+                .labels
+                .insert("software_disk", sw_header_label.clone());
+            let mut r = TreeRow::info(
+                Some("software"),
+                None,
+                "",
+                &sw_header_label,
+                &human_rate(m.all_procs_disk_bps),
+                &human_bytes(all_sw_disk as f64),
+                DATA_STYLE.add_modifier(Modifier::BOLD),
+            );
+            r.current_style = DATA_STYLE;
+            r.chart_key = Some("software_disk");
+            r.pinned = pin("software_disk");
+            r
+        }
+        SoftwareMode::Network => {
+            session
+                .labels
+                .insert("software_net", sw_header_label.clone());
+            let mut r = TreeRow::info(
+                Some("software"),
+                None,
+                "",
+                &sw_header_label,
+                &human_rate(m.all_procs_net_bps),
+                &human_bytes(all_sw_net as f64),
+                DATA_STYLE.add_modifier(Modifier::BOLD),
+            );
+            r.current_style = DATA_STYLE;
+            r.chart_key = Some("software_net");
+            r.pinned = pin("software_net");
+            r
+        }
+    }
     .with_children(true);
     if m.dram_gb > 0 {
         sw_row.mem = format!("{:.0}/{} GB", m.mem_used_gb, m.dram_gb);
     }
-    sw_row.current = fmt_adaptive_power(m.all_procs_power_w);
-    sw_row.current_style = Style::default().fg(sw_color);
     rows.push(sw_row);
 
     if is_open("software", collapsed) {
         let procs = active_process_slice_source(m);
+        let synthetic = m.process_candidates.is_empty();
         if procs.is_empty() {
             rows.push(TreeRow::info(
                 Some("sw_collecting"),
@@ -2069,52 +2133,131 @@ pub fn build_visible_rows(
             ));
         } else {
             let self_pid = std::process::id() as i32;
-            let mut display_procs: Vec<(&ProcessPower, f64)> = procs
+
+            struct ProcMetrics<'a> {
+                p: &'a ProcessPower,
+                adj_mj: f64,
+                session_dr: u64,
+                session_dw: u64,
+                session_rx: u64,
+                session_tx: u64,
+                disk_bps: f64,
+                net_bps: f64,
+            }
+
+            let mut display_procs: Vec<ProcMetrics> = procs
                 .iter()
                 .map(|p| {
-                    let base = session.proc_baseline.get(&p.pid).copied().unwrap_or(0.0);
-                    (p, (p.energy_mj - base).max(0.0))
+                    let base_e = session.proc_baseline.get(&p.pid).copied().unwrap_or(0.0);
+                    let base_d = session
+                        .proc_base_disk
+                        .get(&p.pid)
+                        .copied()
+                        .unwrap_or((0, 0));
+                    let base_n = session.proc_base_net.get(&p.pid).copied().unwrap_or((0, 0));
+                    let raw_dr = if synthetic && p.session_disk_read_bytes == 0 {
+                        p.disk_read_bytes
+                    } else {
+                        p.session_disk_read_bytes
+                    };
+                    let raw_dw = if synthetic && p.session_disk_write_bytes == 0 {
+                        p.disk_write_bytes
+                    } else {
+                        p.session_disk_write_bytes
+                    };
+                    let raw_rx = if synthetic && p.session_net_rx_bytes == 0 {
+                        p.net_rx_bytes
+                    } else {
+                        p.session_net_rx_bytes
+                    };
+                    let raw_tx = if synthetic && p.session_net_tx_bytes == 0 {
+                        p.net_tx_bytes
+                    } else {
+                        p.session_net_tx_bytes
+                    };
+                    ProcMetrics {
+                        p,
+                        adj_mj: (p.energy_mj - base_e).max(0.0),
+                        session_dr: raw_dr.saturating_sub(base_d.0),
+                        session_dw: raw_dw.saturating_sub(base_d.1),
+                        session_rx: raw_rx.saturating_sub(base_n.0),
+                        session_tx: raw_tx.saturating_sub(base_n.1),
+                        disk_bps: p.disk_read_bps + p.disk_write_bps,
+                        net_bps: p.net_rx_bps + p.net_tx_bps,
+                    }
                 })
-                .filter(|(p, adj)| match proc_slice {
-                    ProcessSlice::Cumulative => *adj > 0.0,
-                    ProcessSlice::Power => p.power_w > 0.0 || *adj > 0.0,
-                    ProcessSlice::Memory => p.phys_mem_bytes > 0 || *adj > 0.0,
+                .filter(|pm| {
+                    let (rate, total) = match sw_mode {
+                        SoftwareMode::Power => (pm.p.power_w as f64, pm.adj_mj),
+                        SoftwareMode::Disk => (pm.disk_bps, (pm.session_dr + pm.session_dw) as f64),
+                        SoftwareMode::Network => {
+                            (pm.net_bps, (pm.session_rx + pm.session_tx) as f64)
+                        }
+                    };
+                    match proc_slice {
+                        ProcessSlice::Cumulative => total > 0.0,
+                        ProcessSlice::Power => rate > 0.0 || total > 0.0,
+                        ProcessSlice::Memory => pm.p.phys_mem_bytes > 0 || total > 0.0,
+                    }
                 })
                 .collect();
 
-            display_procs.sort_by(|a, b| match proc_slice {
-                ProcessSlice::Power => {
-                    b.0.power_w
-                        .total_cmp(&a.0.power_w)
-                        .then_with(|| b.1.total_cmp(&a.1))
-                        .then_with(|| a.0.pid.cmp(&b.0.pid))
-                }
-                ProcessSlice::Cumulative => b.1.total_cmp(&a.1).then_with(|| a.0.pid.cmp(&b.0.pid)),
-                ProcessSlice::Memory => {
-                    b.0.phys_mem_bytes
-                        .cmp(&a.0.phys_mem_bytes)
-                        .then_with(|| b.1.total_cmp(&a.1))
-                        .then_with(|| a.0.pid.cmp(&b.0.pid))
+            display_procs.sort_by(|a, b| {
+                let (a_rate, a_tot) = match sw_mode {
+                    SoftwareMode::Power => (a.p.power_w as f64, a.adj_mj),
+                    SoftwareMode::Disk => (a.disk_bps, (a.session_dr + a.session_dw) as f64),
+                    SoftwareMode::Network => (a.net_bps, (a.session_rx + a.session_tx) as f64),
+                };
+                let (b_rate, b_tot) = match sw_mode {
+                    SoftwareMode::Power => (b.p.power_w as f64, b.adj_mj),
+                    SoftwareMode::Disk => (b.disk_bps, (b.session_dr + b.session_dw) as f64),
+                    SoftwareMode::Network => (b.net_bps, (b.session_rx + b.session_tx) as f64),
+                };
+                match proc_slice {
+                    ProcessSlice::Power => b_rate
+                        .total_cmp(&a_rate)
+                        .then_with(|| b_tot.total_cmp(&a_tot))
+                        .then_with(|| a.p.pid.cmp(&b.p.pid)),
+                    ProcessSlice::Cumulative => b_tot
+                        .total_cmp(&a_tot)
+                        .then_with(|| b_rate.total_cmp(&a_rate))
+                        .then_with(|| a.p.pid.cmp(&b.p.pid)),
+                    ProcessSlice::Memory => {
+                        b.p.phys_mem_bytes
+                            .cmp(&a.p.phys_mem_bytes)
+                            .then_with(|| b_tot.total_cmp(&a_tot))
+                            .then_with(|| a.p.pid.cmp(&b.p.pid))
+                    }
                 }
             });
             display_procs.truncate(proc_limit);
 
-            for (i, (p, adj_mj)) in display_procs.iter().enumerate() {
+            if display_procs.is_empty() {
+                let empty_msg = match sw_mode {
+                    SoftwareMode::Power => "(no process energy recorded yet)",
+                    SoftwareMode::Disk => "(no process disk I/O in this session)",
+                    SoftwareMode::Network => "(no process network I/O in this session)",
+                };
+                rows.push(TreeRow::info(
+                    Some("sw_empty"),
+                    Some("software"),
+                    "└─ ",
+                    empty_msg,
+                    "",
+                    "",
+                    DIM,
+                ));
+            }
+
+            for (i, pm) in display_procs.iter().enumerate() {
+                let p = pm.p;
                 let is_last_proc = i + 1 == display_procs.len();
                 let pfx = if is_last_proc { "└─ " } else { "├─ " };
                 let dead = !p.alive;
-                let color = if dead {
-                    Color::DarkGray
-                } else if p.pid == self_pid {
-                    SELF_PROC_COLOR
-                } else {
-                    power_color(p.power_w)
-                };
                 let key = proc_key(&mut session.proc_keys, p.pid);
                 if !session.labels.contains_key(key) {
                     collapsed.insert(key);
                 }
-                session.current_by_key.insert(key, p.power_w as f64);
 
                 let clean_name = strip_control_chars(&p.name);
                 let label = if dead {
@@ -2123,36 +2266,93 @@ pub fn build_visible_rows(
                     format!("{clean_name} (pid {})", p.pid)
                 };
 
-                let base_disk = session
-                    .proc_base_disk
-                    .get(&p.pid)
-                    .copied()
-                    .unwrap_or((0, 0));
-                let base_net = session.proc_base_net.get(&p.pid).copied().unwrap_or((0, 0));
-                let session_dr = p.disk_read_bytes.saturating_sub(base_disk.0);
-                let session_dw = p.disk_write_bytes.saturating_sub(base_disk.1);
-                let session_rx = p.net_rx_bytes.saturating_sub(base_net.0);
-                let session_tx = p.net_tx_bytes.saturating_sub(base_net.1);
-                let has_disk = session_dr > 0 || session_dw > 0;
-                let has_net = session_rx > 0 || session_tx > 0;
+                let dkey = session.proc_sub_key(p.pid, 5);
+                let nkey = session.proc_sub_key(p.pid, 6);
+                session.current_by_key.insert(key, p.power_w as f64);
+                session.current_by_key.insert(dkey, pm.disk_bps);
+                session.current_by_key.insert(nkey, pm.net_bps);
+                session.labels.insert(dkey, format!("{label} [Disk]"));
+                session.labels.insert(nkey, format!("{label} [Net]"));
+
+                let has_disk = pm.session_dr > 0 || pm.session_dw > 0 || pm.disk_bps > 0.0;
+                let has_net = pm.session_rx > 0 || pm.session_tx > 0 || pm.net_bps > 0.0;
                 let proc_has_children = has_disk || has_net;
 
-                let mut r = TreeRow::pw(
-                    key,
-                    Some("software"),
-                    pfx,
-                    &label,
-                    p.power_w,
-                    *adj_mj / 3600.0 / 1000.0,
-                    Style::default().fg(color),
-                    pin(key),
-                )
+                let mut r = match sw_mode {
+                    SoftwareMode::Power => {
+                        let color = if dead {
+                            Color::DarkGray
+                        } else if p.pid == self_pid {
+                            SELF_PROC_COLOR
+                        } else {
+                            power_color(p.power_w)
+                        };
+                        let mut row = TreeRow::pw(
+                            key,
+                            Some("software"),
+                            pfx,
+                            &label,
+                            p.power_w,
+                            pm.adj_mj / 3600.0 / 1000.0,
+                            Style::default().fg(color),
+                            pin(key),
+                        );
+                        row.current = fmt_adaptive_power(p.power_w);
+                        row.current_style = Style::default().fg(color);
+                        row
+                    }
+                    SoftwareMode::Disk => {
+                        let lbl_style = if dead {
+                            DIM
+                        } else if p.pid == self_pid {
+                            Style::default().fg(SELF_PROC_COLOR)
+                        } else {
+                            DATA_STYLE
+                        };
+                        let cur_style = if dead { DIM } else { DATA_STYLE };
+                        let mut row = TreeRow::info(
+                            Some(key),
+                            Some("software"),
+                            pfx,
+                            &label,
+                            &human_rate(pm.disk_bps),
+                            &human_bytes((pm.session_dr + pm.session_dw) as f64),
+                            lbl_style,
+                        );
+                        row.current_style = cur_style;
+                        row.chart_key = Some(dkey);
+                        row.pinned = pin(dkey);
+                        row
+                    }
+                    SoftwareMode::Network => {
+                        let lbl_style = if dead {
+                            DIM
+                        } else if p.pid == self_pid {
+                            Style::default().fg(SELF_PROC_COLOR)
+                        } else {
+                            DATA_STYLE
+                        };
+                        let cur_style = if dead { DIM } else { DATA_STYLE };
+                        let mut row = TreeRow::info(
+                            Some(key),
+                            Some("software"),
+                            pfx,
+                            &label,
+                            &human_rate(pm.net_bps),
+                            &human_bytes((pm.session_rx + pm.session_tx) as f64),
+                            lbl_style,
+                        );
+                        row.current_style = cur_style;
+                        row.chart_key = Some(nkey);
+                        row.pinned = pin(nkey);
+                        row
+                    }
+                }
                 .with_children(proc_has_children);
+
                 if !dead {
                     r.mem = human_bytes(p.phys_mem_bytes as f64);
                 }
-                r.current = fmt_adaptive_power(p.power_w);
-                r.current_style = Style::default().fg(color);
                 rows.push(r);
 
                 if proc_has_children && is_open(key, collapsed) {
@@ -2162,13 +2362,15 @@ pub fn build_visible_rows(
                         let wkey = session.proc_sub_key(p.pid, 2);
                         session.current_by_key.insert(rkey, p.disk_read_bps);
                         session.current_by_key.insert(wkey, p.disk_write_bps);
+                        session.labels.insert(rkey, format!("{label} Disk Read"));
+                        session.labels.insert(wkey, format!("{label} Disk Write"));
                         let mut rr = TreeRow::info(
                             Some(rkey),
                             Some(key),
                             &format!("{cont}├─ "),
                             "Disk Read",
                             &human_rate(p.disk_read_bps),
-                            &human_bytes(session_dr as f64),
+                            &human_bytes(pm.session_dr as f64),
                             DATA_STYLE,
                         );
                         rr.pinned = pin(rkey);
@@ -2181,7 +2383,7 @@ pub fn build_visible_rows(
                             &format!("{cont}{last}"),
                             "Disk Write",
                             &human_rate(p.disk_write_bps),
-                            &human_bytes(session_dw as f64),
+                            &human_bytes(pm.session_dw as f64),
                             DATA_STYLE,
                         );
                         wr.pinned = pin(wkey);
@@ -2192,13 +2394,15 @@ pub fn build_visible_rows(
                         let txkey = session.proc_sub_key(p.pid, 4);
                         session.current_by_key.insert(rxkey, p.net_rx_bps);
                         session.current_by_key.insert(txkey, p.net_tx_bps);
+                        session.labels.insert(rxkey, format!("{label} ↓ Download"));
+                        session.labels.insert(txkey, format!("{label} ↑ Upload"));
                         let mut rxr = TreeRow::info(
                             Some(rxkey),
                             Some(key),
                             &format!("{cont}├─ "),
                             "↓ Download",
                             &human_rate(p.net_rx_bps),
-                            &human_bytes(session_rx as f64),
+                            &human_bytes(pm.session_rx as f64),
                             DATA_STYLE,
                         );
                         rxr.pinned = pin(rxkey);
@@ -2210,7 +2414,7 @@ pub fn build_visible_rows(
                             &format!("{cont}└─ "),
                             "↑ Upload",
                             &human_rate(p.net_tx_bps),
-                            &human_bytes(session_tx as f64),
+                            &human_bytes(pm.session_tx as f64),
                             DATA_STYLE,
                         );
                         txr.pinned = pin(txkey);

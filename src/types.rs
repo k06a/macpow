@@ -30,6 +30,14 @@ pub struct Metrics {
     pub unreadable_process_count: u32,
     pub all_procs_power_w: f32,
     pub all_procs_energy_mj: f64,
+    #[serde(skip)]
+    pub all_procs_disk_bps: f64,
+    #[serde(skip)]
+    pub all_procs_disk_bytes: u64,
+    #[serde(skip)]
+    pub all_procs_net_bps: f64,
+    #[serde(skip)]
+    pub all_procs_net_bytes: u64,
     pub fans: Vec<FanInfo>,
     pub temperatures: Vec<TempSensor>,
     pub sys_power_w: f32,
@@ -425,6 +433,14 @@ pub struct ProcessPower {
     pub net_tx_bytes: u64,
     #[serde(skip)]
     pub start_abstime: u64,
+    #[serde(skip)]
+    pub session_disk_read_bytes: u64,
+    #[serde(skip)]
+    pub session_disk_write_bytes: u64,
+    #[serde(skip)]
+    pub session_net_rx_bytes: u64,
+    #[serde(skip)]
+    pub session_net_tx_bytes: u64,
     #[serde(skip)]
     pub disk_read_bps: f64,
     #[serde(skip)]

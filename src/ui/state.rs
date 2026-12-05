@@ -6,13 +6,58 @@ use macpow::types::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-/// Active slice for ordering the `Software` process table (`s` key).
+/// Primary telemetry projection of the `Software` section (`Tab` / `m` key).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwareMode {
+    /// CPU energy & power (`W` / `Wh` + thermal watt chart).
+    #[default]
+    Power,
+    /// Disk I/O (`read + write` rate in `B/s..MB/s`, session total, throughput chart).
+    Disk,
+    /// Network I/O (`rx + tx` rate in `B/s..MB/s`, session total, throughput chart).
+    Network,
+}
+
+impl SoftwareMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Power => Self::Disk,
+            Self::Disk => Self::Network,
+            Self::Network => Self::Power,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Power => Self::Network,
+            Self::Disk => Self::Power,
+            Self::Network => Self::Disk,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Power => "power",
+            Self::Disk => "disk",
+            Self::Network => "net",
+        }
+    }
+
+    pub fn title_tag(self) -> &'static str {
+        match self {
+            Self::Power => "Power",
+            Self::Disk => "Disk I/O",
+            Self::Network => "Network",
+        }
+    }
+}
+
+/// Active sort criterion within the current [`SoftwareMode`] (`s` key).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProcessSlice {
-    /// Active power right now (`power_w` desc, then cumulative energy) — finds
-    /// current culprits immediately even in long-running sessions.
+    /// Instantaneous rate right now (`W` in Power mode, `B/s` in Disk/Net mode).
     Power,
-    /// Cumulative session energy (`energy_mj` since start/reset).
+    /// Cumulative session total (`Wh` in Power mode, bytes in Disk/Net mode).
     #[default]
     Cumulative,
     /// Physical memory footprint (`phys_mem_bytes` desc).
@@ -28,11 +73,12 @@ impl ProcessSlice {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Power => "power",
-            Self::Cumulative => "total",
-            Self::Memory => "mem",
+    pub fn label_for(self, mode: SoftwareMode) -> &'static str {
+        match (self, mode) {
+            (Self::Power, SoftwareMode::Power) => "power",
+            (Self::Power, SoftwareMode::Disk | SoftwareMode::Network) => "rate",
+            (Self::Cumulative, _) => "total",
+            (Self::Memory, _) => "mem",
         }
     }
 }
@@ -199,6 +245,8 @@ pub struct SessionState {
     proc_starts: HashMap<i32, u64>,
     pub proc_baseline: HashMap<i32, f64>,
     pub proc_total_baseline: f64,
+    pub proc_disk_total_baseline: u64,
+    pub proc_net_total_baseline: u64,
     pub proc_base_disk: HashMap<i32, (u64, u64)>,
     pub proc_base_net: HashMap<i32, (u64, u64)>,
 }
@@ -226,6 +274,8 @@ impl SessionState {
             proc_starts: HashMap::new(),
             proc_baseline: HashMap::new(),
             proc_total_baseline: 0.0,
+            proc_disk_total_baseline: 0,
+            proc_net_total_baseline: 0,
             proc_base_disk: HashMap::new(),
             proc_base_net: HashMap::new(),
         }
@@ -252,16 +302,43 @@ impl SessionState {
         self.current_by_key.clear();
 
         let procs = active_process_slice_source(m);
+        let synthetic = m.process_candidates.is_empty();
         self.proc_baseline = procs.iter().map(|p| (p.pid, p.energy_mj)).collect();
         self.proc_base_disk = procs
             .iter()
-            .map(|p| (p.pid, (p.disk_read_bytes, p.disk_write_bytes)))
+            .map(|p| {
+                let dr = if synthetic && p.session_disk_read_bytes == 0 {
+                    p.disk_read_bytes
+                } else {
+                    p.session_disk_read_bytes
+                };
+                let dw = if synthetic && p.session_disk_write_bytes == 0 {
+                    p.disk_write_bytes
+                } else {
+                    p.session_disk_write_bytes
+                };
+                (p.pid, (dr, dw))
+            })
             .collect();
         self.proc_base_net = procs
             .iter()
-            .map(|p| (p.pid, (p.net_rx_bytes, p.net_tx_bytes)))
+            .map(|p| {
+                let rx = if synthetic && p.session_net_rx_bytes == 0 {
+                    p.net_rx_bytes
+                } else {
+                    p.session_net_rx_bytes
+                };
+                let tx = if synthetic && p.session_net_tx_bytes == 0 {
+                    p.net_tx_bytes
+                } else {
+                    p.session_net_tx_bytes
+                };
+                (p.pid, (rx, tx))
+            })
             .collect();
         self.proc_total_baseline = m.all_procs_energy_mj;
+        self.proc_disk_total_baseline = m.all_procs_disk_bytes;
+        self.proc_net_total_baseline = m.all_procs_net_bytes;
     }
 
     pub fn ingest(
@@ -400,6 +477,8 @@ impl SessionState {
             },
         );
         self.push_history("software", m.all_procs_power_w as f64);
+        self.push_history("software_disk", m.all_procs_disk_bps);
+        self.push_history("software_net", m.all_procs_net_bps);
 
         let procs = active_process_slice_source(m);
         let mut live_pids: HashSet<i32> = HashSet::with_capacity(procs.len());
@@ -410,6 +489,8 @@ impl SessionState {
             let wkey = proc_io_key(&mut self.proc_io_keys, p.pid, 2);
             let rxkey = proc_io_key(&mut self.proc_io_keys, p.pid, 3);
             let txkey = proc_io_key(&mut self.proc_io_keys, p.pid, 4);
+            let dkey = proc_io_key(&mut self.proc_io_keys, p.pid, 5);
+            let nkey = proc_io_key(&mut self.proc_io_keys, p.pid, 6);
 
             // Detect PID reuse (`start_abstime` changed for the same PID): clear
             // stale baselines, histories, and collapse state of the old process.
@@ -419,7 +500,7 @@ impl SessionState {
                         self.proc_baseline.remove(&p.pid);
                         self.proc_base_disk.remove(&p.pid);
                         self.proc_base_net.remove(&p.pid);
-                        for k in [key, rkey, wkey, rxkey, txkey] {
+                        for k in [key, rkey, wkey, rxkey, txkey, dkey, nkey] {
                             self.history.remove(k);
                             self.labels.remove(k);
                         }
@@ -434,13 +515,11 @@ impl SessionState {
             self.push_history(wkey, p.disk_write_bps);
             self.push_history(rxkey, p.net_rx_bps);
             self.push_history(txkey, p.net_tx_bps);
+            self.push_history(dkey, p.disk_read_bps + p.disk_write_bps);
+            self.push_history(nkey, p.net_rx_bps + p.net_tx_bps);
 
-            self.proc_base_disk
-                .entry(p.pid)
-                .or_insert((p.disk_read_bytes, p.disk_write_bytes));
-            self.proc_base_net
-                .entry(p.pid)
-                .or_insert((p.net_rx_bytes, p.net_tx_bytes));
+            self.proc_base_disk.entry(p.pid).or_insert((0, 0));
+            self.proc_base_net.entry(p.pid).or_insert((0, 0));
         }
 
         // Evict histories/baselines of dead processes that have aged out of the
@@ -457,7 +536,9 @@ impl SessionState {
             let wkey = proc_io_key(&mut self.proc_io_keys, pid, 2);
             let rxkey = proc_io_key(&mut self.proc_io_keys, pid, 3);
             let txkey = proc_io_key(&mut self.proc_io_keys, pid, 4);
-            let any_pinned = [pkey, rkey, wkey, rxkey, txkey]
+            let dkey = proc_io_key(&mut self.proc_io_keys, pid, 5);
+            let nkey = proc_io_key(&mut self.proc_io_keys, pid, 6);
+            let any_pinned = [pkey, rkey, wkey, rxkey, txkey, dkey, nkey]
                 .iter()
                 .any(|k| pinned.contains(k));
             if !any_pinned {
@@ -466,7 +547,7 @@ impl SessionState {
                 self.proc_base_disk.remove(&pid);
                 self.proc_base_net.remove(&pid);
                 collapsed.remove(pkey);
-                for k in [pkey, rkey, wkey, rxkey, txkey] {
+                for k in [pkey, rkey, wkey, rxkey, txkey, dkey, nkey] {
                     self.history.remove(k);
                     self.current_by_key.remove(k);
                     self.labels.remove(k);
@@ -623,7 +704,9 @@ fn proc_io_key(cache: &mut HashMap<(i32, u8), &'static str>, pid: i32, kind: u8)
             1 => "dr",
             2 => "dw",
             3 => "rx",
-            _ => "tx",
+            4 => "tx",
+            5 => "disk",
+            _ => "net",
         };
         Box::leak(format!("pio.{tag}.{pid}").into_boxed_str())
     })

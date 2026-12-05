@@ -1,6 +1,6 @@
 use crate::ui::format::*;
 use crate::ui::render::{draw_charts, draw_footer, draw_tree_buf};
-use crate::ui::state::{MetricsSma, ProcessSlice, SessionState};
+use crate::ui::state::{MetricsSma, ProcessSlice, SessionState, SoftwareMode};
 use crate::ui::tree::build_visible_rows;
 use macpow::metrics::SamplerOptions;
 use macpow::types::*;
@@ -20,6 +20,7 @@ pub struct App {
     pub session: SessionState,
     sma: MetricsSma,
     pub sma_window: u32,
+    pub sw_mode: SoftwareMode,
     pub proc_slice: ProcessSlice,
     /// How often the screen redraws; `i` steps through 1x/2x/4x/8x of `--interval`.
     pub interval_ms: u64,
@@ -29,6 +30,7 @@ pub struct App {
     pub collapsed: HashSet<&'static str>,
     pub total_rows: usize,
     row_keys_cache: Vec<Option<&'static str>>,
+    row_chart_keys_cache: Vec<Option<&'static str>>,
     row_parents_cache: Vec<Option<&'static str>>,
     row_has_children: Vec<bool>,
     row_toggle_end_x: Vec<u16>,
@@ -61,6 +63,7 @@ impl App {
             session: SessionState::new(),
             sma: MetricsSma::new(0.0),
             sma_window: 0,
+            sw_mode: SoftwareMode::default(),
             proc_slice: ProcessSlice::default(),
             interval_ms,
             sampling_interval_ms: interval_ms,
@@ -91,6 +94,7 @@ impl App {
             .collect(),
             total_rows: 0,
             row_keys_cache: Vec::new(),
+            row_chart_keys_cache: Vec::new(),
             row_parents_cache: Vec::new(),
             row_has_children: Vec::new(),
             row_toggle_end_x: Vec::new(),
@@ -159,6 +163,10 @@ impl App {
                     self.reset();
                     self.dirty = true;
                 }
+                'm' => {
+                    self.sw_mode = self.sw_mode.next();
+                    self.dirty = true;
+                }
                 's' => {
                     self.proc_slice = self.proc_slice.next();
                     self.dirty = true;
@@ -190,6 +198,14 @@ impl App {
 
         match key.code {
             KeyCode::Esc => return true,
+            KeyCode::Tab => {
+                self.sw_mode = self.sw_mode.next();
+                self.dirty = true;
+            }
+            KeyCode::BackTab => {
+                self.sw_mode = self.sw_mode.prev();
+                self.dirty = true;
+            }
             KeyCode::Up => {
                 self.move_cursor(-1);
                 self.dirty = true;
@@ -300,11 +316,17 @@ impl App {
     }
 
     fn toggle_pin(&mut self) {
-        if let Some(Some(key)) = self.row_keys_cache.get(self.cursor) {
-            if let Some(pos) = self.pinned.iter().position(|&k| k == *key) {
+        let target_key = self
+            .row_chart_keys_cache
+            .get(self.cursor)
+            .copied()
+            .flatten()
+            .or_else(|| self.row_keys_cache.get(self.cursor).copied().flatten());
+        if let Some(key) = target_key {
+            if let Some(pos) = self.pinned.iter().position(|&k| k == key) {
                 self.pinned.remove(pos);
             } else {
-                self.pinned.push(*key);
+                self.pinned.push(key);
             }
         }
     }
@@ -423,6 +445,7 @@ impl App {
             &mut self.session,
             &mut self.collapsed,
             &self.pinned,
+            self.sw_mode,
             self.proc_slice,
             &self.machine_name,
             self.term_height,
@@ -437,6 +460,7 @@ impl App {
             .flatten()
             .or(self.cursor_key);
         self.row_keys_cache = rows.iter().map(|r| r.key).collect();
+        self.row_chart_keys_cache = rows.iter().map(|r| r.chart_key.or(r.key)).collect();
         self.row_parents_cache = rows.iter().map(|r| r.parent).collect();
         self.row_has_children = rows.iter().map(|r| r.has_children).collect();
         self.row_is_sep = rows.iter().map(|r| r.is_sep).collect();
@@ -465,13 +489,20 @@ impl App {
             }
         }
 
-        let cursor_key = self
-            .row_keys_cache
+        let cursor_chart_key = self
+            .row_chart_keys_cache
             .get(self.cursor)
             .copied()
             .flatten()
-            .or_else(|| self.row_parents_cache.get(self.cursor).copied().flatten());
-        let chart_keys = self.chart_keys(cursor_key);
+            .or_else(|| {
+                let parent = self.row_parents_cache.get(self.cursor).copied().flatten()?;
+                self.row_keys_cache
+                    .iter()
+                    .position(|k| *k == Some(parent))
+                    .and_then(|idx| self.row_chart_keys_cache.get(idx).copied().flatten())
+                    .or(Some(parent))
+            });
+        let chart_keys = self.chart_keys(cursor_chart_key);
 
         // Cap chart section height so pinning several rows on a 24–30 line
         // terminal never starves the Power Tree down to 0 visible rows.
@@ -516,6 +547,7 @@ impl App {
             footer_area,
             self.sma_window,
             self.interval_ms,
+            self.sw_mode,
             self.proc_slice,
         );
     }
@@ -1204,7 +1236,7 @@ mod tests {
             .any(|l| l.contains("DRAM (128 GB)") && l.contains("82.3 GB")));
         assert!(lines
             .iter()
-            .any(|l| l.contains("Software (top") && l.contains("82/128 GB")));
+            .any(|l| l.contains("Software · Power (top") && l.contains("82/128 GB")));
         assert!(lines
             .iter()
             .any(|l| l.contains("live-worker (pid 101)") && l.contains("512.0 MB")));
@@ -1216,5 +1248,86 @@ mod tests {
             !dead_line.contains("256.0 MB"),
             "exited process must not claim live RAM: {dead_line}"
         );
+    }
+
+    #[test]
+    fn software_modes_cycle_power_disk_and_network_with_rates_totals_and_charts() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut m = Metrics::default();
+        m.all_procs_power_w = 1.5;
+        m.all_procs_energy_mj = 3600.0 * 1000.0; // 1.000 Wh
+        m.all_procs_disk_bps = 20.0 * 1024.0 * 1024.0;
+        m.all_procs_disk_bytes = 500 * 1024 * 1024;
+        m.all_procs_net_bps = 4.0 * 1024.0 * 1024.0;
+        m.all_procs_net_bytes = 128 * 1024 * 1024;
+        m.top_processes.push(ProcessPower {
+            pid: 777,
+            name: "sync-daemon".into(),
+            power_w: 1.5,
+            energy_mj: 3600.0 * 1000.0,
+            alive: true,
+            phys_mem_bytes: 64 * 1024 * 1024,
+            session_disk_read_bytes: 300 * 1024 * 1024,
+            session_disk_write_bytes: 200 * 1024 * 1024,
+            disk_read_bps: 12.0 * 1024.0 * 1024.0,
+            disk_write_bps: 8.0 * 1024.0 * 1024.0,
+            session_net_rx_bytes: 100 * 1024 * 1024,
+            session_net_tx_bytes: 28 * 1024 * 1024,
+            net_rx_bps: 3.0 * 1024.0 * 1024.0,
+            net_tx_bps: 1.0 * 1024.0 * 1024.0,
+            ..Default::default()
+        });
+
+        let mut app = App::new(250);
+        app.update(m);
+
+        let (width, height) = (120, 45);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let render_lines =
+            |app: &mut App, term: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+                term.draw(|f| app.draw(f)).unwrap();
+                term.backend()
+                    .buffer()
+                    .content()
+                    .chunks(width as usize)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+
+        // 1. Default mode: Power
+        let lines = render_lines(&mut app, &mut terminal);
+        assert!(lines.iter().any(|l| l.contains("Software · Power")
+            && l.contains("1.500 W")
+            && l.contains("1.000 Wh")));
+        // Move cursor to sync-daemon row (End key lands on the last row)
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let lines = render_lines(&mut app, &mut terminal);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("sync-daemon (pid 777) — 1.500 W")));
+
+        // 2. Press Tab -> Disk I/O mode (cursor stays on sync-daemon, chart switches to [Disk])
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Disk);
+        let lines = render_lines(&mut app, &mut terminal);
+        assert!(lines.iter().any(|l| l.contains("Software · Disk I/O")
+            && l.contains("20.0 MB/s")
+            && l.contains("500.0 MB")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("sync-daemon (pid 777) [Disk] —    20.0 MB/s")));
+
+        // 3. Press 'ь' (Cyrillic 'm') -> Network mode (chart switches to [Net])
+        app.handle_key(KeyEvent::new(KeyCode::Char('ь'), KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Network);
+        let lines = render_lines(&mut app, &mut terminal);
+        assert!(lines.iter().any(|l| l.contains("Software · Network")
+            && l.contains("4.0 MB/s")
+            && l.contains("128.0 MB")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("sync-daemon (pid 777) [Net] —     4.0 MB/s")));
     }
 }
