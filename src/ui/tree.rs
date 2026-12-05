@@ -2048,6 +2048,9 @@ pub fn build_visible_rows(
         pin("software"),
     )
     .with_children(true);
+    if m.dram_gb > 0 {
+        sw_row.mem = format!("{:.0}/{} GB", m.mem_used_gb, m.dram_gb);
+    }
     sw_row.current = fmt_adaptive_power(m.all_procs_power_w);
     sw_row.current_style = Style::default().fg(sw_color);
     rows.push(sw_row);

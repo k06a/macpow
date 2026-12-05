@@ -1204,6 +1204,9 @@ mod tests {
             .any(|l| l.contains("DRAM (128 GB)") && l.contains("82.3 GB")));
         assert!(lines
             .iter()
+            .any(|l| l.contains("Software (top") && l.contains("82/128 GB")));
+        assert!(lines
+            .iter()
             .any(|l| l.contains("live-worker (pid 101)") && l.contains("512.0 MB")));
         let dead_line = lines
             .iter()
