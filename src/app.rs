@@ -1137,7 +1137,7 @@ mod tests {
         );
 
         for text in [
-            " evil]52;c;AAAA[2J (pid 4242, 0 B) — 0.500 W [pinned]",
+            " evil]52;c;AAAA[2J (pid 4242) — 0.500 W [pinned]",
             " Stick]52;c;AAAA[2J (1.5Mbps) — 0.000 W [pinned]",
             "Buds]52;c;AAAA[2J Headphones [80%]",
         ] {
@@ -1146,5 +1146,72 @@ mod tests {
                 "missing {text:?} in {lines:#?}"
             );
         }
+    }
+
+    #[test]
+    fn mem_column_displays_dram_and_live_process_memory_separately_from_labels() {
+        let mut m = Metrics::default();
+        m.dram_gb = 128;
+        m.mem_used_gb = 82.3;
+        m.soc.total_w = 5.0;
+        m.soc.ecpu_clusters.push(CpuCluster {
+            name: "ECPU".into(),
+            total_w: 1.0,
+            cores: vec![CpuCore {
+                name: "ECPU0".into(),
+                watts: 1.0,
+            }],
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 101,
+            name: "live-worker".into(),
+            power_w: 0.4,
+            energy_mj: 10.0,
+            alive: true,
+            phys_mem_bytes: 512 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 202,
+            name: "exited-worker".into(),
+            power_w: 0.0,
+            energy_mj: 5.0,
+            alive: false,
+            phys_mem_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        });
+
+        let mut app = App::new(250);
+        app.update(m);
+
+        let (width, height) = (110, 40);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Mem") && l.contains("Power")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("DRAM (128 GB)") && l.contains("82.3 GB")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("live-worker (pid 101)") && l.contains("512.0 MB")));
+        let dead_line = lines
+            .iter()
+            .find(|l| l.contains("exited-worker (pid 202) [dead]"))
+            .expect("dead process row rendered");
+        assert!(
+            !dead_line.contains("256.0 MB"),
+            "exited process must not claim live RAM: {dead_line}"
+        );
     }
 }

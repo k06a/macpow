@@ -122,9 +122,9 @@ pub fn draw_tree_buf(
     }
     let hdr_y = inner.y;
     let right = inner.right();
-    let spark_gap: u16 = if inner.width > 90 { 1 } else { 0 };
-    let spark_w = if inner.width > 90 {
-        (inner.width - 90 - 1).min(60)
+    let spark_gap: u16 = if inner.width > 96 { 1 } else { 0 };
+    let spark_w = if inner.width > 96 {
+        (inner.width - 96 - 1).min(60)
     } else {
         0
     };
@@ -133,13 +133,15 @@ pub fn draw_tree_buf(
         .saturating_sub(spark_w)
         .saturating_sub(spark_gap);
     let cur_x = tot_x.saturating_sub(COL_CUR);
-    let tmp_x = cur_x.saturating_sub(COL_TEMP);
+    let mem_x = cur_x.saturating_sub(COL_MEM);
+    let tmp_x = mem_x.saturating_sub(COL_TEMP);
     let frq_x = tmp_x.saturating_sub(COL_FREQ);
     let spark_x = right.saturating_sub(spark_w);
 
     buf.set_string(inner.x + 2, hdr_y, "Component", BOLD);
     right_str(buf, frq_x, hdr_y, COL_FREQ, "Freq", BOLD);
     right_str(buf, tmp_x, hdr_y, COL_TEMP, "Temp", BOLD);
+    right_str(buf, mem_x, hdr_y, COL_MEM, "Mem", BOLD);
     right_str(buf, cur_x, hdr_y, COL_CUR, "Power", BOLD);
     right_str(buf, tot_x, hdr_y, COL_TOT, "Cumulative", BOLD);
     if spark_w > 0 {
@@ -178,11 +180,13 @@ pub fn draw_tree_buf(
         };
 
         // Truncate label cleanly with `…` before the first occupied column on
-        // this row so `Freq` and `Temp` never chop words mid-character.
+        // this row so `Freq`, `Temp`, and `Mem` never chop words mid-character.
         let right_col_x = if !row.freq.is_empty() {
             frq_x
         } else if !row.temp.is_empty() {
             tmp_x
+        } else if !row.mem.is_empty() {
+            mem_x
         } else if !row.current.is_empty() {
             cur_x
         } else if !row.total.is_empty() {
@@ -207,6 +211,9 @@ pub fn draw_tree_buf(
         }
         if !row.temp.is_empty() {
             right_str(buf, tmp_x, y, COL_TEMP, &row.temp, DIM);
+        }
+        if !row.mem.is_empty() {
+            right_str(buf, mem_x, y, COL_MEM, &row.mem, DIM);
         }
         if !row.current.is_empty() {
             right_str(buf, cur_x, y, COL_CUR, &row.current, row.current_style);

@@ -73,8 +73,8 @@ The TUI separates energy supply, hardware dissipation, and software demand into 
 
 - **Supply & Battery (top)** — negotiated adapter wattage/voltage/current, net battery charge or drain rate (`+W` / `+Wh` when charging, `-W` / `-Wh` when discharging), health, cycle count, and connected Bluetooth accessory batteries.
 - **Hardware Power Tree (middle)** — rooted at the machine's total system draw (`SMC PSTR`). Subsystem rails (`Display Engine`, `Thunderbolt/PCIe`) are placed in their functional branch (`Display`, `Peripherals`) rather than counted twice under `SoC`. When board, VRM, or conversion draw exceeds the sum of modeled subsystems, the residual appears explicitly as `Rest of System`.
-- **Software (bottom of tree)** — processes attributed via kernel energy counters, dynamically sized to fit the terminal height. Because different questions require different views into the same process state, pressing `s` switches the active slice between cumulative session energy (`total`), instantaneous draw (`power`), and RAM footprint (`mem`).
-- **Temporal History (right column & bottom pane)** — wide terminals (> 90 cols) show a 1-row inline sparkline per resource; the bottom pane renders full bar charts for the cursor's row and any pinned rows (`Space`), bounded so pinned charts never starve the tree viewport.
+- **Software (bottom of tree)** — processes attributed via kernel energy counters, dynamically sized to fit the terminal height, with physical RAM footprint aligned in a dedicated `Mem` column (alongside `DRAM` used memory). Because different questions require different views into the same process state, pressing `s` switches the active slice between cumulative session energy (`total`), instantaneous draw (`power`), and RAM footprint (`mem`).
+- **Temporal History (right column & bottom pane)** — wide terminals (> 96 cols) show a 1-row inline sparkline per resource; the bottom pane renders full bar charts for the cursor's row and any pinned rows (`Space`), bounded so pinned charts never starve the tree viewport.
 
 ### Epistemic Notation: Measurements vs. Models
 

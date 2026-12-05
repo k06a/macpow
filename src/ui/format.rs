@@ -17,9 +17,10 @@ pub const CHART_HEIGHT: u16 = 7;
 pub const MIN_TREE_HEIGHT: u16 = 8;
 
 pub const COL_FREQ: u16 = 10;
-pub const COL_TEMP: u16 = 16;
-pub const COL_CUR: u16 = 14;
-pub const COL_TOT: u16 = 14;
+pub const COL_TEMP: u16 = 14;
+pub const COL_MEM: u16 = 10;
+pub const COL_CUR: u16 = 13;
+pub const COL_TOT: u16 = 13;
 
 pub const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '▇'];
 pub const BAR_EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];

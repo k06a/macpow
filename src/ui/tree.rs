@@ -18,6 +18,7 @@ pub struct TreeRow {
     pub label: String,
     pub freq: String,
     pub temp: String,
+    pub mem: String,
     pub current: String,
     pub total: String,
     pub label_style: Style,
@@ -200,6 +201,7 @@ impl TreeRow {
             label: label.to_string(),
             freq: freq.to_string(),
             temp: temp.to_string(),
+            mem: String::new(),
             current,
             total,
             label_style: style.fg(style.fg.unwrap_or(power_color(w.abs()))),
@@ -226,6 +228,7 @@ impl TreeRow {
             label: label.to_string(),
             freq: String::new(),
             temp: String::new(),
+            mem: String::new(),
             current: current.to_string(),
             total: total.to_string(),
             label_style: style,
@@ -244,6 +247,7 @@ impl TreeRow {
             label: String::new(),
             freq: String::new(),
             temp: String::new(),
+            mem: String::new(),
             current: String::new(),
             total: String::new(),
             label_style: DIM,
@@ -1055,17 +1059,20 @@ pub fn build_visible_rows(
                 }
 
                 let dram_name = if m.dram_gb > 0 {
-                    format!("DRAM ({:.1}/{} GB)", m.mem_used_gb, m.dram_gb)
+                    format!("DRAM ({} GB)", m.dram_gb)
                 } else {
                     "DRAM".into()
                 };
+                let dram_mem = if m.mem_used_gb > 0.0 {
+                    format!("{:.1} GB", m.mem_used_gb)
+                } else {
+                    String::new()
+                };
                 if no_rails {
-                    rows.push(unavailable(
-                        "dram",
-                        &format!("{cp}├─ "),
-                        &dram_name,
-                        temp_info("Memory"),
-                    ));
+                    let mut r =
+                        unavailable("dram", &format!("{cp}├─ "), &dram_name, temp_info("Memory"));
+                    r.mem = dram_mem;
+                    rows.push(r);
                     rows.push(unavailable(
                         "fabric",
                         &format!("{cp}└─ "),
@@ -1075,7 +1082,7 @@ pub fn build_visible_rows(
                 } else {
                     let dram_w = s.dram.get();
                     session.current_by_key.insert("dram", dram_w as f64);
-                    rows.push(TreeRow::pw_full(
+                    let mut r = TreeRow::pw_full(
                         "dram",
                         Some("soc"),
                         &format!("{cp}├─ "),
@@ -1086,7 +1093,9 @@ pub fn build_visible_rows(
                         &temp_info("Memory"),
                         Style::default(),
                         pin("dram"),
-                    ));
+                    );
+                    r.mem = dram_mem;
+                    rows.push(r);
                 }
 
                 if !no_rails && !m.soc.rails_merged {
@@ -2104,12 +2113,11 @@ pub fn build_visible_rows(
                 }
                 session.current_by_key.insert(key, p.power_w as f64);
 
-                let mem_str = human_bytes(p.phys_mem_bytes as f64);
                 let clean_name = strip_control_chars(&p.name);
                 let label = if dead {
-                    format!("{clean_name} (pid {}, {mem_str}) [dead]", p.pid)
+                    format!("{clean_name} (pid {}) [dead]", p.pid)
                 } else {
-                    format!("{clean_name} (pid {}, {mem_str})", p.pid)
+                    format!("{clean_name} (pid {})", p.pid)
                 };
 
                 let base_disk = session
@@ -2137,6 +2145,9 @@ pub fn build_visible_rows(
                     pin(key),
                 )
                 .with_children(proc_has_children);
+                if !dead {
+                    r.mem = human_bytes(p.phys_mem_bytes as f64);
+                }
                 r.current = fmt_adaptive_power(p.power_w);
                 r.current_style = Style::default().fg(color);
                 rows.push(r);
