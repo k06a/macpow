@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/k06a/macpow/actions/workflows/ci.yml/badge.svg)](https://github.com/k06a/macpow/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/macpow)](https://crates.io/crates/macpow)
-[![Homebrew](https://img.shields.io/badge/homebrew-v0.1.22-orange?logo=homebrew)](https://github.com/k06a/homebrew-tap)
+[![Homebrew](https://img.shields.io/homebrew/v/macpow?logo=homebrew)](https://formulae.brew.sh/formula/macpow)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple)](https://github.com/k06a/macpow)
 
@@ -33,7 +33,6 @@ Power on an Apple Silicon Mac flows through three coupled layers:
 
 ```bash
 # Homebrew
-brew tap k06a/tap
 brew install macpow
 
 # Cargo (crates.io)
@@ -199,9 +198,9 @@ cargo package --locked --allow-dirty
 
 ### Release Flow
 
-1. Update `version` in `Cargo.toml` (`cargo check` to sync `Cargo.lock`) and the `homebrew-vX.Y.Z` badge in `README.md`.
+1. Update `version` in `Cargo.toml` and run `cargo check` to sync `Cargo.lock`.
 2. Commit tracked files (`git commit -am "Bump version to X.Y.Z"`), verify `cargo publish --dry-run`, tag `vX.Y.Z`, and push with `--tags` (GitHub Actions builds the clean `aarch64-apple-darwin` release tarball, SHA-256, and provenance attestation).
-3. Once tag CI succeeds, run `cargo publish`, then update the tarball SHA-256 in `k06a/homebrew-tap` and `conda-forge/macpow-feedstock`.
+3. Once tag CI succeeds, run `cargo publish` and bump the formula/feedstock (`brew bump-formula-pr macpow` for `homebrew-core` and `conda-forge/macpow-feedstock`).
 
 ## License
 
