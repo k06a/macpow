@@ -38,6 +38,18 @@ pub struct Metrics {
     pub all_procs_net_bps: f64,
     #[serde(skip)]
     pub all_procs_net_bytes: u64,
+    #[serde(skip)]
+    pub all_procs_wakeups_per_sec: f64,
+    #[serde(skip)]
+    pub all_procs_wakeups: u64,
+    #[serde(skip)]
+    pub thermal_pressure: ThermalPressure,
+    #[serde(skip)]
+    pub mem_pressure: MemPressure,
+    #[serde(skip)]
+    pub swap_in_bps: f64,
+    #[serde(skip)]
+    pub swap_out_bps: f64,
     pub fans: Vec<FanInfo>,
     pub temperatures: Vec<TempSensor>,
     pub sys_power_w: f32,
@@ -246,6 +258,47 @@ pub struct AdapterInfo {
     pub is_wireless: bool,
 }
 
+/// System-wide thermal pressure published by macOS via Darwin notify
+/// (`com.apple.system.thermalpressurelevel`).
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub enum ThermalPressure {
+    #[default]
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+impl ThermalPressure {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Nominal => None,
+            Self::Fair => Some("Thermal: Fair"),
+            Self::Serious => Some("Thermal: Serious"),
+            Self::Critical => Some("Thermal: Critical"),
+        }
+    }
+}
+
+/// System-wide VM memory pressure (`kern.memorystatus_vm_pressure_level`).
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub enum MemPressure {
+    #[default]
+    Normal,
+    Warn,
+    Critical,
+}
+
+impl MemPressure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Warn => "Warn",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
 /// Static class of a display panel, derived from peak luminance.
 /// Set once at startup; doesn't change at runtime.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
@@ -283,6 +336,9 @@ pub struct DisplayInfo {
     pub hdr_active: bool,
     /// Raw `DPB factor` value as 16.16 fixed-point divided to a float (1.0 = no boost).
     pub dpb_factor: f32,
+    /// Panel-side Maximum Image Energy throttling factor (`1.0` = unthrottled).
+    #[serde(skip)]
+    pub mie_factor: f32,
     /// User-selected Reference Mode name (e.g. "Apple Display (P3-600 nits)",
     /// "HDR Video (P3-ST 2084)", "Photography (P3-D65)"). Updates dynamically
     /// when the user changes the preset in System Settings → Displays. Empty
@@ -449,4 +505,8 @@ pub struct ProcessPower {
     pub net_rx_bps: f64,
     #[serde(skip)]
     pub net_tx_bps: f64,
+    #[serde(skip)]
+    pub session_wakeups: u64,
+    #[serde(skip)]
+    pub wakeups_per_sec: f64,
 }

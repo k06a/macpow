@@ -177,9 +177,118 @@ pub fn list_power_assertions() -> Vec<PowerAssertion> {
     unsafe { list_assertions_inner().unwrap_or_default() }
 }
 
-/// Fast path for front ends (like the TUI) that only need `(device_active, playing)`
-/// for audio power estimation without allocating `PowerAssertion` structs/strings
-/// for every process assertion on the system.
+/// Single-call IOPM reader for TUI mode: extracts `(audio_active, audio_playing)`
+/// AND returns only active sleep/display-preventing assertions (`PreventUserIdleSystemSleep`,
+/// `PreventUserIdleDisplaySleep`, `PreventSystemSleep`, `NoIdleSleepAssertion`,
+/// `NoDisplaySleepAssertion`) so the UI can mark `[no-sleep]` processes without
+/// allocating strings for irrelevant background assertions.
+pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
+    unsafe {
+        use core_foundation::base::TCFType;
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+
+        let mut dict: CFDictionaryRef = std::ptr::null();
+        let kr = IOPMCopyAssertionsByProcess(&mut dict);
+        if kr != 0 || dict.is_null() {
+            return (false, false, Vec::new());
+        }
+        let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
+        if count == 0 {
+            cf_utils::cf_release(dict as _);
+            return (false, false, Vec::new());
+        }
+
+        let mut keys = vec![std::ptr::null(); count as usize];
+        let mut vals = vec![std::ptr::null(); count as usize];
+        core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
+            dict,
+            keys.as_mut_ptr(),
+            vals.as_mut_ptr(),
+        );
+
+        let speaker_needle = CFString::new("BuiltInSpeakerDevice");
+        let audio_out_needle = CFString::new("audio-out");
+        let tap_needle = CFString::new("AudioTap");
+        let assert_name_key = CFString::new("AssertName");
+
+        let mut device_active = false;
+        let mut playing = false;
+        let mut sleep_blockers = Vec::new();
+
+        for i in 0..count as usize {
+            let pid_ref = keys[i] as CFNumberRef;
+            let pid = if !pid_ref.is_null()
+                && core_foundation_sys::base::CFGetTypeID(pid_ref as _)
+                    == core_foundation_sys::number::CFNumberGetTypeID()
+            {
+                let pid_cf: CFNumber = TCFType::wrap_under_get_rule(pid_ref);
+                pid_cf.to_i64().unwrap_or(0)
+            } else {
+                0
+            };
+
+            let arr = vals[i] as CFArrayRef;
+            let arr_len = cf_utils::cfarray_len(arr);
+            for j in 0..arr_len {
+                let entry = cf_utils::cfarray_get(arr, j) as CFDictionaryRef;
+                if entry.is_null() {
+                    continue;
+                }
+                let raw_name = core_foundation_sys::dictionary::CFDictionaryGetValue(
+                    entry,
+                    assert_name_key.as_concrete_TypeRef() as _,
+                );
+                if !raw_name.is_null()
+                    && core_foundation_sys::base::CFGetTypeID(raw_name)
+                        == core_foundation_sys::string::CFStringGetTypeID()
+                {
+                    let s = raw_name as core_foundation_sys::string::CFStringRef;
+                    let has = |needle: &CFString| {
+                        let r = core_foundation_sys::string::CFStringFind(
+                            s,
+                            needle.as_concrete_TypeRef(),
+                            0,
+                        );
+                        r.length > 0
+                    };
+                    if !device_active && (has(&speaker_needle) || has(&audio_out_needle)) {
+                        device_active = true;
+                    }
+                    if !playing && has(&tap_needle) {
+                        playing = true;
+                    }
+                }
+
+                if let Some(atype) = cf_utils::cfdict_get_string(entry, "AssertionType")
+                    .or_else(|| cf_utils::cfdict_get_string(entry, "AssertType"))
+                {
+                    if matches!(
+                        atype.as_str(),
+                        "PreventUserIdleSystemSleep"
+                            | "PreventUserIdleDisplaySleep"
+                            | "PreventSystemSleep"
+                            | "NoIdleSleepAssertion"
+                            | "NoDisplaySleepAssertion"
+                    ) {
+                        let aname =
+                            cf_utils::cfdict_get_string(entry, "AssertName").unwrap_or_default();
+                        sleep_blockers.push(PowerAssertion {
+                            name: aname,
+                            assertion_type: atype,
+                            pid,
+                        });
+                    }
+                }
+            }
+        }
+
+        cf_utils::cf_release(dict as _);
+        (device_active, playing, sleep_blockers)
+    }
+}
+
+/// Fast path for callers that only need `(device_active, playing)`.
 pub fn read_audio_assertion_flags() -> (bool, bool) {
     unsafe {
         use core_foundation::base::TCFType;

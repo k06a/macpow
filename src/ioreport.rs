@@ -2158,6 +2158,11 @@ impl BacklightSample {
     pub fn dpb_factor(&self) -> f32 {
         self.dpb_factor_raw as f32 / 65536.0
     }
+
+    /// `MIE factor` decoded as a float multiplier (1.0 = unthrottled).
+    pub fn mie_factor(&self) -> f32 {
+        self.mie_factor_raw as f32 / 65536.0
+    }
 }
 
 impl Drop for IOReportSampler {

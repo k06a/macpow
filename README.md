@@ -72,9 +72,9 @@ macpow --dump-smc         # Diagnostics: dump all SMC keys, types, decoded value
 The TUI separates energy supply, hardware dissipation, and software demand into distinct sections so numbers are never summed across incompatible layers:
 
 - **Supply & Battery (top)** — negotiated adapter wattage/voltage/current, net battery charge or drain rate (`+W` / `+Wh` when charging, `-W` / `-Wh` when discharging), health, cycle count, and connected Bluetooth accessory batteries.
-- **Hardware Power Tree (middle)** — rooted at the machine's total system draw (`SMC PSTR`). Subsystem rails (`Display Engine`, `Thunderbolt/PCIe`) are placed in their functional branch (`Display`, `Peripherals`) rather than counted twice under `SoC`. When board, VRM, or conversion draw exceeds the sum of modeled subsystems, the residual appears explicitly as `Rest of System`.
-- **Software (bottom of tree)** — processes dynamically sized to fit the terminal height, with physical RAM footprint aligned in a dedicated `Mem` column (with `used/total GB` summarized on the `Software` header). Pressing `Tab` / `m` switches the telemetry projection across **Power** (`W` / `Wh`), **Disk I/O** (`B/s..MB/s` / cumulative bytes), and **Network** (`B/s..MB/s` / cumulative bytes)—updating the row rates, session accumulators, inline sparklines, and bottom charts together—while `s` cycles the sort order (`total`, `power`/`rate`, `mem`).
-- **Temporal History (right column & bottom pane)** — wide terminals (> 96 cols) show a 1-row inline sparkline per resource; the bottom pane renders full bar charts for the cursor's row and any pinned rows (`Space`), bounded so pinned charts never starve the tree viewport.
+- **Hardware Power Tree (middle)** — rooted at the machine's total system draw (`SMC PSTR`), with live `%` shares of system power on major subsystems (`SoC · 54%`, `Display · 28%`), VM memory pressure & swap activity on `DRAM`, thermal pressure indicators, and `Rest of System` accounting for unmodeled board/VRM overhead.
+- **Software (bottom of tree)** — processes grouped into expandable application families by default (`g` toggles flat `PID`s), with live substring/PID search (`/`), `[no-sleep]` power-assertion badges, and physical RAM aligned in a dedicated `Mem` column (`used/total GB` on the header). Pressing `Tab` / `m` switches the telemetry projection across **Power** (`W` / `Wh`), **Disk I/O** (`B/s..MB/s` / bytes), **Network** (`B/s..MB/s` / bytes), and **Wakeups** (`idle wakeups/s` / count), while `s` cycles the sort order (`total`, `power`/`rate`, `mem`).
+- **Temporal History & Multi-Axis Inspector (right column & bottom pane)** — wide terminals (> 96 cols) show a 1-row inline sparkline per resource; the bottom pane renders full bar charts for the cursor's row and any pinned rows (`Space`), with a contextual **Inspector strip** on the chart's lower border summarizing all dimensions of the focused object at once.
 
 ### Epistemic Notation: Measurements vs. Models
 
@@ -87,8 +87,9 @@ Not every subsystem on macOS exposes a hardware wattmeter. Rather than presentin
 | `≤0.123 W` / `≤1.250 Wh` | **Upper bound** — USB bus descriptor allocation (`bMaxPower`) without port telemetry |
 | `n/a` | **Unavailable** — OS gates the counter and no fallback rail exists on this chip |
 | `37°C` / `~37°C` | **Fresh** vs. **cached** temperature (last valid reading retained across transient SMC read misses) |
+| `[no-sleep]` | Process holds a macOS `PreventUserIdleSystemSleep` or `PreventUserIdleDisplaySleep` assertion |
 | `pending…` | Source is still completing its first sample or asynchronous key discovery |
-| `[dead]` | Process exited within the last 30 s; `0 mW` current draw, session energy preserved |
+| `[dead]` | Process exited within the last 30 s; `0 mW` current draw, session totals preserved |
 | `N sys hidden` | Processes owned by root/system UIDs unreadable without `sudo` (`EPERM` on `proc_pid_rusage`) |
 
 Power intensity uses a shared thermal scale across hardware and software rows: **green** (`< 1 W`), **yellow** (`1–5 W`), **orange** (`5–10 W`), **red** (`≥ 10 W`).
@@ -97,18 +98,25 @@ Power intensity uses a shared thermal scale across hardware and software rows: *
 
 | Key | Action |
 |-----|--------|
+| `?` / `F1` | Open / close in-app controls & epistemic legend overlay |
 | `Up` / `Down` / `j` / `k` | Move cursor (`PgUp`/`PgDn` by 10 rows, `Home`/`End` to bounds) |
 | `Left` / `h` | Collapse current node, or jump to parent |
 | `Right` / `l` / `Enter` | Expand current node, or jump to first child |
 | `+` / `=` · `-` | Expand all · Collapse all subtrees |
-| `Space` | Pin or unpin the selected row's chart in the bottom pane (mode-aware for processes) |
-| `Tab` / `Shift+Tab` / `m` | Cycle `Software` projection mode: `Power` → `Disk I/O` → `Network` |
+| `Space` | Pin or unpin the selected row's chart in the bottom pane (mode-aware) |
+| `Tab` / `Shift+Tab` / `m` | Cycle `Software` projection: `Power` → `Disk I/O` → `Network` → `Wakeups` |
 | `s` | Cycle `Software` sort order within the active mode: `total` → `power`/`rate` → `mem` |
+| `g` | Toggle `Software` grouping: expandable application families vs. flat `PID`s |
+| `z` | Toggle Quiet mode (hide idle `< 10 mW` hardware rows and inactive processes) |
+| `/` | Live filter `Software` by process/app name or `PID` (`Enter` keep, `Esc` clear) |
+| `p` | Pause / resume live screen updates (monotonic counters keep running in background) |
+| `y` | Copy structured Markdown session report to the macOS clipboard (`pbcopy`) |
+| `x` | Send `SIGTERM` to the selected live process (with `[y]` confirmation prompt) |
 | `a` | Cycle time-weighted SMA smoothing window: `0s` / `5s` / `10s` |
 | `i` | Cycle UI redraw period: `1x` / `2x` / `4x` / `8x` of `--interval` |
 | `r` | Reset session cumulative totals, elapsed timer, and temperature `min–max` bounds |
 | Mouse | Click row to select; click `▸`/`▾` (or double-click) to fold/unfold; wheel to scroll |
-| `q` / `Esc` / `Ctrl+C` | Restore terminal state and quit |
+| `q` / `Esc` / `Ctrl+C` | Close active overlay/filter, or restore terminal state and quit |
 
 Keyboard shortcuts are case-insensitive and recognize physical key positions on standard Cyrillic (JCUKEN) layouts without switching input sources.
 

@@ -193,7 +193,7 @@ pub fn sysctl_string(name: &str) -> Option<String> {
     }
 }
 
-fn sysctl_u32(name: &str) -> Option<u32> {
+pub fn sysctl_u32(name: &str) -> Option<u32> {
     sysctl_fixed(name).map(u32::from_ne_bytes)
 }
 

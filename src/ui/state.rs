@@ -1,4 +1,4 @@
-use crate::ui::format::HISTORY_LEN;
+use crate::ui::format::{app_group_name, strip_control_chars, HISTORY_LEN};
 use crate::ui::temp_map::{selected_cpu_core_temps, temps_by_category};
 use macpow::metrics::assign_usb_port_power;
 use macpow::sma::TimeSma;
@@ -16,6 +16,8 @@ pub enum SoftwareMode {
     Disk,
     /// Network I/O (`rx + tx` rate in `B/s..MB/s`, session total, throughput chart).
     Network,
+    /// Package idle wakeups (`wakeups/s` + session total) — explains deep-idle drain.
+    Wakeups,
 }
 
 impl SoftwareMode {
@@ -23,15 +25,17 @@ impl SoftwareMode {
         match self {
             Self::Power => Self::Disk,
             Self::Disk => Self::Network,
-            Self::Network => Self::Power,
+            Self::Network => Self::Wakeups,
+            Self::Wakeups => Self::Power,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Power => Self::Network,
+            Self::Power => Self::Wakeups,
             Self::Disk => Self::Power,
             Self::Network => Self::Disk,
+            Self::Wakeups => Self::Network,
         }
     }
 
@@ -40,6 +44,7 @@ impl SoftwareMode {
             Self::Power => "power",
             Self::Disk => "disk",
             Self::Network => "net",
+            Self::Wakeups => "wake",
         }
     }
 
@@ -48,6 +53,7 @@ impl SoftwareMode {
             Self::Power => "Power",
             Self::Disk => "Disk I/O",
             Self::Network => "Network",
+            Self::Wakeups => "Wakeups",
         }
     }
 }
@@ -55,9 +61,9 @@ impl SoftwareMode {
 /// Active sort criterion within the current [`SoftwareMode`] (`s` key).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProcessSlice {
-    /// Instantaneous rate right now (`W` in Power mode, `B/s` in Disk/Net mode).
+    /// Instantaneous rate right now (`W`, `B/s`, or `wakeups/s`).
     Power,
-    /// Cumulative session total (`Wh` in Power mode, bytes in Disk/Net mode).
+    /// Cumulative session total (`Wh`, bytes, or wakeups).
     #[default]
     Cumulative,
     /// Physical memory footprint (`phys_mem_bytes` desc).
@@ -76,7 +82,7 @@ impl ProcessSlice {
     pub fn label_for(self, mode: SoftwareMode) -> &'static str {
         match (self, mode) {
             (Self::Power, SoftwareMode::Power) => "power",
-            (Self::Power, SoftwareMode::Disk | SoftwareMode::Network) => "rate",
+            (Self::Power, _) => "rate",
             (Self::Cumulative, _) => "total",
             (Self::Memory, _) => "mem",
         }
@@ -165,8 +171,6 @@ impl MetricsSma {
         self.dram.push(m.soc.dram_w);
         self.gpu_sram.push(m.soc.gpu_sram_w);
         self.isp.push(m.soc.isp_w);
-        // Fixed: only `display_soc_w` (previously added `display_ext_w` here AND
-        // again in `disp_w`, double-counting external display power).
         self.display_soc.push(m.soc.display_soc_w);
         self.display_ext.push(m.soc.display_ext_w);
         self.pcie.push(m.soc.pcie_w);
@@ -204,8 +208,6 @@ impl MetricsSma {
             + self.fan_total.get()
             + periph_w;
         let sys_draw = self.sys.get().max(subsystems_w);
-        // Signed battery flow: on AC, `drain_w < 0` means charging power comes
-        // from the adapter; `drain_w > 0` means battery is assisting the adapter.
         let batt_from_adapter = (-m.battery.drain_w) as f32;
         let adapter_draw = if m.adapter.connected {
             (sys_draw + batt_from_adapter).max(0.0)
@@ -226,29 +228,30 @@ impl MetricsSma {
     }
 }
 
-/// Session-relative cumulative readings (`current_cumulative - baseline`), so
-/// `r` resets cleanly and UI refresh stretching (`i`) never aliases energy.
 pub struct SessionState {
     pub started_at: Instant,
     pub baseline: CumulativeTotals,
     pub adapter_est_wh: f64,
     last_ingest_at: Option<Instant>,
-    /// Per-category `(min_celsius, max_celsius)` observed since session start/reset.
     pub temp_bounds: BTreeMap<String, (f32, f32)>,
     pub history: BTreeMap<&'static str, VecDeque<f64>>,
-    /// Smoothed/displayed current value per key so chart titles match tree rows.
     pub current_by_key: BTreeMap<&'static str, f64>,
     pub labels: BTreeMap<&'static str, String>,
+    /// Multi-dimensional Inspector summary line for the bottom border of charts.
+    pub inspector_by_key: BTreeMap<&'static str, String>,
     pub proc_keys: HashMap<i32, &'static str>,
     proc_io_keys: HashMap<(i32, u8), &'static str>,
+    group_keys: HashMap<(String, u8), &'static str>,
     usb_loc_keys: HashMap<(u32, u8), &'static str>,
     proc_starts: HashMap<i32, u64>,
     pub proc_baseline: HashMap<i32, f64>,
     pub proc_total_baseline: f64,
     pub proc_disk_total_baseline: u64,
     pub proc_net_total_baseline: u64,
+    pub proc_wakeups_total_baseline: u64,
     pub proc_base_disk: HashMap<i32, (u64, u64)>,
     pub proc_base_net: HashMap<i32, (u64, u64)>,
+    pub proc_base_wakeups: HashMap<i32, u64>,
 }
 
 impl Default for SessionState {
@@ -268,16 +271,20 @@ impl SessionState {
             history: BTreeMap::new(),
             current_by_key: BTreeMap::new(),
             labels: BTreeMap::new(),
+            inspector_by_key: BTreeMap::new(),
             proc_keys: HashMap::new(),
             proc_io_keys: HashMap::new(),
+            group_keys: HashMap::new(),
             usb_loc_keys: HashMap::new(),
             proc_starts: HashMap::new(),
             proc_baseline: HashMap::new(),
             proc_total_baseline: 0.0,
             proc_disk_total_baseline: 0,
             proc_net_total_baseline: 0,
+            proc_wakeups_total_baseline: 0,
             proc_base_disk: HashMap::new(),
             proc_base_net: HashMap::new(),
+            proc_base_wakeups: HashMap::new(),
         }
     }
 
@@ -300,6 +307,7 @@ impl SessionState {
         self.temp_bounds.clear();
         self.history.clear();
         self.current_by_key.clear();
+        self.inspector_by_key.clear();
 
         let procs = active_process_slice_source(m);
         let synthetic = m.process_candidates.is_empty();
@@ -336,9 +344,11 @@ impl SessionState {
                 (p.pid, (rx, tx))
             })
             .collect();
+        self.proc_base_wakeups = procs.iter().map(|p| (p.pid, p.session_wakeups)).collect();
         self.proc_total_baseline = m.all_procs_energy_mj;
         self.proc_disk_total_baseline = m.all_procs_disk_bytes;
         self.proc_net_total_baseline = m.all_procs_net_bytes;
+        self.proc_wakeups_total_baseline = m.all_procs_wakeups;
     }
 
     pub fn ingest(
@@ -451,8 +461,6 @@ impl SessionState {
         self.push_history("disk_read", m.disk.read_bytes_per_sec);
         self.push_history("disk_write", m.disk.write_bytes_per_sec);
 
-        // Fixed: Peripherals history matches the Peripherals row sum
-        // (`wifi + bluetooth + pcie + usb`), not just `wifi_est + bluetooth`.
         let periph_raw = wifi_raw + m.bluetooth_power_w + m.soc.pcie_w + usb_total_w;
         self.push_history("peripherals", periph_raw as f64);
 
@@ -479,9 +487,12 @@ impl SessionState {
         self.push_history("software", m.all_procs_power_w as f64);
         self.push_history("software_disk", m.all_procs_disk_bps);
         self.push_history("software_net", m.all_procs_net_bps);
+        self.push_history("software_wk", m.all_procs_wakeups_per_sec);
 
         let procs = active_process_slice_source(m);
         let mut live_pids: HashSet<i32> = HashSet::with_capacity(procs.len());
+        let mut group_sums: HashMap<String, (usize, f64, f64, f64, f64)> = HashMap::new();
+
         for p in procs {
             live_pids.insert(p.pid);
             let key = proc_key(&mut self.proc_keys, p.pid);
@@ -491,18 +502,19 @@ impl SessionState {
             let txkey = proc_io_key(&mut self.proc_io_keys, p.pid, 4);
             let dkey = proc_io_key(&mut self.proc_io_keys, p.pid, 5);
             let nkey = proc_io_key(&mut self.proc_io_keys, p.pid, 6);
+            let wkkey = proc_io_key(&mut self.proc_io_keys, p.pid, 7);
 
-            // Detect PID reuse (`start_abstime` changed for the same PID): clear
-            // stale baselines, histories, and collapse state of the old process.
             if p.start_abstime != 0 {
                 if let Some(&prev_start) = self.proc_starts.get(&p.pid) {
                     if prev_start != 0 && prev_start != p.start_abstime {
                         self.proc_baseline.remove(&p.pid);
                         self.proc_base_disk.remove(&p.pid);
                         self.proc_base_net.remove(&p.pid);
-                        for k in [key, rkey, wkey, rxkey, txkey, dkey, nkey] {
+                        self.proc_base_wakeups.remove(&p.pid);
+                        for k in [key, rkey, wkey, rxkey, txkey, dkey, nkey, wkkey] {
                             self.history.remove(k);
                             self.labels.remove(k);
+                            self.inspector_by_key.remove(k);
                         }
                         collapsed.insert(key);
                     }
@@ -510,20 +522,45 @@ impl SessionState {
                 self.proc_starts.insert(p.pid, p.start_abstime);
             }
 
+            let disk_bps = p.disk_read_bps + p.disk_write_bps;
+            let net_bps = p.net_rx_bps + p.net_tx_bps;
             self.push_history(key, p.power_w as f64);
             self.push_history(rkey, p.disk_read_bps);
             self.push_history(wkey, p.disk_write_bps);
             self.push_history(rxkey, p.net_rx_bps);
             self.push_history(txkey, p.net_tx_bps);
-            self.push_history(dkey, p.disk_read_bps + p.disk_write_bps);
-            self.push_history(nkey, p.net_rx_bps + p.net_tx_bps);
+            self.push_history(dkey, disk_bps);
+            self.push_history(nkey, net_bps);
+            self.push_history(wkkey, p.wakeups_per_sec);
 
             self.proc_base_disk.entry(p.pid).or_insert((0, 0));
             self.proc_base_net.entry(p.pid).or_insert((0, 0));
+            self.proc_base_wakeups.entry(p.pid).or_insert(0);
+
+            let clean = strip_control_chars(&p.name);
+            let gname = app_group_name(&clean).to_string();
+            let entry = group_sums.entry(gname).or_insert((0, 0.0, 0.0, 0.0, 0.0));
+            entry.0 += 1;
+            entry.1 += p.power_w as f64;
+            entry.2 += disk_bps;
+            entry.3 += net_bps;
+            entry.4 += p.wakeups_per_sec;
         }
 
-        // Evict histories/baselines of dead processes that have aged out of the
-        // sampler (unless the user pinned one of their charts).
+        // Record group-level sparkline histories for multi-process app families.
+        for (gname, (count, pwr, dsk, net_r, wk)) in group_sums {
+            if count >= 2 {
+                let gp = self.app_group_key(&gname, 1);
+                let gd = self.app_group_key(&gname, 2);
+                let gn = self.app_group_key(&gname, 3);
+                let gw = self.app_group_key(&gname, 4);
+                self.push_history(gp, pwr);
+                self.push_history(gd, dsk);
+                self.push_history(gn, net_r);
+                self.push_history(gw, wk);
+            }
+        }
+
         let stale_pids: Vec<i32> = self
             .proc_base_disk
             .keys()
@@ -538,24 +575,24 @@ impl SessionState {
             let txkey = proc_io_key(&mut self.proc_io_keys, pid, 4);
             let dkey = proc_io_key(&mut self.proc_io_keys, pid, 5);
             let nkey = proc_io_key(&mut self.proc_io_keys, pid, 6);
-            let any_pinned = [pkey, rkey, wkey, rxkey, txkey, dkey, nkey]
-                .iter()
-                .any(|k| pinned.contains(k));
-            if !any_pinned {
+            let wkkey = proc_io_key(&mut self.proc_io_keys, pid, 7);
+            let all_k = [pkey, rkey, wkey, rxkey, txkey, dkey, nkey, wkkey];
+            if !all_k.iter().any(|k| pinned.contains(k)) {
                 self.proc_starts.remove(&pid);
                 self.proc_baseline.remove(&pid);
                 self.proc_base_disk.remove(&pid);
                 self.proc_base_net.remove(&pid);
+                self.proc_base_wakeups.remove(&pid);
                 collapsed.remove(pkey);
-                for k in [pkey, rkey, wkey, rxkey, txkey, dkey, nkey] {
+                for k in all_k {
                     self.history.remove(k);
                     self.current_by_key.remove(k);
                     self.labels.remove(k);
+                    self.inspector_by_key.remove(k);
                 }
             }
         }
 
-        // Update session min/max temperature bounds (including CPU core banks).
         let e_count: usize = m.soc.ecpu_clusters.iter().map(|c| c.cores.len()).sum();
         let p_count = m.soc.pcpu_cluster.cores.len();
         let (e_temps, p_temps) = selected_cpu_core_temps(&m.temperatures, e_count, p_count);
@@ -591,7 +628,19 @@ impl SessionState {
         proc_io_key(&mut self.proc_io_keys, pid, kind)
     }
 
-    // ── Session-relative cumulative helpers ──────────────────────────────
+    pub fn app_group_key(&mut self, group_name: &str, kind: u8) -> &'static str {
+        let key_tuple = (group_name.to_string(), kind);
+        self.group_keys.entry(key_tuple).or_insert_with(|| {
+            let prefix = match kind {
+                0 => "grp.row",
+                1 => "grp.pwr",
+                2 => "grp.disk",
+                3 => "grp.net",
+                _ => "grp.wk",
+            };
+            Box::leak(format!("{prefix}.{group_name}").into_boxed_str())
+        })
+    }
 
     pub fn wh_diff(&self, cur: f64, base: f64) -> f64 {
         (cur - base).max(0.0)
@@ -706,7 +755,8 @@ fn proc_io_key(cache: &mut HashMap<(i32, u8), &'static str>, pid: i32, kind: u8)
             3 => "rx",
             4 => "tx",
             5 => "disk",
-            _ => "net",
+            6 => "net",
+            _ => "wk",
         };
         Box::leak(format!("pio.{tag}.{pid}").into_boxed_str())
     })

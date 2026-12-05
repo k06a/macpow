@@ -146,6 +146,7 @@ pub struct ProcessSample {
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
     pub phys_mem_bytes: u64,
+    pub pkg_idle_wkups: u64,
     /// Kernel start timestamp (`ri_proc_start_abstime`), 0 when synthetic.
     pub start_abstime: u64,
 }
@@ -219,6 +220,7 @@ impl ProcessScanner {
                     disk_read_bytes: info.ri_diskio_bytesread,
                     disk_write_bytes: info.ri_diskio_byteswritten,
                     phys_mem_bytes: info.ri_phys_footprint,
+                    pkg_idle_wkups: info.ri_pkg_idle_wkups,
                     start_abstime: info.ri_proc_start_abstime,
                 },
             );
@@ -270,7 +272,7 @@ impl EnergyWindow {
         }
     }
 
-    fn power_w(&self) -> f32 {
+    fn rate_per_sec(&self) -> f64 {
         let (Some(&(t0, e0)), Some(&(t1, e1))) = (self.readings.front(), self.readings.back())
         else {
             return 0.0;
@@ -279,7 +281,11 @@ impl EnergyWindow {
         if secs < MIN_SPAN_SECS {
             return 0.0;
         }
-        (e1.saturating_sub(e0) as f64 / 1e9 / secs) as f32
+        e1.saturating_sub(e0) as f64 / secs
+    }
+
+    fn power_w(&self) -> f32 {
+        (self.rate_per_sec() / 1e9) as f32
     }
 }
 
@@ -292,6 +298,9 @@ struct Tracked {
     /// Energy used since the tracker first saw the process.
     session_nj: u64,
     window: EnergyWindow,
+    pkg_idle_wkups: u64,
+    session_wakeups: u64,
+    wakeup_window: EnergyWindow,
     last_seen: Instant,
     disk_read_bytes: u64,
     disk_write_bytes: u64,
@@ -314,12 +323,17 @@ impl Tracked {
     fn new(sample: &ProcessSample, now: Instant) -> Self {
         let mut window = EnergyWindow::default();
         window.push(now, 0);
+        let mut wakeup_window = EnergyWindow::default();
+        wakeup_window.push(now, 0);
         Self {
             name: sample.name.clone(),
             start_abstime: sample.start_abstime,
             energy_nj: sample.energy_nj,
             session_nj: 0,
             window,
+            pkg_idle_wkups: sample.pkg_idle_wkups,
+            session_wakeups: 0,
+            wakeup_window,
             last_seen: now,
             disk_read_bytes: sample.disk_read_bytes,
             disk_write_bytes: sample.disk_write_bytes,
@@ -361,6 +375,12 @@ impl Tracked {
             disk_write_bps: if alive { self.disk_rates.1 } else { 0.0 },
             net_rx_bps: if alive { self.net_rates.0 } else { 0.0 },
             net_tx_bps: if alive { self.net_rates.1 } else { 0.0 },
+            session_wakeups: self.session_wakeups,
+            wakeups_per_sec: if alive {
+                self.wakeup_window.rate_per_sec()
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -371,7 +391,7 @@ pub struct ProcessReport {
     /// Top processes by session energy, highest first.
     pub processes: Vec<ProcessPower>,
     /// Union of top processes across CPU energy/power, Disk I/O, Network I/O,
-    /// and memory footprint so switching UI modes/slices never misses a process.
+    /// Wakeups, and memory footprint so switching UI modes/slices never misses a process.
     pub candidates: Vec<ProcessPower>,
     /// Power of all tracked processes together: their energy over the last
     /// [`POWER_WINDOW`] divided by that whole window.
@@ -387,9 +407,13 @@ pub struct ProcessReport {
     pub total_net_bps: f64,
     /// Monotonic session network bytes (`rx + tx`) across all tracked processes.
     pub total_net_bytes: u64,
+    /// Combined package idle wakeups/s across tracked processes.
+    pub total_wakeups_per_sec: f64,
+    /// Monotonic session package idle wakeups across all tracked processes.
+    pub total_wakeups: u64,
 }
 
-/// Turns successive process scans into per-process power, disk, and network accounting.
+/// Turns successive process scans into per-process power, disk, network, and wakeup accounting.
 #[derive(Default)]
 pub struct ProcessTracker {
     known: HashMap<i32, Tracked>,
@@ -398,7 +422,9 @@ pub struct ProcessTracker {
     session_nj: u64,
     session_disk_bytes: u64,
     session_net_bytes: u64,
+    session_wakeups: u64,
     window: EnergyWindow,
+    wakeup_window: EnergyWindow,
 }
 
 impl ProcessTracker {
@@ -446,6 +472,13 @@ impl ProcessTracker {
             tracked.energy_nj = sample.energy_nj;
             tracked.session_nj += delta_nj;
             tracked.window.push(now, tracked.session_nj);
+
+            let delta_wk = sample.pkg_idle_wkups.saturating_sub(tracked.pkg_idle_wkups);
+            tracked.pkg_idle_wkups = sample.pkg_idle_wkups;
+            tracked.session_wakeups += delta_wk;
+            tracked.wakeup_window.push(now, tracked.session_wakeups);
+            self.session_wakeups += delta_wk;
+
             tracked.last_seen = now;
 
             let d_read = sample
@@ -514,6 +547,7 @@ impl ProcessTracker {
         self.known
             .retain(|_, tracked| now.duration_since(tracked.last_seen) < KEEP_DEAD_FOR);
         self.window.push(now, self.session_nj);
+        self.wakeup_window.push(now, self.session_wakeups);
 
         let mut total_disk_bps = 0.0f64;
         let mut total_net_bps = 0.0f64;
@@ -570,6 +604,14 @@ impl ProcessTracker {
                 0.0
             }
         });
+        pick_top_f64(|tr, _| tr.session_wakeups as f64);
+        pick_top_f64(|tr, alive| {
+            if alive {
+                tr.wakeup_window.rate_per_sec()
+            } else {
+                0.0
+            }
+        });
 
         top.truncate(MAX_REPORTED);
 
@@ -597,6 +639,8 @@ impl ProcessTracker {
             total_disk_bytes: self.session_disk_bytes,
             total_net_bps,
             total_net_bytes: self.session_net_bytes,
+            total_wakeups_per_sec: self.wakeup_window.rate_per_sec(),
+            total_wakeups: self.session_wakeups,
         }
     }
 }

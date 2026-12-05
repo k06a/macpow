@@ -1225,15 +1225,10 @@ fn mem_used_pages(vm: &VmStats64) -> u64 {
     app + vm.wire_count as u64 + vm.compressor_page_count as u64
 }
 
-pub fn read_mem_used_gb() -> f32 {
+fn read_vm_snapshot() -> Option<(f32, u64, u64)> {
     let mut vm = VmStats64::default();
     let mut count = HOST_VM_INFO64_COUNT;
-    // The kernel counts in its own page size (16 KiB on Apple Silicon, 4 KiB
-    // on Intel), which host_page_size reports.
     let mut page_size: usize = 0;
-    // SAFETY: `vm` is exactly `count` integers long (asserted above), so the
-    // kernel cannot write past it, and any bit pattern is a valid VmStats64.
-    // `page_size` is a valid out-pointer for the vm_size_t the call returns.
     let ok = unsafe {
         let host = mach_host_self();
         host_statistics64(
@@ -1245,9 +1240,55 @@ pub fn read_mem_used_gb() -> f32 {
             && host_page_size(host, &mut page_size) == 0
     };
     if !ok {
-        return 0.0;
+        return None;
     }
-    (mem_used_pages(&vm) * page_size as u64) as f32 / (1024.0 * 1024.0 * 1024.0)
+    let ps = page_size as u64;
+    let used_gb = (mem_used_pages(&vm) * ps) as f32 / (1024.0 * 1024.0 * 1024.0);
+    Some((
+        used_gb,
+        vm.swapins.saturating_mul(ps),
+        vm.swapouts.saturating_mul(ps),
+    ))
+}
+
+pub fn read_mem_used_gb() -> f32 {
+    read_vm_snapshot().map(|(gb, _, _)| gb).unwrap_or(0.0)
+}
+
+extern "C" {
+    fn notify_register_check(name: *const libc::c_char, out_token: *mut libc::c_int) -> u32;
+    fn notify_get_state(token: libc::c_int, state64: *mut u64) -> u32;
+}
+
+/// Reads system thermal pressure in ~5 ns via Darwin shared-memory notify token.
+pub fn read_thermal_pressure() -> ThermalPressure {
+    static TOKEN: std::sync::OnceLock<Option<libc::c_int>> = std::sync::OnceLock::new();
+    let Some(token) = *TOKEN.get_or_init(|| unsafe {
+        let mut tok: libc::c_int = 0;
+        let status =
+            notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok);
+        (status == 0).then_some(tok)
+    }) else {
+        return ThermalPressure::Nominal;
+    };
+    let mut state: u64 = 0;
+    if unsafe { notify_get_state(token, &mut state) } != 0 {
+        return ThermalPressure::Nominal;
+    }
+    match state {
+        0 => ThermalPressure::Nominal,
+        1 => ThermalPressure::Fair,
+        2 => ThermalPressure::Serious,
+        _ => ThermalPressure::Critical,
+    }
+}
+
+pub fn read_mem_pressure() -> MemPressure {
+    match crate::topology::sysctl_u32("kern.memorystatus_vm_pressure_level").unwrap_or(1) {
+        2 => MemPressure::Warn,
+        4 => MemPressure::Critical,
+        _ => MemPressure::Normal,
+    }
 }
 
 /// (device, renderer, tiler) utilisation in percent as the GPU driver reports
@@ -1341,10 +1382,12 @@ impl GpuCollisionFilter {
 /// They need neither the SMC nor IOReport, so they also work in a virtual
 /// machine or a sandbox where those are missing.
 struct SystemStats {
-    /// One value per logical CPU. Empty on a reader's first reading, which
-    /// has no earlier tick counts to measure an interval against.
     cpu_usage_pct: Vec<f32>,
     mem_used_gb: f32,
+    swap_in_bps: f64,
+    swap_out_bps: f64,
+    mem_pressure: MemPressure,
+    thermal_pressure: ThermalPressure,
     /// (device, renderer, tiler) as the GPU driver reported them.
     gpu_util: (u32, u32, u32),
 }
@@ -1352,6 +1395,7 @@ struct SystemStats {
 #[derive(Default)]
 struct SystemStatsReader {
     prev_cpu_ticks: Vec<(u64, u64)>,
+    prev_swap: Option<(u64, u64, Instant)>,
 }
 
 impl SystemStatsReader {
@@ -1359,9 +1403,37 @@ impl SystemStatsReader {
         let cpu_ticks = read_cpu_ticks();
         let cpu_usage_pct = compute_cpu_usage(&self.prev_cpu_ticks, &cpu_ticks);
         self.prev_cpu_ticks = cpu_ticks;
+
+        let now = Instant::now();
+        let (mem_used_gb, swap_in_bps, swap_out_bps) = match read_vm_snapshot() {
+            Some((gb, si, so)) => {
+                let rates = match self.prev_swap {
+                    Some((psi, pso, pt)) => {
+                        let dt_s = now.duration_since(pt).as_secs_f64();
+                        if dt_s > 0.005 {
+                            (
+                                si.saturating_sub(psi) as f64 / dt_s,
+                                so.saturating_sub(pso) as f64 / dt_s,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                    None => (0.0, 0.0),
+                };
+                self.prev_swap = Some((si, so, now));
+                (gb, rates.0, rates.1)
+            }
+            None => (0.0, 0.0, 0.0),
+        };
+
         SystemStats {
             cpu_usage_pct,
-            mem_used_gb: read_mem_used_gb(),
+            mem_used_gb,
+            swap_in_bps,
+            swap_out_bps,
+            mem_pressure: read_mem_pressure(),
+            thermal_pressure: read_thermal_pressure(),
             gpu_util: read_gpu_utilization(),
         }
     }
@@ -1725,6 +1797,7 @@ impl Sampler {
                                     mg.soc = soc;
                                     let dpb = backlight.dpb_factor();
                                     mg.display.dpb_factor = dpb;
+                                    mg.display.mie_factor = backlight.mie_factor();
                                     mg.display.hdr_active = dpb > 1.05;
                                 }
                             }
@@ -1816,6 +1889,10 @@ impl Sampler {
                 if let Ok(mut mg) = m.lock() {
                     mg.cpu_usage_pct = stats.cpu_usage_pct;
                     mg.mem_used_gb = stats.mem_used_gb;
+                    mg.swap_in_bps = stats.swap_in_bps;
+                    mg.swap_out_bps = stats.swap_out_bps;
+                    mg.mem_pressure = stats.mem_pressure;
+                    mg.thermal_pressure = stats.thermal_pressure;
                     if let Some((renderer, tiler)) =
                         gpu_filter.accept(stats.gpu_util, mg.soc.gpu_util_device)
                     {
@@ -2034,14 +2111,17 @@ impl Sampler {
                     .unwrap_or(0.0);
                 last_at = Some(now);
 
-                let (active, playing) = if full_assertions {
-                    m.lock()
+                let (active, playing, sleep_asserts) = if full_assertions {
+                    let (a, p) = m
+                        .lock()
                         .ok()
                         .filter(|mg| !mg.power_assertions.is_empty())
                         .map(|mg| detect_audio_from_assertions(&mg.power_assertions))
-                        .unwrap_or_else(peripherals::read_audio_assertion_flags)
+                        .unwrap_or_else(peripherals::read_audio_assertion_flags);
+                    (a, p, None)
                 } else {
-                    peripherals::read_audio_assertion_flags()
+                    let (a, p, sa) = peripherals::read_audio_and_sleep_assertions();
+                    (a, p, Some(sa))
                 };
                 let audio = build_audio_info(active, playing);
                 if let Ok(mut mg) = m.lock() {
@@ -2049,6 +2129,9 @@ impl Sampler {
                         mg.cumulative.audio_wh += audio.estimated_power_w as f64 * dt_h;
                     }
                     mg.audio = audio;
+                    if let Some(sa) = sleep_asserts {
+                        mg.power_assertions = sa;
+                    }
                 }
             });
         }
@@ -2313,6 +2396,8 @@ impl Sampler {
                         mg.all_procs_disk_bytes = report.total_disk_bytes;
                         mg.all_procs_net_bps = report.total_net_bps;
                         mg.all_procs_net_bytes = report.total_net_bytes;
+                        mg.all_procs_wakeups_per_sec = report.total_wakeups_per_sec;
+                        mg.all_procs_wakeups = report.total_wakeups;
                         mg.top_processes = report.processes;
                         mg.process_candidates = report.candidates;
                     }

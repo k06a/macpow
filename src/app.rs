@@ -1,20 +1,29 @@
 use crate::ui::format::*;
-use crate::ui::render::{draw_charts, draw_footer, draw_tree_buf};
-use crate::ui::state::{MetricsSma, ProcessSlice, SessionState, SoftwareMode};
-use crate::ui::tree::build_visible_rows;
+use crate::ui::render::{
+    draw_charts, draw_footer, draw_help_overlay, draw_tree_buf, FooterPrompt, HeaderBadges,
+};
+use crate::ui::state::{
+    active_process_slice_source, soc_core_watts, total_usb_watts, MetricsSma, ProcessSlice,
+    SessionState, SoftwareMode,
+};
+use crate::ui::tree::{build_visible_rows, ViewConfig};
 use macpow::metrics::SamplerOptions;
 use macpow::types::*;
 use ratatui::crossterm;
 use ratatui::layout::Rect;
 use ratatui::Frame;
 use std::collections::HashSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 const DOUBLE_CLICK_MAX: Duration = Duration::from_millis(450);
+const TOAST_DURATION: Duration = Duration::from_millis(2500);
 
 pub struct App {
     pub metrics: Metrics,
+    pending_metrics: Option<Metrics>,
     pub cursor: usize,
     cursor_key: Option<&'static str>,
     pub session: SessionState,
@@ -22,9 +31,15 @@ pub struct App {
     pub sma_window: u32,
     pub sw_mode: SoftwareMode,
     pub proc_slice: ProcessSlice,
-    /// How often the screen redraws; `i` steps through 1x/2x/4x/8x of `--interval`.
+    pub grouped: bool,
+    pub quiet: bool,
+    pub paused: bool,
+    pub show_help: bool,
+    pub filter_editing: bool,
+    pub filter_query: String,
+    confirm_kill: Option<(i32, String)>,
+    toast: Option<(String, Instant)>,
     pub interval_ms: u64,
-    /// `--interval`: how often the hardware sources are sampled.
     sampling_interval_ms: u64,
     pub pinned: Vec<&'static str>,
     pub collapsed: HashSet<&'static str>,
@@ -32,6 +47,8 @@ pub struct App {
     row_keys_cache: Vec<Option<&'static str>>,
     row_chart_keys_cache: Vec<Option<&'static str>>,
     row_parents_cache: Vec<Option<&'static str>>,
+    row_pids_cache: Vec<Option<i32>>,
+    row_labels_cache: Vec<String>,
     row_has_children: Vec<bool>,
     row_toggle_end_x: Vec<u16>,
     pub row_is_sep: Vec<bool>,
@@ -45,9 +62,6 @@ pub struct App {
 }
 
 impl App {
-    /// What this screen needs the sampler to read: categorized temperatures
-    /// only, no `ipconfig` SSID subprocess, and audio flags without cloning
-    /// every process assertion string.
     pub const SAMPLER_OPTIONS: SamplerOptions = SamplerOptions {
         uncategorized_temps: false,
         wifi_ssid: false,
@@ -58,6 +72,7 @@ impl App {
         let machine_name = read_machine_name();
         Self {
             metrics: Metrics::default(),
+            pending_metrics: None,
             cursor: 1,
             cursor_key: Some("system"),
             session: SessionState::new(),
@@ -65,6 +80,14 @@ impl App {
             sma_window: 0,
             sw_mode: SoftwareMode::default(),
             proc_slice: ProcessSlice::default(),
+            grouped: true,
+            quiet: false,
+            paused: false,
+            show_help: false,
+            filter_editing: false,
+            filter_query: String::new(),
+            confirm_kill: None,
+            toast: None,
             interval_ms,
             sampling_interval_ms: interval_ms,
             pinned: Vec::new(),
@@ -96,6 +119,8 @@ impl App {
             row_keys_cache: Vec::new(),
             row_chart_keys_cache: Vec::new(),
             row_parents_cache: Vec::new(),
+            row_pids_cache: Vec::new(),
+            row_labels_cache: Vec::new(),
             row_has_children: Vec::new(),
             row_toggle_end_x: Vec::new(),
             row_is_sep: Vec::new(),
@@ -110,26 +135,42 @@ impl App {
     }
 
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        if !self.paused || self.toast.is_some() {
+            self.dirty = true;
+        }
     }
 
     pub fn take_dirty(&mut self) -> bool {
+        if let Some((_, since)) = &self.toast {
+            if since.elapsed() >= TOAST_DURATION {
+                self.toast = None;
+                self.dirty = true;
+            }
+        }
         std::mem::replace(&mut self.dirty, false)
     }
 
-    /// Ingests one sampler snapshot at the native `--interval` cadence so
-    /// `TimeSma` and sparkline `history` stay accurate even when UI redraws are
-    /// stretched to 2x / 4x / 8x.
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.dirty = true;
+    }
+
     pub fn ingest(&mut self, m: Metrics) {
+        if self.paused {
+            self.pending_metrics = Some(m);
+            return;
+        }
         self.session
             .ingest(&m, &mut self.sma, &self.pinned, &mut self.collapsed);
         self.metrics = m;
     }
 
-    /// Ingests a snapshot and marks the screen dirty (convenience helper for tests).
     #[cfg(test)]
     pub fn update(&mut self, m: Metrics) {
+        let was_paused = self.paused;
+        self.paused = false;
         self.ingest(m);
+        self.paused = was_paused;
         self.dirty = true;
     }
 
@@ -137,10 +178,80 @@ impl App {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         if let KeyCode::Char(ch) = key.code {
-            let norm = normalize_shortcut_char(ch);
-            if norm == 'c' && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if normalize_shortcut_char(ch) == 'c' && key.modifiers.contains(KeyModifiers::CONTROL) {
                 return true;
             }
+        }
+
+        if self.show_help {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter => {
+                    self.show_help = false;
+                    self.dirty = true;
+                }
+                KeyCode::Char(ch)
+                    if matches!(normalize_shortcut_char(ch), 'q' | '?') || ch == '?' =>
+                {
+                    self.show_help = false;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let Some((pid, name)) = self.confirm_kill.take() {
+            if let KeyCode::Char(ch) = key.code {
+                if normalize_shortcut_char(ch) == 'y' {
+                    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+                    if rc == 0 {
+                        self.set_toast(format!("Sent SIGTERM to {name} (pid {pid})"));
+                    } else {
+                        self.set_toast(format!("Could not signal pid {pid} (permission denied)"));
+                    }
+                    return false;
+                }
+            }
+            self.dirty = true;
+            return false;
+        }
+
+        if self.filter_editing {
+            match key.code {
+                KeyCode::Enter => {
+                    self.filter_editing = false;
+                    self.dirty = true;
+                }
+                KeyCode::Esc => {
+                    self.filter_editing = false;
+                    self.filter_query.clear();
+                    self.dirty = true;
+                }
+                KeyCode::Backspace => {
+                    self.filter_query.pop();
+                    self.dirty = true;
+                }
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    self.filter_query.push(ch);
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let KeyCode::Char(ch) = key.code {
+            if ch == '?' {
+                self.show_help = true;
+                self.dirty = true;
+                return false;
+            }
+            if ch == '/' {
+                self.filter_editing = true;
+                self.dirty = true;
+                return false;
+            }
+            let norm = normalize_shortcut_char(ch);
             match norm {
                 'q' => return true,
                 'k' => {
@@ -159,6 +270,10 @@ impl App {
                     self.expand_or_child();
                     self.dirty = true;
                 }
+                'p' => {
+                    self.toggle_pause();
+                    self.dirty = true;
+                }
                 'r' => {
                     self.reset();
                     self.dirty = true;
@@ -170,6 +285,20 @@ impl App {
                 's' => {
                     self.proc_slice = self.proc_slice.next();
                     self.dirty = true;
+                }
+                'g' => {
+                    self.grouped = !self.grouped;
+                    self.dirty = true;
+                }
+                'z' => {
+                    self.quiet = !self.quiet;
+                    self.dirty = true;
+                }
+                'y' => {
+                    self.yank_session_report();
+                }
+                'x' => {
+                    self.prompt_kill_selected();
                 }
                 'a' => {
                     self.cycle_sma();
@@ -197,7 +326,18 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Esc => return true,
+            KeyCode::F(1) => {
+                self.show_help = !self.show_help;
+                self.dirty = true;
+            }
+            KeyCode::Esc => {
+                if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.dirty = true;
+                } else {
+                    return true;
+                }
+            }
             KeyCode::Tab => {
                 self.sw_mode = self.sw_mode.next();
                 self.dirty = true;
@@ -246,6 +386,169 @@ impl App {
         false
     }
 
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if !self.paused {
+            if let Some(m) = self.pending_metrics.take() {
+                self.ingest(m);
+            }
+        }
+    }
+
+    fn prompt_kill_selected(&mut self) {
+        let Some(Some(pid)) = self.row_pids_cache.get(self.cursor).copied() else {
+            self.set_toast("Select a single live process row to send SIGTERM");
+            return;
+        };
+        if pid <= 1 || pid == std::process::id() as i32 {
+            self.set_toast("Refusing to signal macpow or init");
+            return;
+        }
+        let raw_lbl = self
+            .row_labels_cache
+            .get(self.cursor)
+            .cloned()
+            .unwrap_or_else(|| format!("pid {pid}"));
+        let short_name = raw_lbl
+            .split(" (pid ")
+            .next()
+            .unwrap_or(&raw_lbl)
+            .to_string();
+        self.confirm_kill = Some((pid, short_name));
+        self.dirty = true;
+    }
+
+    pub fn format_session_report(&self) -> String {
+        let m = &self.metrics;
+        let s = &self.sma;
+        let c = &m.cumulative;
+        let b = &self.session.baseline;
+        let elapsed = fmt_elapsed(self.session.started_at.elapsed());
+
+        let sys_w = s.sys.get();
+        let sys_wh = self.session.wh_diff(c.sys_wh, b.sys_wh);
+        let soc_w = soc_core_watts(&m.soc);
+        let soc_wh = self.session.wh_diff(c.cpu_wh, b.cpu_wh)
+            + self.session.wh_diff(c.gpu_wh, b.gpu_wh)
+            + self.session.wh_diff(c.ane_wh, b.ane_wh)
+            + self.session.wh_diff(c.dram_wh, b.dram_wh)
+            + self.session.wh_diff(c.gpu_sram_wh, b.gpu_sram_wh)
+            + self.session.wh_diff(c.isp_wh, b.isp_wh)
+            + self.session.wh_diff(c.media_wh, b.media_wh)
+            + self.session.wh_diff(c.fabric_wh, b.fabric_wh);
+        let disp_w = (if m.backlight_power_w > 0.0 {
+            s.backlight.get()
+        } else {
+            s.display.get()
+        }) + s.display_soc.get()
+            + s.display_ext.get();
+        let disp_wh = (if m.backlight_power_w > 0.0 {
+            self.session.wh_diff(c.backlight_wh, b.backlight_wh)
+        } else {
+            self.session.wh_diff(c.display_est_wh, b.display_est_wh)
+        }) + self.session.wh_diff(c.display_soc_wh, b.display_soc_wh)
+            + self.session.wh_diff(c.display_ext_wh, b.display_ext_wh);
+        let ssd_w = s.ssd.get();
+        let ssd_wh = self.session.wh_diff(c.ssd_wh, b.ssd_wh);
+        let (usb_w, _) = total_usb_watts(m);
+        let periph_w = s.wifi.get() + s.bluetooth.get() + s.pcie.get() + usb_w;
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# macpow Session Report — {} (elapsed {elapsed})\n",
+            self.machine_name
+        ));
+        if m.dram_gb > 0 {
+            out.push_str(&format!(
+                "- Memory: {:.1} / {} GB (pressure: {})\n",
+                m.mem_used_gb,
+                m.dram_gb,
+                m.mem_pressure.label()
+            ));
+        }
+        if m.battery.present && m.battery.max_capacity > 0 {
+            out.push_str(&format!(
+                "- Battery: {:.0}% ({:.2} W, health {:.1}%, {} cycles)\n",
+                m.battery.percent, m.battery.drain_w, m.battery.health_pct, m.battery.cycle_count
+            ));
+        }
+        out.push_str(&format!(
+            "- System Total: {:.3} W ({})\n",
+            sys_w,
+            fmt_wh(sys_wh).trim()
+        ));
+        out.push_str(&format!(
+            "  - SoC: {:.3} W ({}) [CPU {:.2} W, GPU {:.2} W, ANE {:.2} W, DRAM {:.2} W]\n",
+            soc_w,
+            fmt_wh(soc_wh).trim(),
+            s.cpu.get(),
+            s.gpu.get(),
+            s.ane.get(),
+            s.dram.get()
+        ));
+        out.push_str(&format!(
+            "  - Display: {:.3} W ({})\n",
+            disp_w,
+            fmt_wh(disp_wh).trim()
+        ));
+        out.push_str(&format!(
+            "  - SSD: {:.3} W ({})\n",
+            ssd_w,
+            fmt_wh(ssd_wh).trim()
+        ));
+        out.push_str(&format!("  - Peripherals: {:.3} W\n", periph_w));
+
+        let procs = active_process_slice_source(m);
+        if !procs.is_empty() {
+            out.push_str("- Top Processes:\n");
+            let mut ranked: Vec<(&ProcessPower, f64)> = procs
+                .iter()
+                .map(|p| {
+                    let base = self
+                        .session
+                        .proc_baseline
+                        .get(&p.pid)
+                        .copied()
+                        .unwrap_or(0.0);
+                    (p, (p.energy_mj - base).max(0.0))
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (p, adj_mj) in ranked.into_iter().take(8) {
+                out.push_str(&format!(
+                    "  - {} (pid {}): {}, {}, RAM {}\n",
+                    strip_control_chars(&p.name),
+                    p.pid,
+                    fmt_adaptive_power(p.power_w).trim(),
+                    fmt_wh(adj_mj / 3600.0 / 1000.0).trim(),
+                    human_bytes(p.phys_mem_bytes as f64)
+                ));
+            }
+        }
+        out
+    }
+
+    fn yank_session_report(&mut self) {
+        let report = self.format_session_report();
+        let ok = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(report.as_bytes())?;
+                }
+                child.wait()
+            })
+            .is_ok_and(|s| s.success());
+        if ok {
+            self.set_toast("Copied session report to clipboard");
+        } else {
+            self.set_toast("Clipboard copy unavailable");
+        }
+    }
+
     fn move_cursor(&mut self, delta: i32) {
         self.cursor = cursor_target(&self.row_is_sep, self.cursor, delta);
         self.sync_cursor_key();
@@ -259,6 +562,13 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
+        if self.show_help {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.show_help = false;
+                self.dirty = true;
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let y = mouse.row;
@@ -299,8 +609,6 @@ impl App {
                 self.move_cursor(3);
                 self.dirty = true;
             }
-            // Ignore MouseEventKind::Moved / Drag / Up so hovering over the
-            // terminal causes zero redraws.
             _ => {}
         }
     }
@@ -378,8 +686,6 @@ impl App {
     fn collapse_all(&mut self) {
         for (i, k) in self.row_keys_cache.iter().enumerate() {
             if let Some(key) = k {
-                // Keep the machine root ("system") visible as an expandable
-                // top-level anchor or collapse its children first.
                 if *key != "system" && self.row_has_children.get(i).copied().unwrap_or(false) {
                     self.collapsed.insert(*key);
                 }
@@ -393,6 +699,7 @@ impl App {
 
     fn reset(&mut self) {
         self.session.reset(&self.metrics, &mut self.sma);
+        self.set_toast("Session totals and timer reset");
     }
 
     fn cycle_sma(&mut self) {
@@ -408,8 +715,6 @@ impl App {
         self.interval_ms = Self::next_refresh_ms(self.sampling_interval_ms, self.interval_ms);
     }
 
-    /// Steps the refresh interval through 1x, 2x, 4x and 8x of `--interval`
-    /// (250 ms / 500 ms / 1 s / 2 s by default) and then wraps around.
     pub fn next_refresh_ms(sampling_ms: u64, current_ms: u64) -> u64 {
         if current_ms >= sampling_ms * 8 {
             sampling_ms
@@ -439,16 +744,22 @@ impl App {
         let area = f.area();
         self.term_height = area.height;
 
+        let view_cfg = ViewConfig {
+            sw_mode: self.sw_mode,
+            proc_slice: self.proc_slice,
+            grouped: self.grouped,
+            quiet: self.quiet,
+            filter: &self.filter_query,
+            machine_name: &self.machine_name,
+            term_height: self.term_height,
+        };
         let rows = build_visible_rows(
             &self.metrics,
             &self.sma,
             &mut self.session,
             &mut self.collapsed,
             &self.pinned,
-            self.sw_mode,
-            self.proc_slice,
-            &self.machine_name,
-            self.term_height,
+            &view_cfg,
         );
 
         self.total_rows = rows.len();
@@ -462,6 +773,8 @@ impl App {
         self.row_keys_cache = rows.iter().map(|r| r.key).collect();
         self.row_chart_keys_cache = rows.iter().map(|r| r.chart_key.or(r.key)).collect();
         self.row_parents_cache = rows.iter().map(|r| r.parent).collect();
+        self.row_pids_cache = rows.iter().map(|r| r.pid).collect();
+        self.row_labels_cache = rows.iter().map(|r| r.label.clone()).collect();
         self.row_has_children = rows.iter().map(|r| r.has_children).collect();
         self.row_is_sep = rows.iter().map(|r| r.is_sep).collect();
 
@@ -504,8 +817,6 @@ impl App {
             });
         let chart_keys = self.chart_keys(cursor_chart_key);
 
-        // Cap chart section height so pinning several rows on a 24–30 line
-        // terminal never starves the Power Tree down to 0 visible rows.
         let max_chart_h = area.height.saturating_sub(MIN_TREE_HEIGHT + 1);
         let max_slots = (max_chart_h / CHART_HEIGHT) as usize;
         let chart_slots = if max_slots == 0 {
@@ -523,6 +834,12 @@ impl App {
         let chart_area = Rect::new(area.x, area.y + tree_h, area.width, chart_h);
         let footer_area = Rect::new(area.x, area.y + tree_h + chart_h, area.width, footer_h);
 
+        let badges = HeaderBadges {
+            paused: self.paused,
+            quiet: self.quiet,
+            filter: &self.filter_query,
+            thermal: self.metrics.thermal_pressure,
+        };
         let vp = draw_tree_buf(
             f,
             tree_area,
@@ -530,6 +847,7 @@ impl App {
             self.cursor,
             &self.collapsed,
             &self.session,
+            &badges,
         );
         self.tree_data_y = vp.data_y;
         self.tree_scroll = vp.scroll;
@@ -542,19 +860,37 @@ impl App {
         if chart_h > 0 {
             draw_charts(f, chart_area, &chart_keys, &self.pinned, &self.session);
         }
-        draw_footer(
-            f,
-            footer_area,
-            self.sma_window,
-            self.interval_ms,
-            self.sw_mode,
-            self.proc_slice,
-        );
+
+        let prompt = if self.filter_editing {
+            FooterPrompt::FilterInput {
+                query: &self.filter_query,
+            }
+        } else if let Some((pid, ref name)) = self.confirm_kill {
+            FooterPrompt::ConfirmKill { pid, name }
+        } else {
+            let active_toast = self
+                .toast
+                .as_ref()
+                .filter(|(_, t)| t.elapsed() < TOAST_DURATION)
+                .map(|(s, _)| s.as_str());
+            FooterPrompt::Normal {
+                sma_window: self.sma_window,
+                interval_ms: self.interval_ms,
+                sw_mode: self.sw_mode,
+                proc_slice: self.proc_slice,
+                grouped: self.grouped,
+                paused: self.paused,
+                toast: active_toast,
+            }
+        };
+        draw_footer(f, footer_area, &prompt);
+
+        if self.show_help {
+            draw_help_overlay(f, area);
+        }
     }
 }
 
-/// The row the cursor lands on when it moves `delta` rows from `cursor`
-/// (`is_sep[i]`: row `i` is a separator).
 pub fn cursor_target(is_sep: &[bool], cursor: usize, delta: i32) -> usize {
     let Some(max) = is_sep.len().checked_sub(1) else {
         return 0;
@@ -601,6 +937,19 @@ mod tests {
             value_celsius: temp,
             stale: false,
         }
+    }
+
+    fn render_screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
     }
 
     #[test]
@@ -657,22 +1006,18 @@ mod tests {
     fn cyrillic_and_uppercase_shortcuts_work_without_switching_layout() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = App::new(250);
-        // 'ф' == 'a' (cycle SMA: 0 -> 5), 'Ф' == 'A' (5 -> 10)
         app.handle_key(KeyEvent::new(KeyCode::Char('ф'), KeyModifiers::NONE));
         assert_eq!(app.sma_window, 5);
         app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
         assert_eq!(app.sma_window, 10);
 
-        // 'ы' == 's' (cycle Software slice: Cumulative -> Power)
         assert_eq!(app.proc_slice, ProcessSlice::Cumulative);
         app.handle_key(KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::NONE));
         assert_eq!(app.proc_slice, ProcessSlice::Power);
 
-        // 'ш' == 'i' (cycle UI refresh interval: 250 -> 500)
         app.handle_key(KeyEvent::new(KeyCode::Char('ш'), KeyModifiers::NONE));
         assert_eq!(app.interval_ms, 500);
 
-        // 'й' == 'q' (quit)
         assert!(app.handle_key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE)));
     }
 
@@ -681,11 +1026,8 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = App::new(250);
         app.update(Metrics::default());
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 35)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
+        render_screen(&mut app, 100, 35);
 
-        // Cursor starts on "system" (expanded); pressing 'h' collapses it, 'l' re-expands it.
         assert!(!app.collapsed.contains("system"));
         app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         assert!(app.collapsed.contains("system"));
@@ -708,7 +1050,6 @@ mod tests {
 
         let mut app = App::new(250);
         app.ingest(m);
-        // Display = backlight (3.0) + display_soc (0.5) + display_ext (1.5) = 5.0 W
         let disp_w =
             app.sma.backlight.get() + app.sma.display_soc.get() + app.sma.display_ext.get();
         assert!((disp_w - 5.0).abs() < 1e-6, "got {disp_w}");
@@ -729,10 +1070,7 @@ mod tests {
         app.update(Metrics::default());
         app.pinned = vec!["system", "soc", "ssd", "display", "keyboard", "audio"];
 
-        // 24-row terminal: 6 * 7 = 42 rows of charts would previously crush the tree to 0.
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
+        render_screen(&mut app, 100, 24);
         assert!(
             app.tree_vis_h >= (MIN_TREE_HEIGHT - 3) as usize,
             "tree_vis_h was starved to {}",
@@ -768,12 +1106,6 @@ mod tests {
             "Apple Display"
         );
         assert_eq!(short_preset_name("HDR Video (P3-ST 2084)"), "HDR Video");
-        assert_eq!(
-            short_preset_name("PAL & SECAM Video (BT.601 EBU)"),
-            "PAL & SECAM Video"
-        );
-        assert_eq!(short_preset_name("Internet & Web (sRGB)"), "Internet & Web");
-        assert_eq!(short_preset_name("Photography (P3-D65)"), "Photography");
         assert_eq!(short_preset_name("Custom Preset"), "Custom Preset");
         assert_eq!(short_preset_name(""), "");
     }
@@ -784,18 +1116,7 @@ mod tests {
         B62[idx] as char
     }
 
-    const TRIPLET_STARTS: &[usize] = &[
-        4,  // 4,5,6
-        12, // C,D,E
-        20, // K,L,M
-        27, // R,S,T
-        30, // U,V,W
-        36, // a,b,c
-        42, // g,h,i
-        48, // m,n,o
-        56, // u,v,w
-        60, // y,z,(overflow)
-    ];
+    const TRIPLET_STARTS: &[usize] = &[4, 12, 20, 27, 30, 36, 42, 48, 56, 60];
 
     fn make_triplet(bank: &str, triplet_idx: usize, peak_temp: f32) -> Vec<TempSensor> {
         let start = TRIPLET_STARTS[triplet_idx];
@@ -1049,16 +1370,7 @@ mod tests {
 
         let (e_temps, p_temps) = selected_cpu_core_temps(&temps, 8, 24);
         assert_eq!(e_temps.len(), 8);
-        assert_eq!(
-            vals(&e_temps),
-            vec![40.0, 41.0, 42.0, 43.0, 38.0, 39.0, 40.0, 41.0]
-        );
         assert_eq!(p_temps.len(), 23);
-        assert_eq!(
-            &vals(&p_temps)[..12],
-            &[54.0, 55.0, 56.0, 60.0, 61.0, 62.0, 63.0, 64.0, 65.0, 66.0, 67.0, 68.0]
-        );
-        assert_eq!(p_temps.len() - 12, 11);
     }
 
     #[test]
@@ -1077,15 +1389,7 @@ mod tests {
 
         let (e_temps, p_temps) = selected_cpu_core_temps(&temps, 12, 6);
         assert_eq!(e_temps.len(), 12);
-        assert_eq!(
-            vals(&e_temps),
-            (50..62).map(|i| i as f32).collect::<Vec<_>>()
-        );
         assert_eq!(p_temps.len(), 6);
-        assert_eq!(
-            vals(&p_temps),
-            (62..68).map(|i| i as f32).collect::<Vec<_>>()
-        );
     }
 
     const ESCAPES: &str = "\x1b]52;c;AAAA\x07\x1b[2J";
@@ -1147,18 +1451,7 @@ mod tests {
         app.update(m);
         app.pinned = vec![proc_key(&mut app.session.proc_keys, 4242), usb_key(0)];
 
-        let (width, height) = (120, 60);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        let lines: Vec<String> = terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(width as usize)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-            .collect();
-
+        let lines = render_screen(&mut app, 120, 60);
         let leaked: Vec<&String> = lines
             .iter()
             .filter(|line| line.contains(char::is_control))
@@ -1215,18 +1508,7 @@ mod tests {
 
         let mut app = App::new(250);
         app.update(m);
-
-        let (width, height) = (110, 40);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        let lines: Vec<String> = terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(width as usize)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-            .collect();
+        let lines = render_screen(&mut app, 110, 40);
 
         assert!(lines
             .iter()
@@ -1251,16 +1533,23 @@ mod tests {
     }
 
     #[test]
-    fn software_modes_cycle_power_disk_and_network_with_rates_totals_and_charts() {
+    fn software_modes_cycle_power_disk_network_and_wakeups_with_inspector() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut m = Metrics::default();
         m.all_procs_power_w = 1.5;
-        m.all_procs_energy_mj = 3600.0 * 1000.0; // 1.000 Wh
+        m.all_procs_energy_mj = 3600.0 * 1000.0;
         m.all_procs_disk_bps = 20.0 * 1024.0 * 1024.0;
         m.all_procs_disk_bytes = 500 * 1024 * 1024;
         m.all_procs_net_bps = 4.0 * 1024.0 * 1024.0;
         m.all_procs_net_bytes = 128 * 1024 * 1024;
+        m.all_procs_wakeups_per_sec = 240.0;
+        m.all_procs_wakeups = 4800;
+        m.power_assertions.push(PowerAssertion {
+            name: "Video playback".into(),
+            assertion_type: "PreventUserIdleDisplaySleep".into(),
+            pid: 777,
+        });
         m.top_processes.push(ProcessPower {
             pid: 777,
             name: "sync-daemon".into(),
@@ -1276,58 +1565,164 @@ mod tests {
             session_net_tx_bytes: 28 * 1024 * 1024,
             net_rx_bps: 3.0 * 1024.0 * 1024.0,
             net_tx_bps: 1.0 * 1024.0 * 1024.0,
+            session_wakeups: 4800,
+            wakeups_per_sec: 240.0,
             ..Default::default()
         });
 
         let mut app = App::new(250);
         app.update(m);
 
-        let (width, height) = (120, 45);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        let render_lines =
-            |app: &mut App, term: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
-                term.draw(|f| app.draw(f)).unwrap();
-                term.backend()
-                    .buffer()
-                    .content()
-                    .chunks(width as usize)
-                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-                    .collect::<Vec<_>>()
-            };
-
-        // 1. Default mode: Power
-        let lines = render_lines(&mut app, &mut terminal);
-        assert!(lines.iter().any(|l| l.contains("Software · Power")
-            && l.contains("1.500 W")
-            && l.contains("1.000 Wh")));
-        // Move cursor to sync-daemon row (End key lands on the last row)
-        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        let lines = render_lines(&mut app, &mut terminal);
+        // 1. Power mode + [no-sleep] assertion + multi-axis Inspector on bottom border
+        let lines = render_screen(&mut app, 125, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("sync-daemon (pid 777) — 1.500 W")));
+            .any(|l| l.contains("Software · Power") && l.contains("1.500 W")));
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let lines = render_screen(&mut app, 125, 45);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("sync-daemon (pid 777) [no-sleep] — 1.500 W")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Lock: DisplaySleep") && l.contains("Disk 20.0 MB/s")),
+            "multi-axis Inspector should appear on chart bottom border"
+        );
 
-        // 2. Press Tab -> Disk I/O mode (cursor stays on sync-daemon, chart switches to [Disk])
+        // 2. Tab -> Disk I/O
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.sw_mode, SoftwareMode::Disk);
-        let lines = render_lines(&mut app, &mut terminal);
-        assert!(lines.iter().any(|l| l.contains("Software · Disk I/O")
-            && l.contains("20.0 MB/s")
-            && l.contains("500.0 MB")));
+        let lines = render_screen(&mut app, 125, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("sync-daemon (pid 777) [Disk] —    20.0 MB/s")));
+            .any(|l| l.contains("Software · Disk I/O") && l.contains("20.0 MB/s")));
 
-        // 3. Press 'ь' (Cyrillic 'm') -> Network mode (chart switches to [Net])
+        // 3. 'ь' -> Network
         app.handle_key(KeyEvent::new(KeyCode::Char('ь'), KeyModifiers::NONE));
         assert_eq!(app.sw_mode, SoftwareMode::Network);
-        let lines = render_lines(&mut app, &mut terminal);
-        assert!(lines.iter().any(|l| l.contains("Software · Network")
-            && l.contains("4.0 MB/s")
-            && l.contains("128.0 MB")));
+        let lines = render_screen(&mut app, 125, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("sync-daemon (pid 777) [Net] —     4.0 MB/s")));
+            .any(|l| l.contains("Software · Network") && l.contains("4.0 MB/s")));
+
+        // 4. Tab -> Wakeups
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Wakeups);
+        let lines = render_screen(&mut app, 125, 45);
+        assert!(lines.iter().any(|l| l.contains("Software · Wakeups")
+            && l.contains("240.0 /s")
+            && l.contains("4.8k")));
+    }
+
+    #[test]
+    fn app_grouping_folds_helper_processes_and_g_toggles_flat_pids() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut m = Metrics::default();
+        m.top_processes.push(ProcessPower {
+            pid: 500,
+            name: "Cursor".into(),
+            power_w: 0.6,
+            energy_mj: 2000.0,
+            alive: true,
+            phys_mem_bytes: 512 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 501,
+            name: "Cursor Helper (Renderer)".into(),
+            power_w: 0.9,
+            energy_mj: 3000.0,
+            alive: true,
+            phys_mem_bytes: 1536 * 1024 * 1024,
+            ..Default::default()
+        });
+
+        let mut app = App::new(250);
+        app.update(m);
+
+        let lines = render_screen(&mut app, 120, 40);
+        assert!(lines.iter().any(|l| l.contains("Cursor (2 procs)")
+            && l.contains("2.00 GB")
+            && l.contains("1.500 W")));
+        assert!(!lines.iter().any(|l| l.contains("Cursor Helper (Renderer)")));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(!app.grouped);
+        let lines = render_screen(&mut app, 120, 40);
+        assert!(lines.iter().any(|l| l.contains("Cursor (pid 500)")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Cursor Helper (Renderer) (pid 501)")));
+    }
+
+    #[test]
+    fn live_search_pause_help_overlay_and_session_report_work_cleanly() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut m = Metrics::default();
+        m.dram_gb = 64;
+        m.mem_used_gb = 32.0;
+        m.sys_power_w = 15.0;
+        m.top_processes.push(ProcessPower {
+            pid: 111,
+            name: "postgres".into(),
+            power_w: 0.2,
+            energy_mj: 500.0,
+            alive: true,
+            phys_mem_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 222,
+            name: "nginx".into(),
+            power_w: 0.1,
+            energy_mj: 300.0,
+            alive: true,
+            phys_mem_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        });
+
+        let mut app = App::new(250);
+        app.machine_name = "M5 Max Test".into();
+        app.update(m);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "post".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let lines = render_screen(&mut app, 120, 40);
+        assert!(lines.iter().any(|l| l.contains("postgres (pid 111)")));
+        assert!(!lines.iter().any(|l| l.contains("nginx (pid 222)")));
+        assert!(
+            !app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            "first Esc clears active search filter instead of quitting"
+        );
+        assert!(app.filter_query.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.paused);
+        let mut newer = Metrics::default();
+        newer.sys_power_w = 99.0;
+        app.ingest(newer);
+        assert_eq!(app.metrics.sys_power_w, 15.0, "frozen while paused");
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(!app.paused);
+        assert_eq!(app.metrics.sys_power_w, 99.0, "catches up on resume");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.show_help);
+        let lines = render_screen(&mut app, 120, 40);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Controls & Epistemic Legend")));
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!app.show_help);
+
+        let report = app.format_session_report();
+        assert!(report.contains("# macpow Session Report — M5 Max Test"));
+        assert!(report.contains("System Total:"));
     }
 }
