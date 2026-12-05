@@ -4,8 +4,6 @@ use crate::ui::tree::TreeRow;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
@@ -37,6 +35,57 @@ fn set_cell_char(buf: &mut Buffer, x: u16, y: u16, ch: char, fg: Color) {
     }
 }
 
+/// Draws a single-line Unicode border box (`┌─┐│└─┘`) and optional top-left
+/// title directly into `Buffer`, returning the inner `Rect` without pulling in
+/// `ratatui::widgets::Block` or `ratatui::text::Line` / `unicode-segmentation`.
+fn draw_bordered_box(
+    buf: &mut Buffer,
+    area: Rect,
+    border_style: Style,
+    title: &str,
+    title_style: Style,
+) -> Rect {
+    if area.width < 2 || area.height < 2 {
+        return Rect::default();
+    }
+    let left = area.x;
+    let right = area.right() - 1;
+    let top = area.y;
+    let bottom = area.bottom() - 1;
+
+    fill_char(buf, left + 1, right, top, '─', border_style);
+    fill_char(buf, left + 1, right, bottom, '─', border_style);
+    for y in (top + 1)..bottom {
+        if let Some(c) = buf.cell_mut(Position::new(left, y)) {
+            c.set_char('│').set_style(border_style);
+        }
+        if let Some(c) = buf.cell_mut(Position::new(right, y)) {
+            c.set_char('│').set_style(border_style);
+        }
+    }
+    if let Some(c) = buf.cell_mut(Position::new(left, top)) {
+        c.set_char('┌').set_style(border_style);
+    }
+    if let Some(c) = buf.cell_mut(Position::new(right, top)) {
+        c.set_char('┐').set_style(border_style);
+    }
+    if let Some(c) = buf.cell_mut(Position::new(left, bottom)) {
+        c.set_char('└').set_style(border_style);
+    }
+    if let Some(c) = buf.cell_mut(Position::new(right, bottom)) {
+        c.set_char('┘').set_style(border_style);
+    }
+
+    if !title.is_empty() && area.width > 2 {
+        let max_title_w = (area.width - 2) as usize;
+        let clean = strip_control_chars(title);
+        let clipped = truncate_str(&clean, max_title_w);
+        buf.set_string(left + 1, top, &clipped, title_style);
+    }
+
+    Rect::new(left + 1, top + 1, area.width - 2, area.height - 2)
+}
+
 pub fn scroll_offset(cursor: usize, vis_h: usize, total: usize) -> usize {
     if cursor < vis_h / 3 {
         0
@@ -57,14 +106,9 @@ pub fn draw_tree_buf(
     session: &SessionState,
 ) -> TreeViewport {
     let elapsed = fmt_elapsed(session.started_at.elapsed());
-    let block = Block::default().borders(Borders::ALL).title(format!(
-        " Power Tree ({}/{}) · {} ",
-        cursor + 1,
-        rows.len(),
-        elapsed
-    ));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let title = format!(" Power Tree ({}/{}) · {} ", cursor + 1, rows.len(), elapsed);
+    let buf = f.buffer_mut();
+    let inner = draw_bordered_box(buf, area, Style::default(), &title, Style::default());
 
     let pin_w: u16 = 2;
     let tree_x = inner.x + pin_w;
@@ -76,8 +120,6 @@ pub fn draw_tree_buf(
             tree_x,
         };
     }
-
-    let buf = f.buffer_mut();
     let hdr_y = inner.y;
     let right = inner.right();
     let spark_gap: u16 = if inner.width > 90 { 1 } else { 0 };
@@ -285,20 +327,22 @@ pub fn draw_charts(
                 fmt_axis_power(v)
             }
         };
-        let scale_lines: Vec<Line> = (0..scale_h)
-            .map(|row| {
-                if row == 0 {
-                    Line::from(Span::styled(fmt_axis(scale_max), DIM))
-                } else if row == scale_h / 2 {
-                    Line::from(Span::styled(fmt_axis(scale_max / 2.0), DIM))
-                } else if row == scale_h - 1 {
-                    Line::from(Span::styled(fmt_axis(0.0), DIM))
-                } else {
-                    Line::from("")
-                }
-            })
-            .collect();
-        f.render_widget(Paragraph::new(scale_lines), axis_area);
+        let buf = f.buffer_mut();
+        if axis_area.width > 0 && scale_h > 0 {
+            let max_w = axis_area.width as usize;
+            let mut put_axis = |row: u16, val: f64| {
+                let s = fmt_axis(val);
+                let clipped = truncate_str(&s, max_w);
+                buf.set_string(axis_area.x, axis_area.y + row, &clipped, DIM);
+            };
+            put_axis(0, scale_max);
+            if scale_h >= 3 {
+                put_axis(scale_h / 2, scale_max / 2.0);
+            }
+            if scale_h >= 2 {
+                put_axis(scale_h - 1, 0.0);
+            }
+        }
 
         let title_value = if is_data {
             human_rate(current)
@@ -307,20 +351,13 @@ pub fn draw_charts(
         } else {
             format!("{:.3} W", current)
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(DIM)
-            .title(Span::styled(
-                format!(
-                    " {} — {}{}",
-                    session.labels.get(key).map(String::as_str).unwrap_or(key),
-                    title_value,
-                    pin_icon
-                ),
-                title_style,
-            ));
-        let chart_inner = block.inner(plot_area);
-        f.render_widget(block, plot_area);
+        let title = format!(
+            " {} — {}{}",
+            session.labels.get(key).map(String::as_str).unwrap_or(key),
+            title_value,
+            pin_icon
+        );
+        let chart_inner = draw_bordered_box(buf, plot_area, DIM, &title, title_style);
 
         if chart_inner.width == 0 || chart_inner.height == 0 || scale_max <= 0.0 {
             continue;
@@ -329,7 +366,6 @@ pub fn draw_charts(
         let Some(hist) = data else {
             continue;
         };
-        let buf = f.buffer_mut();
         let inner_h = chart_inner.height as usize;
         let max_eighths = inner_h * 8;
         let bottom_y = chart_inner.y + chart_inner.height - 1;
@@ -372,29 +408,51 @@ pub fn draw_footer(
     interval_ms: u64,
     proc_slice: ProcessSlice,
 ) {
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(" q", Style::default().fg(Color::Yellow)),
-        Span::raw(" quit  "),
-        Span::styled("r", Style::default().fg(Color::Yellow)),
-        Span::raw(" reset  "),
-        Span::styled("s", Style::default().fg(Color::Yellow)),
-        Span::raw(format!(" sort:{}  ", proc_slice.label())),
-        Span::styled("a", Style::default().fg(Color::Yellow)),
-        Span::raw(format!(" avg:{sma_window}s  ")),
-        Span::styled("i", Style::default().fg(Color::Yellow)),
-        Span::raw(format!(" {interval_ms}ms  ")),
-        Span::styled("↑↓←→/hjkl", Style::default().fg(Color::Yellow)),
-        Span::raw(" tree  "),
-        Span::styled("space", Style::default().fg(Color::Yellow)),
-        Span::raw(" pin    "),
-        Span::styled("■", Style::default().fg(LOW_POWER_GREEN)),
-        Span::raw("<1W "),
-        Span::styled("■", Style::default().fg(Color::Rgb(220, 180, 0))),
-        Span::raw("<5W "),
-        Span::styled("■", Style::default().fg(Color::Rgb(255, 140, 0))),
-        Span::raw("<10W "),
-        Span::styled("■", Style::default().fg(Color::Rgb(255, 50, 50))),
-        Span::raw("≥10W"),
-    ]));
-    f.render_widget(footer, area);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let key_style = Style::default().fg(Color::Yellow);
+    let plain = Style::default();
+    let sort_lbl = format!(" sort:{}  ", proc_slice.label());
+    let avg_lbl = format!(" avg:{sma_window}s  ");
+    let int_lbl = format!(" {interval_ms}ms  ");
+
+    let segments: [(&str, Style); 22] = [
+        (" q", key_style),
+        (" quit  ", plain),
+        ("r", key_style),
+        (" reset  ", plain),
+        ("s", key_style),
+        (&sort_lbl, plain),
+        ("a", key_style),
+        (&avg_lbl, plain),
+        ("i", key_style),
+        (&int_lbl, plain),
+        ("↑↓←→/hjkl", key_style),
+        (" tree  ", plain),
+        ("space", key_style),
+        (" pin    ", plain),
+        ("■", Style::default().fg(LOW_POWER_GREEN)),
+        ("<1W ", plain),
+        ("■", Style::default().fg(Color::Rgb(220, 180, 0))),
+        ("<5W ", plain),
+        ("■", Style::default().fg(Color::Rgb(255, 140, 0))),
+        ("<10W ", plain),
+        ("■", Style::default().fg(Color::Rgb(255, 50, 50))),
+        ("≥10W", plain),
+    ];
+
+    let buf = f.buffer_mut();
+    let right = area.right();
+    let mut x = area.x;
+    for (text, style) in segments {
+        if x >= right {
+            break;
+        }
+        let rem = (right - x) as usize;
+        let clipped = truncate_str(text, rem);
+        let w = clipped.width() as u16;
+        buf.set_string(x, area.y, &clipped, style);
+        x = x.saturating_add(w);
+    }
 }
