@@ -146,6 +146,9 @@ fn drain_pty(master: &mut File, dur: Duration) -> usize {
 
 #[test]
 fn live_binary_cpu_memory_network_disk_and_fps_profile_gate() {
+    let parent_fds = sample_process_resources(std::process::id() as i32)
+        .map(|s| s.open_fds)
+        .unwrap_or(0);
     let (mut child, mut master) = spawn_tui_in_pty();
     let pid = child.id() as i32;
 
@@ -217,9 +220,11 @@ fn live_binary_cpu_memory_network_disk_and_fps_profile_gate() {
         .disk_written_bytes
         .saturating_sub(base.disk_written_bytes);
     let fd_delta = after_stress.open_fds.saturating_sub(base.open_fds);
+    // Subtract non-CLOEXEC descriptors inherited from CI runner agents (`Runner.Worker`).
+    let own_open_fds = after_stress.open_fds.saturating_sub(parent_fds);
 
     eprintln!(
-        "[Release Profile Gate] steady_cpu={steady_cpu_pct:.2}% | footprint={footprint_mib:.2} MiB (Δstress={growth_mib:+.2} MiB) | open_fds={} (Δ={fd_delta}) | tcp_sockets={} | disk_written={disk_written} B | pty_p95={p95_ms:.2} ms",
+        "[Release Profile Gate] steady_cpu={steady_cpu_pct:.2}% | footprint={footprint_mib:.2} MiB (Δstress={growth_mib:+.2} MiB) | own_fds={own_open_fds} (total={}, Δ={fd_delta}) | tcp_sockets={} | disk_written={disk_written} B | pty_p95={p95_ms:.2} ms",
         after_stress.open_fds, after_stress.tcp_sockets
     );
 
@@ -242,8 +247,8 @@ fn live_binary_cpu_memory_network_disk_and_fps_profile_gate() {
         after_stress.tcp_sockets
     );
     assert!(
-        after_stress.open_fds <= 64 && fd_delta <= 8,
-        "file descriptor leak or excess FDs: open_fds={} (Δ={fd_delta})",
+        own_open_fds <= 64 && fd_delta <= 8,
+        "file descriptor leak or excess FDs: own_fds={own_open_fds} total={} (Δ={fd_delta})",
         after_stress.open_fds
     );
     assert!(
