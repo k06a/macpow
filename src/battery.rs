@@ -1,6 +1,6 @@
 use crate::cf_utils;
 use crate::iokit_ffi::*;
-use crate::types::{AdapterInfo, BatteryInfo, UsbPortPower};
+use crate::types::{AdapterInfo, AdapterPdo, BatteryInfo, UsbPortPower};
 use core_foundation_sys::dictionary::CFDictionaryRef;
 use std::ffi::CStr;
 
@@ -248,14 +248,40 @@ unsafe fn adapter_from_dict(dict: CFDictionaryRef) -> AdapterInfo {
     }
 
     let adapter = cf_utils::cfdict_get_dict(dict, "AdapterDetails");
-    let (watts, voltage_mv, current_ma, is_wireless) = if let Some(ad) = adapter {
+    let (watts, voltage_mv, current_ma, is_wireless, active_pdo_index, pdos) = if let Some(ad) =
+        adapter
+    {
         let w = cf_utils::cfdict_get_i64(ad, "Watts").unwrap_or(0) as u32;
         let v = cf_utils::cfdict_get_i64(ad, "AdapterVoltage").unwrap_or(0) as u32;
         let a = cf_utils::cfdict_get_i64(ad, "Current").unwrap_or(0) as u32;
         let wireless = cf_utils::cfdict_get_bool(ad, "IsWireless").unwrap_or(false);
-        (w, v, a, wireless)
+        let act_idx =
+            cf_utils::cfdict_get_i64(ad, "UsbHvcHvcIndex").and_then(|idx| u32::try_from(idx).ok());
+        let menu = cf_utils::cfdict_get(ad, "UsbHvcMenu") as core_foundation_sys::array::CFArrayRef;
+        let n = cf_utils::cfarray_len(menu);
+        let mut list = Vec::with_capacity(n.max(0) as usize);
+        for i in 0..n {
+            let item = cf_utils::cfarray_get(menu, i) as CFDictionaryRef;
+            let idx = cf_utils::cfdict_get_i64(item, "Index").unwrap_or(i as i64);
+            let mv = cf_utils::cfdict_get_i64(item, "MaxVoltage").unwrap_or(0);
+            let ma = cf_utils::cfdict_get_i64(item, "MaxCurrent").unwrap_or(0);
+            if mv > 0 && ma > 0 {
+                if let (Ok(idx_u), Ok(mv_u), Ok(ma_u)) =
+                    (u32::try_from(idx), u32::try_from(mv), u32::try_from(ma))
+                {
+                    list.push(AdapterPdo {
+                        index: idx_u,
+                        voltage_mv: mv_u,
+                        current_ma: ma_u,
+                    });
+                }
+            }
+        }
+        list.sort_by_key(|p| (p.voltage_mv, p.current_ma, p.index));
+        list.dedup_by_key(|p| (p.voltage_mv, p.current_ma));
+        (w, v, a, wireless, act_idx, list)
     } else {
-        (0, 0, 0, false)
+        (0, 0, 0, false, None, Vec::new())
     };
 
     AdapterInfo {
@@ -264,6 +290,8 @@ unsafe fn adapter_from_dict(dict: CFDictionaryRef) -> AdapterInfo {
         voltage_mv,
         current_ma,
         is_wireless,
+        active_pdo_index,
+        pdos,
     }
 }
 

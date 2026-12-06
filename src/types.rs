@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -22,8 +24,10 @@ pub struct Metrics {
     pub top_processes: Vec<ProcessPower>,
     /// Union of top processes by cumulative energy, current power, and memory
     /// footprint for TUI slice switching without altering the `--json` contract.
+    /// Wrapped in `Arc` so `sampler.snapshot()` is O(1) instead of cloning 1,500+
+    /// `ProcessPower` records on the UI thread every tick.
     #[serde(skip)]
-    pub process_candidates: Vec<ProcessPower>,
+    pub process_candidates: std::sync::Arc<Vec<ProcessPower>>,
     /// Count of processes whose `proc_pid_rusage` returned `EPERM` (other UIDs
     /// when running without root).
     #[serde(skip_serializing_if = "is_zero_u32")]
@@ -43,6 +47,10 @@ pub struct Metrics {
     #[serde(skip)]
     pub all_procs_wakeups: u64,
     #[serde(skip)]
+    pub all_procs_mem_bytes: u64,
+    #[serde(skip)]
+    pub all_procs_mem_delta_bps: f64,
+    #[serde(skip)]
     pub thermal_pressure: ThermalPressure,
     #[serde(skip)]
     pub mem_pressure: MemPressure,
@@ -50,6 +58,8 @@ pub struct Metrics {
     pub swap_in_bps: f64,
     #[serde(skip)]
     pub swap_out_bps: f64,
+    #[serde(skip)]
+    pub smc_rails: SmcRails,
     pub fans: Vec<FanInfo>,
     pub temperatures: Vec<TempSensor>,
     pub sys_power_w: f32,
@@ -105,9 +115,22 @@ pub struct CumulativeTotals {
     pub display_est_wh: f64,
     pub backlight_wh: f64,
     pub keyboard_wh: f64,
+    pub keyboard_smc_wh: f64,
     pub audio_wh: f64,
+    pub audio_smc_wh: f64,
     pub fans_wh: f64,
+    pub fans_smc_wh: f64,
     pub per_fan_wh: Vec<f64>,
+    pub per_fan_smc_wh: Vec<f64>,
+    pub ssd_smc_wh: f64,
+    pub ssd_bank0_wh: f64,
+    pub ssd_bank1_wh: f64,
+    pub vrm_input_wh: f64,
+    pub vrm_psvr_wh: f64,
+    pub vrm_3v8_wh: f64,
+    pub vrm_ppmc_wh: f64,
+    pub vrm_ppsc_wh: f64,
+    pub rail_5v_io_wh: f64,
     pub wifi_smc_wh: f64,
     pub wifi_est_wh: f64,
     pub usb_smc_wh: f64,
@@ -249,6 +272,13 @@ pub struct BatteryInfo {
     pub health_pct: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct AdapterPdo {
+    pub index: u32,
+    pub voltage_mv: u32,
+    pub current_ma: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AdapterInfo {
     pub connected: bool,
@@ -256,6 +286,38 @@ pub struct AdapterInfo {
     pub voltage_mv: u32,
     pub current_ma: u32,
     pub is_wireless: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_pdo_index: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pdos: Vec<AdapterPdo>,
+}
+
+impl AdapterInfo {
+    /// Returns `(voltage_mv, current_ma)` of the currently negotiated PDO profile.
+    pub fn active_pdo(&self) -> Option<(u32, u32)> {
+        if !self.connected {
+            return None;
+        }
+        if let Some(act_idx) = self.active_pdo_index {
+            if let Some(p) = self.pdos.iter().find(|p| p.index == act_idx) {
+                return Some((p.voltage_mv, p.current_ma));
+            }
+        }
+        if !self.pdos.is_empty() && self.voltage_mv > 0 {
+            if let Some(p) = self
+                .pdos
+                .iter()
+                .filter(|p| p.voltage_mv == self.voltage_mv)
+                .min_by_key(|p| p.current_ma.abs_diff(self.current_ma))
+            {
+                return Some((p.voltage_mv, p.current_ma));
+            }
+        }
+        if self.voltage_mv > 0 && self.current_ma > 0 {
+            return Some((self.voltage_mv, self.current_ma));
+        }
+        None
+    }
 }
 
 /// System-wide thermal pressure published by macOS via Darwin notify
@@ -456,6 +518,89 @@ pub struct PowerAssertion {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct SmcRails {
+    /// High-side SoC buck VRM input (`PSVR`, watts).
+    pub soc_vrm_w: f32,
+    /// 3.8V main feeder / MVR rail (`P3F2` / `PMVC` / `PMVR`, watts).
+    pub mvr_3v8_w: f32,
+    /// Primary / Master PMIC input (`PPMC` / `PPMR`, watts).
+    pub pmic_master_w: f32,
+    /// Secondary / Slave PMIC input (`PPSC`, watts).
+    pub pmic_slave_w: f32,
+    /// Total measured VRM/PMIC input feeding SoC.
+    pub vrm_input_w: f32,
+    /// Dual-bank NAND SSD rails (`PHCR + PH0R`, `PHDR + PH1R`, or `PSDR`, watts).
+    pub ssd_bank0_w: f32,
+    pub ssd_bank1_w: f32,
+    pub ssd_rail_w: f32,
+    /// 5V system board rail (`P5SR` / `PO5R`, watts).
+    pub rail_5v_w: f32,
+    /// Measured keyboard backlight rail (`PFLR` / `PKBC`), `Some` when sensor exists.
+    pub keyboard_rail_w: Option<f32>,
+    /// Measured speaker amplifier rails (`PALR + PARR`), `Some` when sensors exist.
+    pub audio_rail_w: Option<f32>,
+}
+
+impl Metrics {
+    /// Net VRM / PMIC conversion & SoC board-rail watts outside `soc.total_w`.
+    /// Returns `0.0` when `soc.total_w` has not published yet or omits gated
+    /// rails (`rails_unavailable` / `cpu_unavailable`, e.g. a brand-new SoC running
+    /// on PMP + AGX before CLPC hashes exist), so unmeasured DRAM/ANE/Fabric power
+    /// is never misreported as VRM heat loss.
+    pub fn vrm_loss_w(&self) -> f32 {
+        if (self.soc.total_w <= 0.0 && self.soc.ecpu_clusters.is_empty())
+            || self.soc.rails_unavailable
+            || self.soc.cpu_unavailable
+        {
+            return 0.0;
+        }
+        (self.smc_rails.vrm_input_w - self.soc.total_w).max(0.0)
+    }
+
+    pub fn effective_ssd_w(&self) -> (f32, bool) {
+        if self.smc_rails.ssd_rail_w > 0.0 {
+            (self.smc_rails.ssd_rail_w, true)
+        } else {
+            (self.ssd_power_w, false)
+        }
+    }
+
+    pub fn effective_keyboard_w(&self) -> (f32, bool) {
+        match self.smc_rails.keyboard_rail_w {
+            Some(w) => (w, true),
+            None => (self.keyboard.estimated_power_w, false),
+        }
+    }
+
+    pub fn effective_audio_w(&self) -> (f32, bool) {
+        match self.smc_rails.audio_rail_w {
+            Some(w) => (w, true),
+            None => (self.audio.estimated_power_w, false),
+        }
+    }
+
+    pub fn effective_fans_w(&self) -> (f32, bool) {
+        let any_measured = self.fans.iter().any(|f| f.smc_power_w.is_some());
+        let sum = self
+            .fans
+            .iter()
+            .map(|f| f.smc_power_w.unwrap_or(f.estimated_power_w))
+            .sum();
+        (sum, any_measured)
+    }
+
+    /// Non-fan, non-keyboard portion of the 5V system rail (`PP5V_S2`: retimers, HDMI, HID).
+    pub fn rail_5v_io_w(&self) -> f32 {
+        if self.smc_rails.rail_5v_w <= 0.0 {
+            return 0.0;
+        }
+        let (fans_w, _) = self.effective_fans_w();
+        let (kbd_w, _) = self.effective_keyboard_w();
+        (self.smc_rails.rail_5v_w - fans_w - kbd_w).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct FanInfo {
     pub id: u32,
     pub name: String,
@@ -463,6 +608,8 @@ pub struct FanInfo {
     pub min_rpm: f32,
     pub max_rpm: f32,
     pub estimated_power_w: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smc_power_w: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -473,6 +620,18 @@ pub struct TempSensor {
     /// True when the value is from a previous sample (sensor read failed this cycle).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+}
+
+/// Per-process remote network host/endpoint traffic summary.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct NetEndpoint {
+    /// Resolved domain/hostname (e.g. `"cloudflare.com"`, `"github.com"`,
+    /// `"apple.com:5223"`, `"localhost:11434"`) or `"ip:port"` while resolving.
+    pub host: String,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    pub session_rx_bytes: u64,
+    pub session_tx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -509,4 +668,54 @@ pub struct ProcessPower {
     pub session_wakeups: u64,
     #[serde(skip)]
     pub wakeups_per_sec: f64,
+    #[serde(skip)]
+    pub session_pkg_wakeups: u64,
+    #[serde(skip)]
+    pub pkg_wakeups_per_sec: f64,
+    #[serde(skip)]
+    pub ppid: i32,
+    #[serde(skip)]
+    pub group_root_pid: i32,
+    #[serde(skip)]
+    pub group_root_name: String,
+    #[serde(skip)]
+    pub context: String,
+    #[serde(skip)]
+    pub window_title: String,
+    #[serde(skip)]
+    pub gui_app_name: String,
+    #[serde(skip)]
+    pub window_count: u16,
+    #[serde(skip)]
+    pub cpu_power_w: f32,
+    #[serde(skip)]
+    pub cpu_energy_mj: f64,
+    #[serde(skip)]
+    pub pcpu_power_w: f32,
+    #[serde(skip)]
+    pub pcpu_energy_mj: f64,
+    #[serde(skip)]
+    pub ecpu_power_w: f32,
+    #[serde(skip)]
+    pub ecpu_energy_mj: f64,
+    #[serde(skip)]
+    pub gpu_power_w: f32,
+    #[serde(skip)]
+    pub gpu_energy_mj: f64,
+    #[serde(skip)]
+    pub dram_power_w: f32,
+    #[serde(skip)]
+    pub dram_energy_mj: f64,
+    #[serde(skip)]
+    pub ssd_power_w: f32,
+    #[serde(skip)]
+    pub ssd_energy_mj: f64,
+    #[serde(skip)]
+    pub mem_delta_bps: f64,
+    #[serde(skip)]
+    pub peak_mem_bytes: u64,
+    #[serde(skip)]
+    pub session_pageins: u64,
+    #[serde(skip)]
+    pub net_endpoints: Vec<NetEndpoint>,
 }

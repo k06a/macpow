@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod format;
 pub mod render;
 pub mod state;

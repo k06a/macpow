@@ -9,7 +9,15 @@
 Real-time hardware power, thermal, and process-energy monitor for Apple Silicon Macs (M1–M5+), running entirely in userspace without `sudo`.
 
 <p align="center">
-  <img src="./screenshot.png" width="75%" alt="macpow screenshot">
+  <img src="./screenshot.png" width="88%" alt="macpow hardware and software power tree">
+</p>
+<p align="center">
+  <img src="./screenshots/tab-memory.png" width="49%" alt="Software Memory tab with ΔRAM/s and Used RAM chart">
+  <img src="./screenshots/tab-disk.png" width="49%" alt="Software Disk tab with compact throughput chart">
+</p>
+<p align="center">
+  <img src="./screenshots/tab-network.png" width="49%" alt="Software Network tab with per-domain traffic breakdown">
+  <img src="./screenshots/tab-wakeups.png" width="49%" alt="Software Wakeups tab">
 </p>
 
 ## System Overview
@@ -71,22 +79,23 @@ macpow --dump-smc         # Diagnostics: dump all SMC keys, types, decoded value
 
 The TUI separates energy supply, hardware dissipation, and software demand into distinct sections so numbers are never summed across incompatible layers:
 
-- **Supply & Battery (top)** — negotiated adapter wattage/voltage/current, net battery charge or drain rate (`+W` / `+Wh` when charging, `-W` / `-Wh` when discharging), health, cycle count, and connected Bluetooth accessory batteries.
-- **Hardware Power Tree (middle)** — rooted at the machine's total system draw (`SMC PSTR`), with live `%` shares of system power on major subsystems (`SoC · 54%`, `Display · 28%`), VM memory pressure & swap activity on `DRAM`, thermal pressure indicators, and `Rest of System` accounting for unmodeled board/VRM overhead.
-- **Software (bottom of tree)** — processes grouped into expandable application families by default (`g` toggles flat `PID`s), with live substring/PID search (`/`), `[no-sleep]` power-assertion badges, and physical RAM aligned in a dedicated `Mem` column (`used/total GB` on the header). Pressing `Tab` / `m` switches the telemetry projection across **Power** (`W` / `Wh`), **Disk I/O** (`B/s..MB/s` / bytes), **Network** (`B/s..MB/s` / bytes), and **Wakeups** (`idle wakeups/s` / count), while `s` cycles the sort order (`total`, `power`/`rate`, `mem`).
-- **Temporal History & Multi-Axis Inspector (right column & bottom pane)** — wide terminals (> 96 cols) show a 1-row inline sparkline per resource; the bottom pane renders full bar charts for the cursor's row and any pinned rows (`Space`), with a contextual **Inspector strip** on the chart's lower border summarizing all dimensions of the focused object at once.
+- **Supply & Battery (top)** — sticky `Power Supply` section header with negotiated adapter wattage/voltage/current, expandable USB-PD profiles (`5V`–`20V`), and net battery charge or drain rate (`+W` / `+Wh` when charging, `-W` / `+Wh` / `-Wh` when discharging), `%` charge/load share, health, cycle count, and temperature.
+- **Hardware Power Tree (middle)** — sticky `Hardware` section header with `%` share to the right of `Energy` (`100% = SMC PSTR`), organized into `SoC` (`CPU`, `GPU`, `ANE`, `DRAM` with `used/total GB`, `Media`, `ISP`, `Fabric`), `VRM / PMIC` conversion losses & inductor temps, `Display`, `Storage (SSD)` (dual NAND banks + Read/Write), `Connectivity & Ports` (`Wi-Fi`, consolidated `Bluetooth` with accessory batteries, `Ethernet`, `USB`, `5V System Rail`, `Thunderbolt/PCIe`), `Cooling, Audio & Input` (`Fans`, `Audio`, `Keyboard`, `Trackpad / Palmrest`), and `Rest of System`.
+- **Software (bottom of tree)** — sticky `Software [ Power¹ | Memory² | Disk³ | Net⁴ | Wakeups⁵ ]` tab bar (navigable via `Tab`/`Shift+Tab`, `m`, `1`–`5`, `Left`/`Right` on the bar, or mouse clicks) with dynamic column headers (`Power`/`Energy`, `ΔRAM/s`/`Used RAM`, `Disk/s`/`Disk Tot`, `Net/s`/`Net Tot`, `Wake/s`/`Wake Tot`). Groups causal `ppid` process trees and multi-window workspaces by default (`g` toggles flat `PID`s), marks desktop-window owners with `❐` (`w` focuses the window), highlights the active `macpow` instance in bold white, and scopes expanded process sub-rows strictly to the active tab—including calibrated per-process **power attribution** (`≈`, broken down across `P/Super-CPU`, `E/Perf-CPU`, `GPU (Metal)`, `DRAM (Memory)`, `Storage (SSD)`, plus `Kernel & root daemons`), **Used RAM** history in `Memory²`, and **per-domain `⇄ <host>` Download/Upload** breakdown in `Net⁴`.
+- **Temporal History & Multi-Axis Inspector (right column & bottom pane)** — wide terminals (> 95 cols) show a 1-row inline sparkline per resource; the bottom pane (resizable by dragging `⇕`) renders full bar charts for the cursor's row and any pinned rows (`Space`), with a contextual **Inspector strip** on the chart's lower border summarizing all dimensions of the focused object at once.
 
 ### Epistemic Notation: Measurements vs. Models
 
-Not every subsystem on macOS exposes a hardware wattmeter. Rather than presenting modeled figures as exact readings—or reporting `0 W` when a sensor is gated—every value carries its provenance in its notation:
+Not every subsystem or process on macOS exposes an isolated hardware wattmeter. Rather than presenting modeled figures as exact readings—or reporting `0 W` when a sensor is gated—every value carries its provenance in its notation:
 
 | Notation | Meaning |
 |----------|---------|
 | `0.123 W` / `1.250 Wh` | **Direct measurement** — hardware energy counter or SMC power rail |
-| `≈0.123 W` / `≈1.250 Wh` | **Physical estimate** — derived from utilization, PWM duty, RPM³, or residency |
+| `≈0.123 W` / `≈1.250 Wh` | **Physical / proportional model** — derived from rail calibration, utilization, PWM duty, RPM³, or residency (including all per-process power attributions) |
 | `≤0.123 W` / `≤1.250 Wh` | **Upper bound** — USB bus descriptor allocation (`bMaxPower`) without port telemetry |
 | `n/a` | **Unavailable** — OS gates the counter and no fallback rail exists on this chip |
 | `37°C` / `~37°C` | **Fresh** vs. **cached** temperature (last valid reading retained across transient SMC read misses) |
+| `❐` | Process or app owns a desktop window (`w` focuses / reopens it) |
 | `[no-sleep]` | Process holds a macOS `PreventUserIdleSystemSleep` or `PreventUserIdleDisplaySleep` assertion |
 | `pending…` | Source is still completing its first sample or asynchronous key discovery |
 | `[dead]` | Process exited within the last 30 s; `0 mW` current draw, session totals preserved |
@@ -100,29 +109,32 @@ Power intensity uses a shared thermal scale across hardware and software rows: *
 |-----|--------|
 | `?` / `F1` | Open / close in-app controls & epistemic legend overlay |
 | `Up` / `Down` / `j` / `k` | Move cursor (`PgUp`/`PgDn` by 10 rows, `Home`/`End` to bounds) |
-| `Left` / `h` | Collapse current node, or jump to parent |
-| `Right` / `l` / `Enter` | Expand current node, or jump to first child |
+| `Left` / `h` | Collapse current node / jump to parent (or previous tab on `Software` bar) |
+| `Right` / `l` / `Enter` | Expand current node / jump to first child (or next tab on `Software` bar) |
 | `+` / `=` · `-` | Expand all · Collapse all subtrees |
 | `Space` | Pin or unpin the selected row's chart in the bottom pane (mode-aware) |
-| `Tab` / `Shift+Tab` / `m` | Cycle `Software` projection: `Power` → `Disk I/O` → `Network` → `Wakeups` |
-| `s` | Cycle `Software` sort order within the active mode: `total` → `power`/`rate` → `mem` |
-| `g` | Toggle `Software` grouping: expandable application families vs. flat `PID`s |
+| `Tab` / `Shift+Tab` / `m` / `1`–`5` | Switch `Software` tab: `1:Power` · `2:Memory` · `3:Disk` · `4:Net` · `5:Wakeups` |
+| `s` | Cycle `Software` sort order within the active tab: `total`/`used` → `rate`/`delta` → `name` (`A–Z`) |
+| `g` | Toggle `Software` grouping: causal process trees (`ppid`) vs. flat `PID`s |
 | `z` | Toggle Quiet mode (hide idle `< 10 mW` hardware rows and inactive processes) |
-| `/` | Live filter `Software` by process/app name or `PID` (`Enter` keep, `Esc` clear) |
+| `/` | Live filter `Software` by process/app name, workspace/tag, or `PID` (`Enter` keep, `Esc` clear) |
+| `w` | Focus / reopen desktop window of the selected `❐` app or process |
 | `p` | Pause / resume live screen updates (monotonic counters keep running in background) |
 | `y` | Copy structured Markdown session report to the macOS clipboard (`pbcopy`) |
 | `x` | Send `SIGTERM` to the selected live process (with `[y]` confirmation prompt) |
 | `a` | Cycle time-weighted SMA smoothing window: `0s` / `5s` / `10s` |
 | `i` | Cycle UI redraw period: `1x` / `2x` / `4x` / `8x` of `--interval` |
 | `r` | Reset session cumulative totals, elapsed timer, and temperature `min–max` bounds |
-| Mouse | Click row to select; click `▸`/`▾` (or double-click) to fold/unfold; wheel to scroll |
+| Mouse | Click tab to switch mode; click row to select; click `▸`/`▾` (or double-click) to fold/unfold; drag `⇕` to resize chart |
 | `q` / `Esc` / `Ctrl+C` | Close active overlay/filter, or restore terminal state and quit |
 
-Keyboard shortcuts are case-insensitive and recognize physical key positions on standard Cyrillic (JCUKEN) layouts without switching input sources.
+Keyboard shortcuts are case-insensitive and map physical ANSI key positions across **any** active macOS keyboard layout (Cyrillic, Ukrainian, Hebrew, Arabic, Greek, etc.) via Carbon `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate`.
 
 ---
 
 ## Architecture & Telemetry Model
+
+See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full engineering constitution, module layering, `#![forbid(unsafe_code)]` quarantine boundaries, memory/CPU/network/disk budgets, and mandatory pre-release verification pipeline (`./scripts/release-check.sh`).
 
 ### Decoupled Sampling and Rendering
 

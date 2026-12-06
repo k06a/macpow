@@ -1,6 +1,8 @@
 use crate::process_utils::command_output_timeout;
 use crate::types::{DiskInfo, NetworkInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Cumulative counters of one network interface, as `getifaddrs` reports
 /// them: only the low 32 bits of the kernel's 64-bit counters, so the byte
@@ -218,51 +220,1776 @@ pub fn compute_disk_rates(prev: &DiskCounters, cur: &DiskCounters, dt_s: f64) ->
     }
 }
 
-// ── Per-process network via nettop ───────────────────────────────────────────
+// ── Per-process network & remote sockets via nettop + async rDNS ────────────
 
 /// Cumulative per-process network byte counters from nettop.
 pub type ProcNetCounters = HashMap<i32, (u64, u64)>; // pid → (rx_bytes, tx_bytes)
 
-/// Read per-process cumulative network bytes via `nettop -P -n -L 1 -x`.
-/// Returns in ~18ms. Parses CSV: "name.pid,,iface,state,bytes_in,bytes_out,..."
-pub fn read_proc_net_counters() -> ProcNetCounters {
+/// One active remote socket sample belonging to a process in `nettop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcSocketSample {
+    pub proto: u8,
+    pub local_port: u16,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+    pub scope_iface: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+/// Combined single-pass `nettop` snapshot: cumulative process totals + per-PID active sockets.
+#[derive(Clone, Debug, Default)]
+pub struct ProcNetSnapshot {
+    pub totals: ProcNetCounters,
+    pub sockets: HashMap<i32, Vec<ProcSocketSample>>,
+}
+
+/// Read per-process cumulative network bytes and active remote sockets via
+/// `/usr/bin/nettop -n -L 1 -x -J bytes_in,bytes_out` (single ~45 ms pass, no root needed).
+pub fn read_proc_net_snapshot() -> ProcNetSnapshot {
     let output = match command_output_timeout(
         "/usr/bin/nettop",
-        &["-P", "-n", "-L", "1", "-x"],
+        &["-n", "-L", "1", "-x", "-J", "bytes_in,bytes_out"],
         std::time::Duration::from_millis(1000),
     ) {
-        Some(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => return HashMap::new(),
+        Some(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => return ProcNetSnapshot::default(),
     };
+    parse_nettop_output(&output)
+}
 
-    let mut result = HashMap::new();
-    for line in output.lines().skip(1) {
-        let cols: Vec<&str> = line.split(',').collect();
-        if cols.len() < 7 {
-            continue;
-        }
-        // Format: time,name.pid,iface,state,bytes_in,bytes_out,...
-        let name_pid = cols[1].trim();
-        let (name, pid_suffix) = match name_pid.rsplit_once('.') {
-            Some(parts) => parts,
-            None => continue,
+/// Read per-process cumulative network bytes via `nettop`.
+pub fn read_proc_net_counters() -> ProcNetCounters {
+    read_proc_net_snapshot().totals
+}
+
+fn proto_code(proto: &str) -> u8 {
+    if proto.starts_with("tcp") {
+        1
+    } else if proto.starts_with("udp") {
+        2
+    } else if proto.starts_with("quic") {
+        3
+    } else {
+        0
+    }
+}
+
+/// Parses an endpoint token from `nettop -n`:
+/// - IPv4: `192.168.0.173:54105` or `17.188.185.134:5223`
+/// - IPv6 (BSD dot port): `fe80::cab:61f2:9287:b45f%en0.65053` or `2606:4700::6812:202f.443`
+/// - IPv6 (bracketed): `[2606:4700::6812:202f]:443`
+fn parse_nettop_endpoint(raw: &str, is_v6_hint: bool) -> Option<(IpAddr, u16, &str)> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('*') || s == "*:*" || s == "*.*" {
+        return None;
+    }
+
+    if let Some(rest) = s.strip_prefix('[') {
+        let (inside, port_part) = rest.split_once("]:")?;
+        let port: u16 = if port_part == "*" {
+            0
+        } else {
+            port_part.parse().ok()?
         };
-        if name.is_empty() || !pid_suffix.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let pid: i32 = match pid_suffix.parse().ok() {
-            Some(p) if p > 0 => p,
-            _ => continue,
+        let (ip_str, scope) = inside
+            .split_once('%')
+            .map_or((inside, ""), |(a, sc)| (a, sc));
+        let v6: Ipv6Addr = ip_str.parse().ok()?;
+        let ip = match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
         };
-        let rx: u64 = cols[4].trim().parse().unwrap_or(0);
-        let tx: u64 = cols[5].trim().parse().unwrap_or(0);
-        if rx > 0 || tx > 0 {
-            let e = result.entry(pid).or_insert((0u64, 0u64));
-            e.0 += rx;
-            e.1 += tx;
+        return Some((ip, port, scope));
+    }
+
+    let looks_v6 = is_v6_hint || s.matches(':').count() >= 2;
+    if looks_v6 {
+        let (addr_part, port_part) = s.rsplit_once('.')?;
+        if port_part == "*" {
+            return None;
+        }
+        let port: u16 = port_part.parse().ok()?;
+        let (ip_str, scope) = addr_part
+            .split_once('%')
+            .map_or((addr_part, ""), |(a, sc)| (a, sc));
+        if ip_str == "*" {
+            return None;
+        }
+        let v6: Ipv6Addr = ip_str.parse().ok()?;
+        let ip = match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        };
+        return Some((ip, port, scope));
+    }
+
+    let (addr_part, port_part) = s.rsplit_once(':').or_else(|| s.rsplit_once('.'))?;
+    if addr_part == "*" || port_part == "*" {
+        return None;
+    }
+    let port: u16 = port_part.parse().ok()?;
+    let v4: Ipv4Addr = addr_part.parse().ok()?;
+    Some((IpAddr::V4(v4), port, ""))
+}
+
+fn parse_local_port(raw: &str, is_v6_hint: bool) -> u16 {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((_, p)) = rest.split_once("]:") {
+            return p.parse().unwrap_or(0);
         }
     }
-    result
+    let sep = if is_v6_hint || s.matches(':').count() >= 2 {
+        '.'
+    } else {
+        ':'
+    };
+    s.rsplit_once(sep)
+        .or_else(|| s.rsplit_once('.'))
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+/// Pure parser for `nettop -P -L 1 -n -x -J bytes_in,bytes_out` CSV output.
+pub fn parse_nettop_output(output: &str) -> ProcNetSnapshot {
+    let mut snap = ProcNetSnapshot::default();
+    let mut lines = output.lines();
+    let Some(header) = lines.next() else {
+        return snap;
+    };
+    let mut hdr = header.split(',').map(str::trim);
+    let _first = hdr.next();
+    if hdr.next() != Some("bytes_in") || hdr.next() != Some("bytes_out") {
+        return snap;
+    }
+
+    let mut current_pid: Option<i32> = None;
+
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let trimmed = line.strip_suffix(',').unwrap_or(line);
+        let Some((before_out, out_s)) = trimmed.rsplit_once(',') else {
+            continue;
+        };
+        let Some((ent_s, in_s)) = before_out.rsplit_once(',') else {
+            continue;
+        };
+        let entity = ent_s.trim();
+        let rx = in_s.trim().parse::<u64>().unwrap_or(0);
+        let tx = out_s.trim().parse::<u64>().unwrap_or(0);
+
+        if entity.is_empty() {
+            continue;
+        }
+
+        // Child socket rows always contain `<->` (e.g. `tcp4 local<->remote`).
+        // Check `<->` BEFORE `.pid` because IPv6 sockets end with `.port`!
+        if let Some((lhs, remote_raw)) = entity.split_once("<->") {
+            let Some(pid) = current_pid else {
+                continue;
+            };
+            if rx == 0 && tx == 0 {
+                continue;
+            }
+            let (proto_str, local_raw) = lhs.trim().split_once(' ').unwrap_or(("", lhs.trim()));
+            let is_v6 = proto_str.ends_with('6');
+            let Some((remote_ip, remote_port, scope)) = parse_nettop_endpoint(remote_raw, is_v6)
+            else {
+                continue;
+            };
+            if remote_ip.is_unspecified() {
+                continue;
+            }
+            let proto = proto_code(proto_str);
+            let local_port = parse_local_port(local_raw, is_v6);
+            let list = snap.sockets.entry(pid).or_default();
+            if let Some(existing) = list.iter_mut().find(|s| {
+                s.proto == proto
+                    && s.local_port == local_port
+                    && s.remote_ip == remote_ip
+                    && s.remote_port == remote_port
+            }) {
+                existing.rx_bytes = existing.rx_bytes.saturating_add(rx);
+                existing.tx_bytes = existing.tx_bytes.saturating_add(tx);
+            } else {
+                list.push(ProcSocketSample {
+                    proto,
+                    local_port,
+                    remote_ip,
+                    remote_port,
+                    scope_iface: scope.to_string(),
+                    rx_bytes: rx,
+                    tx_bytes: tx,
+                });
+            }
+            continue;
+        }
+
+        // Process summary row: `ProcName.PID`
+        let Some((name, pid_suffix)) = entity.rsplit_once('.') else {
+            current_pid = None;
+            continue;
+        };
+        if name.is_empty() || !pid_suffix.bytes().all(|b| b.is_ascii_digit()) {
+            current_pid = None;
+            continue;
+        }
+        let Some(pid) = pid_suffix.parse::<i32>().ok().filter(|&p| p > 0) else {
+            current_pid = None;
+            continue;
+        };
+        current_pid = Some(pid);
+        if rx > 0 || tx > 0 {
+            let e = snap.totals.entry(pid).or_insert((0u64, 0u64));
+            e.0 = e.0.saturating_add(rx);
+            e.1 = e.1.saturating_add(tx);
+        }
+    }
+
+    snap
+}
+
+// ── Fast XNU Per-Process Socket Scanner (PROC_PIDFDSOCKETINFO, no subprocess) ──
+
+/// Active remote TCP/UDP socket observed directly via XNU `proc_pidfdinfo`.
+///
+/// Sampled at 250 ms cadence on active processes so short-lived HTTP/HTTPS/UDP
+/// connections that open and close between 2-second `nettop` snapshots are still
+/// attributed to their actual remote host instead of `Other Hosts`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FastSocketTuple {
+    pub proto: u8,
+    pub local_port: u16,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+    pub scope_iface: String,
+}
+
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+const SOCKET_FDINFO_SIZE: usize = 792;
+const SOI_KIND_OFFSET: usize = 256;
+const SOI_PROTO_OFFSET: usize = 264;
+const SOCKINFO_IN: i32 = 1;
+const SOCKINFO_TCP: i32 = 2;
+const INI_IPV4: u8 = 0x1;
+const INI_IPV6: u8 = 0x2;
+
+#[repr(C, align(8))]
+struct SocketFdInfoBuf([u8; SOCKET_FDINFO_SIZE]);
+
+fn iface_index_to_name(ifindex: u16) -> String {
+    if ifindex == 0 {
+        return String::new();
+    }
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    let ptr = unsafe { libc::if_indextoname(ifindex as libc::c_uint, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Reads all connected remote IPv4/IPv6 sockets of `pid` directly from XNU
+/// (`proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`).
+pub fn read_pid_open_sockets(pid: i32) -> Vec<FastSocketTuple> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    let fd_elem = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut stack_fds = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; 256];
+    let stack_cap_bytes = (stack_fds.len() * fd_elem) as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            stack_fds.as_mut_ptr().cast(),
+            stack_cap_bytes,
+        )
+    };
+    if got <= 0 {
+        return Vec::new();
+    }
+
+    let mut heap_fds: Vec<libc::proc_fdinfo> = Vec::new();
+    let fds: &[libc::proc_fdinfo] = if got < stack_cap_bytes {
+        &stack_fds[..(got as usize) / fd_elem]
+    } else {
+        let total_bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if total_bytes <= 0 {
+            &stack_fds[..(got as usize) / fd_elem]
+        } else {
+            let count = (total_bytes as usize) / fd_elem + 16;
+            heap_fds.resize(
+                count,
+                libc::proc_fdinfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0,
+                },
+            );
+            let got2 = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    heap_fds.as_mut_ptr().cast(),
+                    (heap_fds.len() * fd_elem) as libc::c_int,
+                )
+            };
+            if got2 <= 0 {
+                return Vec::new();
+            }
+            &heap_fds[..((got2 as usize) / fd_elem).min(heap_fds.len())]
+        }
+    };
+
+    let mut out = Vec::new();
+    let mut sbuf = SocketFdInfoBuf([0u8; SOCKET_FDINFO_SIZE]);
+    for fd in fds {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let sgot = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                (&raw mut sbuf).cast(),
+                SOCKET_FDINFO_SIZE as libc::c_int,
+            )
+        };
+        if sgot as usize != SOCKET_FDINFO_SIZE {
+            continue;
+        }
+        let b = &sbuf.0;
+        let kind = i32::from_ne_bytes([
+            b[SOI_KIND_OFFSET],
+            b[SOI_KIND_OFFSET + 1],
+            b[SOI_KIND_OFFSET + 2],
+            b[SOI_KIND_OFFSET + 3],
+        ]);
+        let proto = match kind {
+            SOCKINFO_TCP => 1u8,
+            SOCKINFO_IN => 2u8,
+            _ => continue,
+        };
+
+        // Both `pri_in` (`SOCKINFO_IN`) and `pri_tcp.tcpsi_ini` (`SOCKINFO_TCP`)
+        // begin with `struct in_sockinfo` at `SOI_PROTO_OFFSET` (264).
+        let ini = &b[SOI_PROTO_OFFSET..SOI_PROTO_OFFSET + 80];
+        let fport_raw = i32::from_ne_bytes([ini[0], ini[1], ini[2], ini[3]]);
+        let remote_port = u16::from_be(fport_raw as u16);
+        if remote_port == 0 {
+            continue;
+        }
+        let lport_raw = i32::from_ne_bytes([ini[4], ini[5], ini[6], ini[7]]);
+        let local_port = u16::from_be(lport_raw as u16);
+        let vflag = ini[24];
+
+        let (remote_ip, scope_iface) = if (vflag & INI_IPV4) != 0 {
+            // `ina_46.i46a_addr4` sits at offset 32 + 12 = 44 within `in_sockinfo`.
+            let v4 = Ipv4Addr::new(ini[44], ini[45], ini[46], ini[47]);
+            if v4.is_unspecified() {
+                continue;
+            }
+            (IpAddr::V4(v4), String::new())
+        } else if (vflag & INI_IPV6) != 0 {
+            let Ok(octets) = <[u8; 16]>::try_from(&ini[32..48]) else {
+                continue;
+            };
+            let v6 = Ipv6Addr::from(octets);
+            let ip = match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            };
+            if ip.is_unspecified() {
+                continue;
+            }
+            let scope = if let IpAddr::V6(addr6) = ip {
+                if (addr6.segments()[0] & 0xffc0) == 0xfe80 {
+                    // `insi_v6.in6_ifindex` sits at offset 68 + 8 = 76 within `in_sockinfo`.
+                    let ifidx = u16::from_ne_bytes([ini[76], ini[77]]);
+                    iface_index_to_name(ifidx)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            (ip, scope)
+        } else {
+            continue;
+        };
+
+        let tup = FastSocketTuple {
+            proto,
+            local_port,
+            remote_ip,
+            remote_port,
+            scope_iface,
+        };
+        if !out.contains(&tup) {
+            out.push(tup);
+        }
+    }
+    out
+}
+
+/// Scans open remote sockets for `pids` via XNU `proc_pidfdinfo` and pre-warms
+/// `dns` on newly discovered remote IPs so reverse-DNS resolves ahead of `nettop`.
+pub fn read_fast_sockets_for_pids(
+    pids: &[i32],
+    dns: Option<&DnsResolver>,
+) -> HashMap<i32, Vec<FastSocketTuple>> {
+    let mut map = HashMap::new();
+    for &pid in pids {
+        let socks = read_pid_open_sockets(pid);
+        if !socks.is_empty() {
+            if let Some(resolver) = dns {
+                for s in &socks {
+                    resolver.warm_ip(s.remote_ip);
+                }
+            }
+            map.insert(pid, socks);
+        }
+    }
+    map
+}
+
+// ── Host Hints from `argv`, `/etc/hosts`, and `~/.ssh/config` ───────────────
+
+const DISALLOWED_FILE_TLDS: &[&str] = &[
+    "app",
+    "bak",
+    "bin",
+    "bundle",
+    "bz2",
+    "c",
+    "car",
+    "cc",
+    "cfg",
+    "cjs",
+    "conf",
+    "cpp",
+    "cpuprofile",
+    "cs",
+    "css",
+    "csv",
+    "dat",
+    "db",
+    "dll",
+    "dmg",
+    "dylib",
+    "env",
+    "exe",
+    "framework",
+    "gif",
+    "go",
+    "graphql",
+    "gz",
+    "h",
+    "heapsnapshot",
+    "hpp",
+    "htm",
+    "html",
+    "icns",
+    "ico",
+    "ini",
+    "java",
+    "jpeg",
+    "jpg",
+    "js",
+    "json",
+    "jsonl",
+    "jsx",
+    "kext",
+    "kt",
+    "less",
+    "local",
+    "lock",
+    "log",
+    "lua",
+    "m",
+    "map",
+    "md",
+    "min",
+    "mjs",
+    "mm",
+    "nib",
+    "node",
+    "pdf",
+    "php",
+    "pid",
+    "pkg",
+    "pl",
+    "plist",
+    "png",
+    "proto",
+    "py",
+    "pyc",
+    "rb",
+    "rs",
+    "scss",
+    "sh",
+    "so",
+    "sock",
+    "sql",
+    "sqlite",
+    "sqlite3",
+    "strings",
+    "svg",
+    "swift",
+    "swp",
+    "tar",
+    "tgz",
+    "tmp",
+    "toml",
+    "ts",
+    "tsv",
+    "tsx",
+    "txt",
+    "wasm",
+    "webp",
+    "xml",
+    "xz",
+    "yaml",
+    "yml",
+    "zig",
+    "zip",
+    "zst",
+];
+
+/// Validates whether `raw` is a plausible DNS domain rather than a local script
+/// filename (`index.js`, `deploy.sh`), version string (`v1.2.3`), or macOS
+/// reverse-DNS Mach service identifier (`network.mojom.NetworkService`).
+pub fn is_plausible_domain_hint(raw: &str, from_url_authority: bool) -> Option<String> {
+    let trimmed = raw
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
+        })
+        .trim_end_matches('.');
+    if trimmed.len() < 4 || trimmed.len() > 253 || !trimmed.contains('.') {
+        return None;
+    }
+    if !from_url_authority && trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.parse::<IpAddr>().is_ok()
+        || lower.contains("..")
+    {
+        return None;
+    }
+
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for lbl in &labels {
+        if lbl.is_empty()
+            || lbl.len() > 63
+            || lbl.starts_with('-')
+            || lbl.ends_with('-')
+            || !lbl
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let tld = *labels.last()?;
+    if tld.len() < 2 || tld.len() > 16 || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+
+    if !from_url_authority {
+        if labels.len() >= 3
+            && matches!(
+                labels[0],
+                "com" | "org" | "net" | "edu" | "gov" | "mil" | "apple" | "mojom"
+            )
+        {
+            return None;
+        }
+        if tld == "sh" {
+            if labels.len() < 3 {
+                return None;
+            }
+        } else if DISALLOWED_FILE_TLDS.binary_search(&tld).is_ok() {
+            return None;
+        }
+    }
+
+    Some(lower)
+}
+
+fn strip_host_port(authority: &str) -> &str {
+    let after_at = authority.rsplit_once('@').map_or(authority, |(_, rhs)| rhs);
+    if after_at.starts_with('[') {
+        return "";
+    }
+    match after_at.split_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some((h, _)) => h,
+        None => after_at,
+    }
+}
+
+/// Extracts network domain and SSH host-alias hints from a process's `argv`.
+///
+/// Captures URLs (`https://api2.cursor.sh/...`, `--endpoint=https://api.fireflies.ai/mcp`,
+/// `wss://...`), `user@host` / `git@github.com:org/repo` targets, explicit
+/// `--host`/`--server` flags, and positional arguments of network CLI tools
+/// (`ssh`, `scp`, `sftp`, `curl`, `wget`, `ping`, `nc`, `mcp-remote`, `cloudflared`).
+pub fn extract_host_hints_from_args(proc_name: &str, args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |h: String| {
+        if !out.contains(&h) && out.len() < 8 {
+            out.push(h);
+        }
+    };
+
+    let bin = proc_name.rsplit('/').next().unwrap_or(proc_name);
+    let is_ssh_like = matches!(bin, "ssh" | "scp" | "sftp" | "autossh" | "mosh-client");
+    let is_net_cli = is_ssh_like
+        || matches!(
+            bin,
+            "curl"
+                | "wget"
+                | "ping"
+                | "ping6"
+                | "nc"
+                | "ncat"
+                | "socat"
+                | "telnet"
+                | "dig"
+                | "host"
+                | "nslookup"
+                | "mtr"
+                | "traceroute"
+                | "cloudflared"
+                | "ngrok"
+                | "websocat"
+                | "mcp-remote"
+        );
+
+    let mut expect_host_next = false;
+    for (idx, arg) in args.iter().enumerate() {
+        if expect_host_next {
+            expect_host_next = false;
+            let cand = strip_host_port(arg.trim());
+            if let Some(dom) = is_plausible_domain_hint(cand, true) {
+                push_unique(dom);
+            }
+            continue;
+        }
+
+        if idx > 0
+            && matches!(
+                arg.as_str(),
+                "--host" | "--hostname" | "--server" | "--endpoint" | "--connect" | "--domain"
+            )
+        {
+            expect_host_next = true;
+            continue;
+        }
+
+        // 1. Scan for `scheme://authority` substrings anywhere inside the argument
+        let mut rest = arg.as_str();
+        while let Some(pos) = rest.find("://") {
+            let scheme_part = &rest[..pos];
+            let scheme = scheme_part
+                .rsplit_once(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-')
+                .map_or(scheme_part, |(_, s)| s)
+                .to_ascii_lowercase();
+            let after = &rest[pos + 3..];
+            let end = after
+                .find([
+                    '/', '?', '#', ' ', '\t', '\n', '"', '\'', ')', ']', ',', ';',
+                ])
+                .unwrap_or(after.len());
+            let authority = &after[..end];
+            if matches!(
+                scheme.as_str(),
+                "http"
+                    | "https"
+                    | "ws"
+                    | "wss"
+                    | "ssh"
+                    | "sftp"
+                    | "git"
+                    | "git+ssh"
+                    | "git+https"
+                    | "ftp"
+                    | "ftps"
+                    | "socks5"
+                    | "socks5h"
+                    | "postgres"
+                    | "postgresql"
+                    | "mysql"
+                    | "redis"
+                    | "rediss"
+                    | "mongodb"
+                    | "grpc"
+                    | "grpcs"
+            ) {
+                let host = strip_host_port(authority);
+                if let Some(dom) = is_plausible_domain_hint(host, true) {
+                    push_unique(dom);
+                }
+            }
+            rest = &after[end..];
+        }
+
+        if idx == 0 {
+            continue;
+        }
+
+        // 2. `--host=foo.example.com` / `--endpoint=foo.example.com:443`
+        for pfx in &[
+            "--host=",
+            "--hostname=",
+            "--server=",
+            "--endpoint=",
+            "--connect=",
+            "--domain=",
+        ] {
+            if let Some(val) = arg.strip_prefix(pfx) {
+                if !val.contains("://") {
+                    let host = strip_host_port(val);
+                    if let Some(dom) = is_plausible_domain_hint(host, true) {
+                        push_unique(dom);
+                    }
+                }
+            }
+        }
+
+        // 3. `user@host` or `git@github.com:org/repo.git` (excluding npm `@scope/pkg`)
+        if !arg.starts_with('-') && !arg.starts_with('@') && !arg.contains("://") {
+            if let Some((user, rhs)) = arg.split_once('@') {
+                if !user.is_empty()
+                    && !user.contains('/')
+                    && user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    let host_part = rhs.split([':', '/']).next().unwrap_or(rhs);
+                    if let Some(dom) = is_plausible_domain_hint(host_part, false) {
+                        push_unique(dom);
+                    } else if is_ssh_like && is_valid_ssh_alias(host_part) {
+                        push_unique(host_part.to_ascii_lowercase());
+                    }
+                }
+            } else if is_net_cli && !arg.contains('/') {
+                let host_part = strip_host_port(arg);
+                if let Some(dom) = is_plausible_domain_hint(host_part, is_ssh_like) {
+                    push_unique(dom);
+                } else if is_ssh_like && is_valid_ssh_alias(host_part) {
+                    push_unique(host_part.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn is_valid_ssh_alias(s: &str) -> bool {
+    s.len() >= 2
+        && s.len() <= 63
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Parses static `IP -> hostname` entries from `/etc/hosts`, ignoring loopback,
+/// unspecified (`0.0.0.0`) sinkholes, broadcast, and link-local lines.
+pub fn parse_etc_hosts(content: &str) -> Vec<(IpAddr, String)> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let Some(ip_tok) = cols.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_tok.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if let IpAddr::V4(v4) = ip {
+            if v4 == Ipv4Addr::BROADCAST || v4.is_link_local() {
+                continue;
+            }
+        }
+        if let IpAddr::V6(v6) = ip {
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                continue;
+            }
+        }
+        for name_tok in cols {
+            let clean = name_tok.trim().trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty() || clean == "localhost" || clean == "broadcasthost" {
+                continue;
+            }
+            out.push((ip, clean));
+            break;
+        }
+    }
+    out
+}
+
+/// Parsed host entry from `~/.ssh/config`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshConfigEntry {
+    pub alias: String,
+    pub hostname: String,
+}
+
+/// Parses concrete `Host <alias>` -> `HostName <ip_or_domain>` mappings from `~/.ssh/config`.
+pub fn parse_ssh_config(content: &str) -> Vec<SshConfigEntry> {
+    let mut out = Vec::new();
+    let mut current_aliases: Vec<String> = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key_raw, rest_raw)) = line
+            .split_once(|c: char| c.is_ascii_whitespace() || c == '=')
+            .map(|(k, r)| (k.trim(), r.trim_start_matches([' ', '\t', '=']).trim()))
+        else {
+            continue;
+        };
+        if rest_raw.is_empty() {
+            continue;
+        }
+        if key_raw.eq_ignore_ascii_case("host") {
+            current_aliases = rest_raw
+                .split_whitespace()
+                .filter(|pat| !pat.contains(['*', '?', '!']) && is_valid_ssh_alias(pat))
+                .map(|pat| pat.to_ascii_lowercase())
+                .collect();
+        } else if key_raw.eq_ignore_ascii_case("match") {
+            current_aliases.clear();
+        } else if key_raw.eq_ignore_ascii_case("hostname") && !current_aliases.is_empty() {
+            let target = rest_raw
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !target.is_empty() && !target.contains('%') {
+                for alias in &current_aliases {
+                    out.push(SshConfigEntry {
+                        alias: alias.clone(),
+                        hostname: target.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+// ── Non-blocking Reverse-DNS, Forward-Hint & ASN Domain Resolution ──────────
+
+/// Label used to group unrecognized raw-IP endpoints and unattributed process traffic.
+pub const OTHER_HOSTS_LABEL: &str = "Other Hosts";
+
+const MAX_DNS_CACHE: usize = 1024;
+const MAX_DNS_QUEUE: usize = 256;
+const MAX_FORWARD_DOMAINS: usize = 512;
+
+#[derive(Clone, Debug)]
+enum DnsEntry {
+    Pending,
+    Resolved(Option<String>),
+}
+
+#[derive(Clone, Debug)]
+enum ForwardEntry {
+    Pending,
+    Resolved { label: String, ips: Vec<IpAddr> },
+}
+
+#[derive(Clone, Debug)]
+enum DnsTask {
+    SeedLocalConfigs,
+    Reverse(IpAddr),
+    Forward {
+        key: String,
+        domain: String,
+        label: String,
+    },
+}
+
+struct DnsState {
+    cache: HashMap<IpAddr, DnsEntry>,
+    /// Static or SSH-configured machine-wide `IP -> label` hints (`/etc/hosts`, `~/.ssh/config`).
+    local_hints_by_ip: HashMap<IpAddr, String>,
+    /// Unresolved SSH `alias -> (display_label, target_domain)` loaded lazily from `~/.ssh/config`
+    /// so we never issue network DNS queries on startup for unused SSH hosts.
+    lazy_ssh_by_alias: HashMap<String, (String, String)>,
+    /// Forward-resolved `domain_or_alias -> (display_label, resolved_ips)` cache for per-process `argv` hints.
+    forward_by_key: HashMap<String, ForwardEntry>,
+}
+
+struct DnsShared {
+    state: Mutex<DnsState>,
+    queue: Mutex<VecDeque<DnsTask>>,
+    cv: Condvar,
+}
+
+/// Non-blocking DNS & host-hint resolver backed by at most one background lookup thread.
+#[derive(Clone)]
+pub struct DnsResolver {
+    shared: Arc<DnsShared>,
+    spawn_worker: bool,
+}
+
+impl DnsResolver {
+    /// Process-wide non-blocking background resolver (automatically seeds `/etc/hosts` and `~/.ssh/config`).
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<DnsResolver> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            let mut init_q = VecDeque::new();
+            init_q.push_back(DnsTask::SeedLocalConfigs);
+            let shared = Arc::new(DnsShared {
+                state: Mutex::new(DnsState {
+                    cache: HashMap::new(),
+                    local_hints_by_ip: HashMap::new(),
+                    lazy_ssh_by_alias: HashMap::new(),
+                    forward_by_key: HashMap::new(),
+                }),
+                queue: Mutex::new(init_q),
+                cv: Condvar::new(),
+            });
+            let worker_shared = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("macpow-rdns".into())
+                .spawn(move || dns_worker_loop(worker_shared));
+            Self {
+                shared,
+                spawn_worker: true,
+            }
+        })
+    }
+
+    /// Deterministic offline resolver pre-seeded with `(ip, ptr_hostname)` pairs (never spawns threads).
+    pub fn with_entries(entries: impl IntoIterator<Item = (IpAddr, Option<String>)>) -> Self {
+        Self::with_entries_and_hints(entries, [], [])
+    }
+
+    /// Deterministic offline resolver pre-seeded with reverse PTRs, `/etc/hosts` IP hints,
+    /// and per-process forward `(domain_key, display_label, ips)` mappings.
+    pub fn with_entries_and_hints(
+        entries: impl IntoIterator<Item = (IpAddr, Option<String>)>,
+        local_ip_hints: impl IntoIterator<Item = (IpAddr, String)>,
+        forward_hints: impl IntoIterator<Item = (String, String, Vec<IpAddr>)>,
+    ) -> Self {
+        let mut cache = HashMap::new();
+        for (ip, host) in entries {
+            let norm = host.and_then(|h| normalize_ptr_hostname(&h));
+            cache.insert(ip, DnsEntry::Resolved(norm));
+        }
+        let local_hints_by_ip: HashMap<IpAddr, String> = local_ip_hints.into_iter().collect();
+        let mut forward_by_key = HashMap::new();
+        for (key, label, ips) in forward_hints {
+            forward_by_key.insert(
+                key.to_ascii_lowercase(),
+                ForwardEntry::Resolved { label, ips },
+            );
+        }
+        Self {
+            shared: Arc::new(DnsShared {
+                state: Mutex::new(DnsState {
+                    cache,
+                    local_hints_by_ip,
+                    lazy_ssh_by_alias: HashMap::new(),
+                    forward_by_key,
+                }),
+                queue: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+            }),
+            spawn_worker: false,
+        }
+    }
+
+    /// Enqueues non-blocking background reverse-DNS warming for `ip` if not yet cached
+    /// and not already covered offline by `well_known_ip_domain` (saving >90% of PTR traffic).
+    pub fn warm_ip(&self, ip: IpAddr) {
+        if !self.spawn_worker
+            || ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+            || well_known_ip_domain(ip).is_some()
+        {
+            return;
+        }
+        let enqueue = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.cache.contains_key(&ip) || st.local_hints_by_ip.contains_key(&ip) {
+                false
+            } else {
+                if st.cache.len() >= MAX_DNS_CACHE {
+                    st.cache.retain(|_, v| matches!(v, DnsEntry::Pending));
+                }
+                st.cache.insert(ip, DnsEntry::Pending);
+                true
+            }
+        };
+        if enqueue {
+            if let Ok(mut q) = self.shared.queue.lock() {
+                if q.len() < MAX_DNS_QUEUE {
+                    q.push_back(DnsTask::Reverse(ip));
+                    self.shared.cv.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Enqueues non-blocking forward DNS lookups for domains (or `~/.ssh/config` aliases)
+    /// extracted from a live process's `argv`.
+    pub fn hint_domains(&self, domains: &[String]) {
+        if !self.spawn_worker || domains.is_empty() {
+            return;
+        }
+        let mut to_enqueue: Vec<DnsTask> = Vec::new();
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            for dom in domains {
+                let key = dom.to_ascii_lowercase();
+                if st.forward_by_key.contains_key(&key)
+                    || st.forward_by_key.len() >= MAX_FORWARD_DOMAINS
+                {
+                    continue;
+                }
+                if let Some((label, target_domain)) = st.lazy_ssh_by_alias.get(&key).cloned() {
+                    st.forward_by_key.insert(key.clone(), ForwardEntry::Pending);
+                    to_enqueue.push(DnsTask::Forward {
+                        key,
+                        domain: target_domain,
+                        label,
+                    });
+                } else if key.contains('.') {
+                    let clean_lbl = key
+                        .strip_prefix("www.")
+                        .filter(|r| r.contains('.'))
+                        .unwrap_or(&key)
+                        .to_string();
+                    st.forward_by_key.insert(key.clone(), ForwardEntry::Pending);
+                    to_enqueue.push(DnsTask::Forward {
+                        key: key.clone(),
+                        domain: key,
+                        label: clean_lbl,
+                    });
+                }
+            }
+        }
+        if !to_enqueue.is_empty() {
+            if let Ok(mut q) = self.shared.queue.lock() {
+                for task in to_enqueue {
+                    if q.len() >= MAX_DNS_QUEUE {
+                        break;
+                    }
+                    q.push_back(task);
+                }
+                self.shared.cv.notify_one();
+            }
+        }
+    }
+
+    /// Formats a non-blocking human-readable remote host label for `(ip, scope_iface, port)`.
+    /// Never blocks on network or `mDNSResponder` I/O.
+    pub fn resolve_label(&self, ip: IpAddr, scope_iface: &str, port: u16) -> String {
+        self.resolve_label_for_domains(ip, scope_iface, port, &[])
+    }
+
+    /// Formats a non-blocking remote host label, checking process-scoped `argv` domain hints
+    /// first so exact domains (`api2.cursor.sh`, `api.fireflies.ai`) win over generic CDN
+    /// anycast / EC2 PTRs without leaking across unrelated processes on shared CDN IPs.
+    pub fn resolve_label_for_domains(
+        &self,
+        ip: IpAddr,
+        scope_iface: &str,
+        port: u16,
+        proc_domains: &[String],
+    ) -> String {
+        if let Some(special) = special_addr_label(ip, scope_iface, port) {
+            return special;
+        }
+
+        let mut enqueue_reverse = false;
+        let resolved = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+
+            // 1. Process-scoped `argv` forward-resolved domain match (`api2.cursor.sh`, SSH alias, etc.)
+            let mut proc_match: Option<String> = None;
+            for dom in proc_domains {
+                let key = dom.to_ascii_lowercase();
+                if let Some(ForwardEntry::Resolved { label, ips }) = st.forward_by_key.get(&key) {
+                    if ips.contains(&ip) {
+                        proc_match = Some(label.clone());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(m) = proc_match {
+                Some(m)
+            } else if let Some(local_hint) = st.local_hints_by_ip.get(&ip) {
+                // 2. Machine-local `/etc/hosts` or `~/.ssh/config` static IP mapping
+                Some(local_hint.clone())
+            } else {
+                // 3. Reverse DNS / Bonjour `.local` cache + well-known ASN CIDR table
+                match st.cache.get(&ip) {
+                    Some(DnsEntry::Resolved(Some(host))) => Some(host.clone()),
+                    Some(DnsEntry::Resolved(None)) | Some(DnsEntry::Pending) => {
+                        well_known_ip_domain(ip).map(str::to_string)
+                    }
+                    None => {
+                        let fallback = well_known_ip_domain(ip).map(str::to_string);
+                        // Skip reverse-DNS network traffic when offline ASN table already matched!
+                        if self.spawn_worker && fallback.is_none() {
+                            if st.cache.len() >= MAX_DNS_CACHE {
+                                st.cache.retain(|_, v| matches!(v, DnsEntry::Pending));
+                            }
+                            st.cache.insert(ip, DnsEntry::Pending);
+                            enqueue_reverse = true;
+                        }
+                        fallback
+                    }
+                }
+            }
+        };
+
+        if enqueue_reverse {
+            if let Ok(mut q) = self.shared.queue.lock() {
+                if q.len() < MAX_DNS_QUEUE {
+                    q.push_back(DnsTask::Reverse(ip));
+                    self.shared.cv.notify_one();
+                }
+            }
+        }
+
+        match resolved.as_deref().filter(|h| !h.is_empty()) {
+            Some(host) => format_endpoint_host(Some(host), ip, port),
+            None => lan_or_vpn_fallback_label(ip, port).unwrap_or_else(|| OTHER_HOSTS_LABEL.into()),
+        }
+    }
+}
+
+fn forward_dns_lookup(domain: &str) -> Vec<IpAddr> {
+    let Ok(iter) = (domain, 0u16).to_socket_addrs() else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for sa in iter {
+        let ip = match sa.ip() {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+fn ssh_display_label(alias: &str, hostname: &str) -> String {
+    if hostname.parse::<IpAddr>().is_ok() {
+        return alias.to_string();
+    }
+    if let Some(norm) = normalize_ptr_hostname(hostname) {
+        if norm != hostname
+            && matches!(
+                norm.as_str(),
+                "amazonaws.com"
+                    | "googleusercontent.com"
+                    | "cloudfront.net"
+                    | "akamai.net"
+                    | "azure.com"
+            )
+        {
+            return alias.to_string();
+        }
+    }
+    hostname.to_string()
+}
+
+fn seed_local_host_configs(shared: &Arc<DnsShared>) {
+    let mut ip_hints: Vec<(IpAddr, String)> = Vec::new();
+    let mut lazy_ssh: Vec<(String, String, String)> = Vec::new();
+
+    if let Ok(hosts_txt) = std::fs::read_to_string("/etc/hosts") {
+        ip_hints.extend(parse_etc_hosts(&hosts_txt));
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let ssh_path = std::path::Path::new(&home).join(".ssh/config");
+        if let Ok(ssh_txt) = std::fs::read_to_string(ssh_path) {
+            for entry in parse_ssh_config(&ssh_txt) {
+                let label = ssh_display_label(&entry.alias, &entry.hostname);
+                if let Ok(ip) = entry.hostname.parse::<IpAddr>() {
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        ip_hints.push((ip, label));
+                    }
+                } else {
+                    lazy_ssh.push((entry.alias, label, entry.hostname));
+                }
+            }
+        }
+    }
+
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    for (ip, name) in ip_hints {
+        st.local_hints_by_ip.entry(ip).or_insert(name);
+    }
+    for (alias, label, target_domain) in lazy_ssh {
+        st.lazy_ssh_by_alias
+            .entry(alias)
+            .or_insert((label, target_domain));
+    }
+}
+
+fn dns_worker_loop(shared: Arc<DnsShared>) {
+    loop {
+        let task = {
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while q.is_empty() {
+                q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            q.pop_front()
+        };
+        let Some(task) = task else {
+            continue;
+        };
+        match task {
+            DnsTask::SeedLocalConfigs => {
+                seed_local_host_configs(&shared);
+            }
+            DnsTask::Reverse(ip) => {
+                let resolved = reverse_dns_lookup(ip).and_then(|raw| normalize_ptr_hostname(&raw));
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.cache.insert(ip, DnsEntry::Resolved(resolved));
+            }
+            DnsTask::Forward { key, domain, label } => {
+                let ips = forward_dns_lookup(&domain);
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.forward_by_key.insert(
+                    key,
+                    ForwardEntry::Resolved {
+                        label: label.clone(),
+                        ips: ips.clone(),
+                    },
+                );
+                if domain != label {
+                    st.forward_by_key
+                        .entry(domain)
+                        .or_insert(ForwardEntry::Resolved { label, ips });
+                }
+            }
+        }
+    }
+}
+
+/// Performs a single `getnameinfo(..., NI_NAMEREQD)` reverse lookup via the OS resolver
+/// (`mDNSResponder`, covering both unicast DNS PTR and Bonjour `.local` mDNS).
+pub fn reverse_dns_lookup(ip: IpAddr) -> Option<String> {
+    let mut host_buf = [0 as libc::c_char; 256];
+    let rc = match ip {
+        IpAddr::V4(v4) => {
+            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
+            unsafe {
+                libc::getnameinfo(
+                    (&raw const sa).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    host_buf.as_mut_ptr(),
+                    host_buf.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sa.sin6_addr.s6_addr = v6.octets();
+            unsafe {
+                libc::getnameinfo(
+                    (&raw const sa).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    host_buf.as_mut_ptr(),
+                    host_buf.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+    };
+    if rc != 0 {
+        return None;
+    }
+    let raw = unsafe { std::ffi::CStr::from_ptr(host_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    (!raw.is_empty()).then_some(raw)
+}
+
+fn special_addr_label(ip: IpAddr, scope_iface: &str, port: u16) -> Option<String> {
+    if ip.is_loopback() {
+        return Some(if port > 0 && port < 49_152 {
+            format!("localhost:{port}")
+        } else {
+            "localhost".to_string()
+        });
+    }
+    if ip.is_multicast() {
+        return Some("multicast".to_string());
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4 == Ipv4Addr::BROADCAST {
+                return Some("broadcast".to_string());
+            }
+            if v4.is_link_local() {
+                return Some("link-local".to_string());
+            }
+        }
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                let sc = scope_iface
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>();
+                return Some(match sc.as_str() {
+                    "awdl0" => "awdl0 (AirDrop)".to_string(),
+                    "llw0" => "llw0 (Peer)".to_string(),
+                    s if s.starts_with("utun") => format!("{s} (Tunnel)"),
+                    "" => "link-local".to_string(),
+                    s => format!("fe80::…%{s}"),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Formats private RFC 1918 / Unique-Local LAN peers and Tailscale / CGNAT peers
+/// cleanly when they have no PTR or mDNS hostname, instead of mixing local LAN
+/// traffic into `Other Hosts`.
+pub fn lan_or_vpn_fallback_label(ip: IpAddr, port: u16) -> Option<String> {
+    let keep_port = port > 0 && port != 443 && port < 49_152;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_private() {
+                return Some(if keep_port {
+                    format!("{v4}:{port} (LAN)")
+                } else {
+                    format!("{v4} (LAN)")
+                });
+            }
+            // RFC 6598 Shared / Tailscale / WireGuard CGNAT: 100.64.0.0/10
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                return Some(if keep_port {
+                    format!("{v4}:{port} (Tailscale/VPN)")
+                } else {
+                    format!("{v4} (Tailscale/VPN)")
+                });
+            }
+            None
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // Tailscale IPv6 ULA: fd7a:115c:a1e0::/48
+            if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                return Some(if keep_port {
+                    format!("Tailscale:{port}")
+                } else {
+                    "Tailscale".to_string()
+                });
+            }
+            // RFC 4193 Unique Local IPv6: fc00::/7
+            if (s[0] & 0xfe00) == 0xfc00 {
+                return Some(if keep_port {
+                    format!("[{v6}]:{port} (LAN)")
+                } else {
+                    format!("{v6} (LAN)")
+                });
+            }
+            None
+        }
+    }
+}
+
+/// Formats a resolved domain or unresolved `ip:port` into a compact endpoint label.
+pub fn format_endpoint_host(resolved: Option<&str>, ip: IpAddr, port: u16) -> String {
+    if let Some(host) = resolved.filter(|h| !h.is_empty()) {
+        // Omit noisy `:443` (default TLS/QUIC) and ephemeral LAN peer ports (`>= 49152`),
+        // while keeping informative non-443 service ports (`:53`, `:80`, `:22`, `:993`, `:5223`).
+        if port == 0 || port == 443 || port >= 49_152 {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        }
+    } else {
+        match ip {
+            IpAddr::V4(v4) => {
+                if port > 0 {
+                    format!("{v4}:{port}")
+                } else {
+                    v4.to_string()
+                }
+            }
+            IpAddr::V6(v6) => {
+                if port > 0 {
+                    format!("[{v6}]:{port}")
+                } else {
+                    v6.to_string()
+                }
+            }
+        }
+    }
+}
+
+fn is_noisy_ptr_label(lbl: &str) -> bool {
+    if lbl.is_empty() {
+        return true;
+    }
+    if lbl.bytes().all(|b| b.is_ascii_digit()) || lbl.contains("---") {
+        return true;
+    }
+    let digits = lbl.bytes().filter(|b| b.is_ascii_digit()).count();
+    let hyphens = lbl.bytes().filter(|&b| b == b'-').count();
+    if digits >= 4 || (hyphens >= 2 && digits >= 2) {
+        return true;
+    }
+    digits >= 1
+        && [
+            "ec2-", "cdn-", "lb-", "ip-", "dyn-", "pool-", "static-", "host-", "edge-", "pop-",
+            "srv-", "server-",
+        ]
+        .iter()
+        .any(|pfx| lbl.starts_with(pfx))
+}
+
+/// Cleans reverse-DNS PTR names by collapsing noisy edge/IP-encoded subdomains
+/// while preserving clean domains (`1e100.net`, `github.com`, `amazonaws.com`,
+/// `dns.google`, `one.one.one.one`, `macbook.local`).
+pub fn normalize_ptr_hostname(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.ends_with(".in-addr.arpa")
+        || clean.ends_with(".ip6.arpa")
+        || clean.parse::<IpAddr>().is_ok()
+    {
+        return (clean == "localhost").then(|| "localhost".to_string());
+    }
+
+    if clean.ends_with(".local")
+        || clean.ends_with(".localdomain")
+        || clean.ends_with(".home.arpa")
+        || clean.ends_with(".lan")
+        || clean.ends_with(".home")
+        || clean.ends_with(".internal")
+        || clean.ends_with(".ts.net")
+        || !clean.contains('.')
+    {
+        return Some(clean);
+    }
+
+    // Canonical cloud/CDN suffixes where edge PTRs encode random POP/router IDs.
+    for &(suffix, canonical) in &[
+        (".1e100.net", "1e100.net"),
+        (".googleusercontent.com", "googleusercontent.com"),
+        (".googlevideo.com", "googlevideo.com"),
+        (".cloudfront.net", "cloudfront.net"),
+        (".awsglobalaccelerator.com", "amazonaws.com"),
+        (".akamaitechnologies.com", "akamaitechnologies.com"),
+        (".akamaiedge.net", "akamai.net"),
+        (".akamaihd.net", "akamai.net"),
+        (".akaquill.net", "akamai.net"),
+        (".edgekey.net", "akamai.net"),
+        (".edgesuite.net", "akamai.net"),
+        (".akamai.net", "akamai.net"),
+        (".fastly.net", "fastly.net"),
+        (".cloudflare.com", "cloudflare.com"),
+        (".fbcdn.net", "fbcdn.net"),
+        (".whatsapp.net", "whatsapp.net"),
+        (".aaplimg.com", "aaplimg.com"),
+        (".icloud-content.com", "icloud.com"),
+        (".azureedge.net", "azure.com"),
+        (".trafficmanager.net", "azure.com"),
+        (".cloudapp.azure.com", "azure.com"),
+        (".adguard-dns.com", "adguard-dns.com"),
+    ] {
+        if clean == canonical || clean.ends_with(suffix) {
+            return Some(canonical.to_string());
+        }
+    }
+    if clean.ends_with(".amazonaws.com") {
+        if clean == "s3.amazonaws.com" || clean.starts_with("s3.") {
+            return Some("s3.amazonaws.com".to_string());
+        }
+        return Some("amazonaws.com".to_string());
+    }
+
+    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        return Some(parts.join("."));
+    }
+    let two_part_tld = parts.len() >= 3
+        && parts[parts.len() - 1].len() == 2
+        && matches!(
+            parts[parts.len() - 2],
+            "co" | "com" | "org" | "net" | "gov" | "edu" | "ac"
+        );
+    let min_keep = if two_part_tld { 3 } else { 2 };
+    let mut start = 0usize;
+    while parts.len() - start > min_keep && is_noisy_ptr_label(parts[start]) {
+        start += 1;
+    }
+    Some(parts[start..].join("."))
+}
+
+/// Well-known single-owner anycast, cloud, CDN, DNS, AI, and messenger CIDR blocks
+/// that commonly omit PTR records. Used when reverse DNS has no PTR record (or while
+/// lookup is still in flight).
+pub fn well_known_ip_domain(ip: IpAddr) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let u = u32::from_be_bytes(o);
+            match o {
+                // Public DNS resolvers
+                [1, 1, 1, 1] | [1, 0, 0, 1] => Some("cloudflare.com"),
+                [8, 8, 8, 8] | [8, 8, 4, 4] => Some("dns.google"),
+                [9, 9, 9, 9] | [149, 112, 112, 112] => Some("quad9.net"),
+                [94, 140, 14 | 15, _] => Some("adguard-dns.com"),
+                [45, 90, 28 | 29, _] => Some("nextdns.io"),
+                [208, 67, 220 | 222, _] => Some("opendns.com"),
+
+                // Apple owns the entire 17.0.0.0/8 block
+                [17, _, _, _] => Some("apple.com"),
+
+                // OpenAI dedicated blocks (check before generic Azure/Akamai)
+                _ if (u & 0xffff_fff0) == 0x1762_8eb0
+                    || (u & 0xffff_fff0) == 0x2854_b4e0
+                    || (u & 0xffff_fff0) == 0x0d42_0b60 =>
+                {
+                    Some("openai.com")
+                }
+
+                // Anthropic: 160.79.104.0/23
+                [160, 79, 104 | 105, _] => Some("anthropic.com"),
+
+                // Notion: 208.103.161.0/24
+                [208, 103, 161, _] => Some("notion.so"),
+
+                // GitHub: 140.82.112.0/20, 185.199.108.0/22, 192.30.252.0/22 + Actions/Git edge /24s
+                _ if (u & 0xffff_f000) == 0x8c52_7000
+                    || (u & 0xffff_fc00) == 0xb9c7_6c00
+                    || (u & 0xffff_fc00) == 0xc01e_fc00 =>
+                {
+                    Some("github.com")
+                }
+                [20, 200, 245, _]
+                | [20, 201, 28, _]
+                | [20, 205, 243, _]
+                | [20, 27, 177, _]
+                | [20, 87, 245, _]
+                | [4, 237, 22, _] => Some("github.com"),
+
+                // Cloudflare anycast: 104.16.0.0/12, 172.64.0.0/13, 162.158.0.0/15,
+                // 108.162.192.0/18, 198.41.128.0/17, 188.114.96.0/20, 190.93.240.0/20, 141.101.64.0/18
+                [104, b, _, _] if (16..=31).contains(&b) => Some("cloudflare.com"),
+                [172, b, _, _] if (64..=71).contains(&b) => Some("cloudflare.com"),
+                [162, 158 | 159, _, _] => Some("cloudflare.com"),
+                [108, 162, c, _] if c >= 192 => Some("cloudflare.com"),
+                [198, 41, c, _] if c >= 128 => Some("cloudflare.com"),
+                [188, 114, c, _] if (96..=111).contains(&c) => Some("cloudflare.com"),
+                [190, 93, c, _] if c >= 240 => Some("cloudflare.com"),
+                [141, 101, c, _] if (64..=127).contains(&c) => Some("cloudflare.com"),
+                [103, 21, c, _] if (244..=247).contains(&c) => Some("cloudflare.com"),
+
+                // Fastly anycast: 151.101.0.0/16, 199.232.0.0/16
+                [151, 101, _, _] | [199, 232, _, _] => Some("fastly.net"),
+
+                // Akamai CDN & Private Relay egress: 172.224.0.0/12, 104.64.0.0/10, 184.24.0.0/13,
+                // 184.50.0.0/15, 184.84.0.0/14, 23.0.0.0/12, 23.32.0.0/11, 23.64.0.0/14, 23.192.0.0/11, 2.16.0.0/13
+                [172, b, _, _] if (224..=239).contains(&b) => Some("akamai.net"),
+                [104, b, _, _] if (64..=127).contains(&b) => Some("akamai.net"),
+                [184, b, _, _] if (24..=31).contains(&b) || (84..=87).contains(&b) => {
+                    Some("akamai.net")
+                }
+                [184, 50 | 51, _, _] | [95, 100 | 101, _, _] | [96, 6 | 7, _, _] => {
+                    Some("akamai.net")
+                }
+                [23, b, _, _] if b <= 15 || (32..=67).contains(&b) || (192..=223).contains(&b) => {
+                    Some("akamai.net")
+                }
+                [2, b, _, _] if (16..=23).contains(&b) => Some("akamai.net"),
+
+                // Google (1e100.net) & Google Cloud (googleusercontent.com)
+                [142, 250 | 251, _, _] | [172, 217 | 253, _, _] | [74, 125, _, _] => {
+                    Some("1e100.net")
+                }
+                [216, 58, c, _] if c >= 192 => Some("1e100.net"),
+                [216, 239, c, _] if (32..=63).contains(&c) => Some("1e100.net"),
+                [64, 233, c, _] if (160..=191).contains(&c) => Some("1e100.net"),
+                [66, 102, c, _] if c <= 15 => Some("1e100.net"),
+                [66, 249, c, _] if (64..=95).contains(&c) => Some("1e100.net"),
+                [72, 14, c, _] if c >= 192 => Some("1e100.net"),
+                [108, 177, c, _] if c <= 127 => Some("1e100.net"),
+                [209, 85, c, _] if c >= 128 => Some("1e100.net"),
+                [34, b, _, _] if (64..=191).contains(&b) => Some("googleusercontent.com"),
+                [35, b, _, _] if (184..=247).contains(&b) => Some("googleusercontent.com"),
+
+                // AWS CloudFront
+                [13, 32 | 33 | 35, _, _]
+                | [54, 192, _, _]
+                | [99, 84 | 86, _, _]
+                | [108, 138 | 139, _, _]
+                | [143, 204, _, _] => Some("cloudfront.net"),
+                [13, b, _, _] if (224..=227).contains(&b) => Some("cloudfront.net"),
+                [108, b, _, _] if (156..=159).contains(&b) => Some("cloudfront.net"),
+                [205, 251, c, _] if c >= 192 => Some("cloudfront.net"),
+
+                // AWS Global Accelerator & EC2
+                [75, 2, _, _] => Some("amazonaws.com"),
+                [99, 83, c, _] if c >= 128 => Some("amazonaws.com"),
+                [15, 197, c, _] | [3, 33, c, _] if c >= 128 => Some("amazonaws.com"),
+                [3, b, _, _] if b <= 143 || (208..=239).contains(&b) => Some("amazonaws.com"),
+                [16, b, _, _] if (16..=31).contains(&b) || (112..=115).contains(&b) => {
+                    Some("amazonaws.com")
+                }
+                [18, b, _, _] if b >= 128 => Some("amazonaws.com"),
+                [34, b, _, _] if b >= 192 => Some("amazonaws.com"),
+                [35, b, _, _] if (152..=183).contains(&b) => Some("amazonaws.com"),
+                [44, b, _, _] if b >= 192 => Some("amazonaws.com"),
+                [52, b, _, _] if b <= 95 || (192..=223).contains(&b) => Some("amazonaws.com"),
+                [54, b, _, _] if b >= 64 => Some("amazonaws.com"),
+                [63, b, _, _] if (176..=183).contains(&b) => Some("amazonaws.com"),
+
+                // Microsoft / Azure
+                [13, b, _, _] if (64..=107).contains(&b) => Some("microsoft.com"),
+                [20, b, _, _] if (36..=128).contains(&b) => Some("microsoft.com"),
+                [40, b, _, _] if (64..=127).contains(&b) => Some("microsoft.com"),
+                [52, b, _, _] if (96..=115).contains(&b) => Some("microsoft.com"),
+
+                // Meta / WhatsApp / Instagram
+                [157, 240, _, _] => Some("fbcdn.net"),
+                [31, 13, c, _] if (24..=31).contains(&c) || (64..=127).contains(&c) => {
+                    Some("fbcdn.net")
+                }
+                [66, 220, c, _] if (144..=159).contains(&c) => Some("fbcdn.net"),
+                [69, 63, c, _] if (176..=191).contains(&c) => Some("fbcdn.net"),
+                [69, 171, c, _] if c >= 224 => Some("fbcdn.net"),
+                [173, 252, c, _] if (64..=127).contains(&c) => Some("fbcdn.net"),
+                [179, 60, c, _] if (192..=195).contains(&c) => Some("fbcdn.net"),
+                [185, 60, c, _] if (216..=219).contains(&c) => Some("fbcdn.net"),
+
+                // Telegram: 149.154.160.0/20, 91.108.{4,8,12,16,20,56}.0/22, 95.161.64.0/20
+                _ if (u & 0xffff_f000) == 0x959a_a000
+                    || (u & 0xffff_fc00) == 0x5b6c_0400
+                    || (u & 0xffff_fc00) == 0x5b6c_0800
+                    || (u & 0xffff_fc00) == 0x5b6c_0c00
+                    || (u & 0xffff_fc00) == 0x5b6c_1000
+                    || (u & 0xffff_fc00) == 0x5b6c_1400
+                    || (u & 0xffff_fc00) == 0x5b6c_3800
+                    || (u & 0xffff_f000) == 0x5fa1_4000 =>
+                {
+                    Some("telegram.org")
+                }
+
+                // Vercel & Fly.io
+                [76, 76, 21, _] => Some("vercel.com"),
+                [66, 241, 124 | 125, _] => Some("fly.io"),
+
+                _ => None,
+            }
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            match (s[0], s[1]) {
+                // Cloudflare
+                (0x2606, 0x4700) | (0x2803, 0xf800) | (0x2405, 0xb500) | (0x2c0f, 0xf248) => {
+                    Some("cloudflare.com")
+                }
+                (0x2a06, b) if (b & 0xfff8) == 0x98c0 => Some("cloudflare.com"),
+                // Google DNS & Google 1e100 / GCP
+                (0x2001, 0x4860) if s[2] == 0x4860 && (s[7] == 0x8888 || s[7] == 0x8844) => {
+                    Some("dns.google")
+                }
+                (0x2001, 0x4860)
+                | (0x2607, 0xf8b0)
+                | (0x2800, 0x03f0)
+                | (0x2a00, 0x1450)
+                | (0x2c0f, 0xfb50) => Some("1e100.net"),
+                (0x2600, b) if (b & 0xfff0) == 0x1900 => Some("googleusercontent.com"),
+                // Apple
+                (0x2620, 0x0149) | (0x2a01, 0xb740) => Some("apple.com"),
+                // Fastly
+                (0x2a04, 0x4e40) => Some("fastly.net"),
+                // Akamai
+                (0x2600, b) if (b & 0xff00) == 0x1400 => Some("akamai.net"),
+                // AWS CloudFront & EC2
+                (0x2600, b) if (b & 0xfff0) == 0x9000 => Some("cloudfront.net"),
+                (0x2600, b) if (b & 0xff00) == 0x1f00 => Some("amazonaws.com"),
+                // Microsoft / Azure
+                (0x2603, b) if (b & 0xff00) == 0x1000 => Some("microsoft.com"),
+                (0x2620, 0x01ec) => Some("microsoft.com"),
+                // Meta
+                (0x2a03, 0x2880) => Some("fbcdn.net"),
+                // Anthropic
+                (0x2607, 0x6bc0) => Some("anthropic.com"),
+                // AdGuard DNS & NextDNS
+                (0x2a10, 0x50c0) => Some("adguard-dns.com"),
+                (0x2a07, 0xa8c0) => Some("nextdns.io"),
+                // Telegram
+                (0x2001, 0x0b28) if s[2] == 0xf23d || s[2] == 0xf23f => Some("telegram.org"),
+                (0x2001, 0x067c) if s[2] == 0x04e8 => Some("telegram.org"),
+                _ => None,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -366,5 +2093,363 @@ mod tests {
         let zero = compute_disk_rates(&(300, 500), &(100, 200), 2.0);
         assert_eq!(zero.read_bytes_per_sec, 0.0);
         assert_eq!(zero.write_bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn parse_nettop_output_parses_processes_ipv4_ipv6_quic_loopback_and_skips_wildcards() {
+        let sample = "\
+,bytes_in,bytes_out,
+apsd.379,3184741,7770640,
+tcp4 192.168.0.173:54105<->17.188.185.134:5223,3184741,7770640,
+mDNSResponder.475,1440033004,410737118,
+udp6 *.5353<->*.*,800464996,183545692,
+udp4 *:5353<->*:*,639568008,227191426,
+sharingd.730,28764,24460,
+quic6 fe80::248a:8aff:fe58:a67a%awdl0.56992<->fe80::48b5:c2ff:fef8:bef6%awdl0.59895,28764,24460,
+Cursor Helper (.51873,12944495,894648,
+tcp4 127.0.0.1:32538<->*:*,,,
+tcp4 192.168.0.173:64674<->185.199.110.133:443,,,
+tcp4 127.0.0.1:54407<->127.0.0.1:54390,271,625,
+tcp4 192.168.0.173:55591<->52.21.130.202:443,12615059,384491,
+tcp4 192.168.0.173:55586<->52.21.130.202:443,92029,60878,
+tcp6 2606:4700::1.51200<->2606:4700:3033::ac43:bd8f.443,8192,1024,
+udp6 [2606:4700::2]:51201<->[2001:4860:4860::8888]:53,512,256,
+";
+
+        let snap = parse_nettop_output(sample);
+        assert_eq!(snap.totals.get(&379), Some(&(3_184_741, 7_770_640)));
+        assert_eq!(snap.totals.get(&475), Some(&(1_440_033_004, 410_737_118)));
+        assert_eq!(snap.totals.get(&730), Some(&(28_764, 24_460)));
+        assert_eq!(snap.totals.get(&51873), Some(&(12_944_495, 894_648)));
+        // IPv6 `.port` (`59895`) must NEVER be misread as a PID!
+        assert!(!snap.totals.contains_key(&59895));
+
+        assert!(
+            !snap.sockets.contains_key(&475),
+            "wildcard *:* and *.* sockets must be ignored"
+        );
+
+        let apsd_socks = &snap.sockets[&379];
+        assert_eq!(apsd_socks.len(), 1);
+        assert_eq!(
+            apsd_socks[0].remote_ip,
+            "17.188.185.134".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(apsd_socks[0].remote_port, 5223);
+        assert_eq!(apsd_socks[0].local_port, 54105);
+
+        let share_socks = &snap.sockets[&730];
+        assert_eq!(share_socks.len(), 1);
+        assert_eq!(share_socks[0].proto, 3); // quic
+        assert_eq!(share_socks[0].scope_iface, "awdl0");
+        assert_eq!(share_socks[0].remote_port, 59895);
+
+        let cur_socks = &snap.sockets[&51873];
+        // 0-byte idle sockets (`*:*` and `185.199.110.133:443,,,`) are skipped;
+        // loopback + 2 distinct local ports to 52.21.130.202 + 2 IPv6 sockets = 5 sockets.
+        assert_eq!(cur_socks.len(), 5);
+    }
+
+    #[test]
+    fn ptr_normalization_and_well_known_domains_clean_noisy_cloud_hosts() {
+        assert_eq!(
+            normalize_ptr_hostname("ec2-52-21-130-202.compute-1.amazonaws.com."),
+            Some("amazonaws.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("ec2-63-181-192-238.eu-central-1.compute.amazonaws.com"),
+            Some("amazonaws.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("s3.us-east-1.amazonaws.com"),
+            Some("s3.amazonaws.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("cdn-185-199-110-133.github.com"),
+            Some("github.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("lb-140-82-114-25-iad.github.com"),
+            Some("github.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("lcmcta-ae-in-f10.1e100.net"),
+            Some("1e100.net".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("1.80.190.35.bc.googleusercontent.com"),
+            Some("googleusercontent.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("dns.google"),
+            Some("dns.google".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("one.one.one.one"),
+            Some("one.one.one.one".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("api.openai.com"),
+            Some("api.openai.com".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("macbook-pro.local"),
+            Some("macbook-pro.local".into())
+        );
+
+        let resolver = DnsResolver::with_entries([
+            (
+                "52.21.130.202".parse().unwrap(),
+                Some("ec2-52-21-130-202.compute-1.amazonaws.com".into()),
+            ),
+            ("198.51.100.42".parse().unwrap(), None),
+        ]);
+        assert_eq!(
+            resolver.resolve_label("52.21.130.202".parse().unwrap(), "", 443),
+            "amazonaws.com"
+        );
+        assert_eq!(
+            resolver.resolve_label("17.188.185.134".parse().unwrap(), "", 5223),
+            "apple.com:5223"
+        );
+        assert_eq!(
+            resolver.resolve_label("104.18.18.125".parse().unwrap(), "", 443),
+            "cloudflare.com"
+        );
+        assert_eq!(
+            resolver.resolve_label("127.0.0.1".parse().unwrap(), "", 11434),
+            "localhost:11434"
+        );
+        assert_eq!(
+            resolver.resolve_label("127.0.0.1".parse().unwrap(), "", 54390),
+            "localhost"
+        );
+        assert_eq!(
+            resolver.resolve_label("fe80::48b5:c2ff:fef8:bef6".parse().unwrap(), "awdl0", 59895),
+            "awdl0 (AirDrop)"
+        );
+        assert_eq!(
+            resolver.resolve_label("198.51.100.42".parse().unwrap(), "", 8443),
+            OTHER_HOSTS_LABEL
+        );
+        assert_eq!(
+            format_endpoint_host(None, "198.51.100.42".parse().unwrap(), 8443),
+            "198.51.100.42:8443"
+        );
+    }
+
+    #[test]
+    fn disallowed_file_tlds_table_is_strictly_sorted() {
+        for pair in DISALLOWED_FILE_TLDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "DISALLOWED_FILE_TLDS out of sorted order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn extract_host_hints_from_args_finds_urls_ssh_and_rejects_scripts_and_mach_services() {
+        let mcp_args = vec![
+            "node".into(),
+            "/Users/me/.npm/mcp-remote/dist/index.js".into(),
+            "https://api.fireflies.ai/mcp".into(),
+        ];
+        assert_eq!(
+            extract_host_hints_from_args("node", &mcp_args),
+            vec!["api.fireflies.ai"]
+        );
+
+        let agent_args = vec![
+            "cursor-agent".into(),
+            "--endpoint=https://api2.cursor.sh:443/v1".into(),
+            "--utility-sub-type=network.mojom.NetworkService".into(),
+            "setup.sh".into(),
+            "Cargo.toml".into(),
+        ];
+        assert_eq!(
+            extract_host_hints_from_args("cursor-agent", &agent_args),
+            vec!["api2.cursor.sh"]
+        );
+
+        let git_args = vec![
+            "git".into(),
+            "fetch".into(),
+            "git@github.com:k06a/macpow.git".into(),
+        ];
+        assert_eq!(
+            extract_host_hints_from_args("git", &git_args),
+            vec!["github.com"]
+        );
+
+        let ssh_args = vec![
+            "ssh".into(),
+            "-p".into(),
+            "22".into(),
+            "prod-hetzner".into(),
+        ];
+        assert_eq!(
+            extract_host_hints_from_args("ssh", &ssh_args),
+            vec!["prod-hetzner"]
+        );
+
+        let npm_args = vec!["node".into(), "@solana/kit/index.mjs".into()];
+        assert!(extract_host_hints_from_args("node", &npm_args).is_empty());
+    }
+
+    #[test]
+    fn etc_hosts_ssh_config_lan_and_asn_resolution_work_without_cross_process_leak() {
+        let hosts = parse_etc_hosts(
+            "\
+127.0.0.1 localhost
+0.0.0.0 ads.tracker.example
+192.168.0.50 nas.home synology
+10.20.30.40 internal-gitlab.corp.dev.
+",
+        );
+        assert_eq!(
+            hosts,
+            vec![
+                ("192.168.0.50".parse().unwrap(), "nas.home".into()),
+                (
+                    "10.20.30.40".parse().unwrap(),
+                    "internal-gitlab.corp.dev".into()
+                ),
+            ]
+        );
+
+        let ssh_entries = parse_ssh_config(
+            "\
+Host *
+  ServerAliveInterval 30
+
+Host prod-box
+  HostName 95.216.10.20
+
+Host staging-api
+  HostName ec2-3-92-129-183.compute-1.amazonaws.com
+",
+        );
+        assert_eq!(
+            ssh_entries,
+            vec![
+                SshConfigEntry {
+                    alias: "prod-box".into(),
+                    hostname: "95.216.10.20".into(),
+                },
+                SshConfigEntry {
+                    alias: "staging-api".into(),
+                    hostname: "ec2-3-92-129-183.compute-1.amazonaws.com".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            ssh_display_label("staging-api", "ec2-3-92-129-183.compute-1.amazonaws.com"),
+            "staging-api"
+        );
+
+        let cf_shared: IpAddr = "104.18.19.125".parse().unwrap();
+        let resolver = DnsResolver::with_entries_and_hints(
+            [],
+            [("95.216.10.20".parse().unwrap(), "prod-box".into())],
+            [(
+                "api.fireflies.ai".into(),
+                "api.fireflies.ai".into(),
+                vec![cf_shared],
+            )],
+        );
+
+        // Process WITH `api.fireflies.ai` in `argv` gets the exact domain:
+        assert_eq!(
+            resolver.resolve_label_for_domains(cf_shared, "", 443, &["api.fireflies.ai".into()]),
+            "api.fireflies.ai"
+        );
+        // Unrelated process on the same shared Cloudflare IP keeps `cloudflare.com`:
+        assert_eq!(
+            resolver.resolve_label_for_domains(cf_shared, "", 443, &[]),
+            "cloudflare.com"
+        );
+
+        // SSH IP hint, LAN fallback, Tailscale fallback, and expanded ASN table:
+        assert_eq!(
+            resolver.resolve_label("95.216.10.20".parse().unwrap(), "", 22),
+            "prod-box:22"
+        );
+        assert_eq!(
+            resolver.resolve_label("192.168.0.169".parse().unwrap(), "", 54321),
+            "192.168.0.169 (LAN)"
+        );
+        assert_eq!(
+            resolver.resolve_label("192.168.0.1".parse().unwrap(), "", 53),
+            "192.168.0.1:53 (LAN)"
+        );
+        assert_eq!(
+            resolver.resolve_label("100.101.102.103".parse().unwrap(), "", 443),
+            "100.101.102.103 (Tailscale/VPN)"
+        );
+        assert_eq!(
+            resolver.resolve_label("fd7a:115c:a1e0::1234".parse().unwrap(), "", 22),
+            "Tailscale:22"
+        );
+        assert_eq!(
+            resolver.resolve_label("172.224.133.75".parse().unwrap(), "", 443),
+            "akamai.net"
+        );
+        assert_eq!(
+            resolver.resolve_label("75.2.76.8".parse().unwrap(), "", 443),
+            "amazonaws.com"
+        );
+        assert_eq!(
+            resolver.resolve_label("94.140.14.247".parse().unwrap(), "", 443),
+            "adguard-dns.com"
+        );
+        assert_eq!(
+            normalize_ptr_hostname("a172-224-133-75.source.akaquill.net"),
+            Some("akamai.net".into())
+        );
+        assert_eq!(
+            normalize_ptr_hostname("ae2c518386054b8a3.awsglobalaccelerator.com"),
+            Some("amazonaws.com".into())
+        );
+    }
+
+    #[test]
+    fn read_pid_open_sockets_detects_live_tcp_and_udp_connections() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_srv_port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", tcp_srv_port)).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let tcp_cli_port = client.local_addr().unwrap().port();
+
+        let udp_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_srv_port = udp_srv.local_addr().unwrap().port();
+        let udp_cli = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_cli.connect(("127.0.0.1", udp_srv_port)).unwrap();
+        let udp_cli_port = udp_cli.local_addr().unwrap().port();
+
+        let own_pid = std::process::id() as i32;
+        let socks = read_pid_open_sockets(own_pid);
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+
+        assert!(
+            socks.iter().any(|s| {
+                s.proto == 1
+                    && s.local_port == tcp_cli_port
+                    && s.remote_ip == lo
+                    && s.remote_port == tcp_srv_port
+            }),
+            "expected connected TCP socket 127.0.0.1:{tcp_cli_port} -> 127.0.0.1:{tcp_srv_port} in {socks:?}"
+        );
+        assert!(
+            socks.iter().any(|s| {
+                s.proto == 2
+                    && s.local_port == udp_cli_port
+                    && s.remote_ip == lo
+                    && s.remote_port == udp_srv_port
+            }),
+            "expected connected UDP socket 127.0.0.1:{udp_cli_port} -> 127.0.0.1:{udp_srv_port} in {socks:?}"
+        );
     }
 }

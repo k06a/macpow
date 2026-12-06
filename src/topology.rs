@@ -68,8 +68,41 @@ impl CpuTopology {
         self.cpus.is_empty()
     }
 
-    fn tier_of(cluster_type: u8) -> Tier {
-        if cluster_type == b'P' {
+    /// Monotonic architectural rank across past and future Apple Silicon core types:
+    /// `L` (Low-power island) < `E` (Efficiency) < `M` (Middle / M5 Pro-Max Performance)
+    /// < `P` (Performance / M5 Pro-Max Super) < `S` (Super) < `U`/`X` (Ultra / Extreme).
+    fn core_type_rank(cluster_type: u8) -> u8 {
+        match cluster_type.to_ascii_uppercase() {
+            b'L' => 0,
+            b'E' => 1,
+            b'M' => 2,
+            b'P' => 3,
+            b'S' => 4,
+            b'U' | b'X' => 5,
+            _ => 2,
+        }
+    }
+
+    fn top_rank(&self) -> Option<u8> {
+        self.cpus
+            .iter()
+            .map(|c| Self::core_type_rank(c.cluster_type))
+            .max()
+    }
+
+    /// Classifies a core-type letter (`b'L'`, `b'E'`, `b'M'`, `b'P'`, `b'S'`, `b'U'`)
+    /// into `Tier::High` (the fastest tier present on this SoC) or `Tier::Low`
+    /// (all tiers below the fastest tier). When the device tree could not be read,
+    /// `P`/`S`/`U`/`X` map to `Tier::High` and `L`/`E`/`M` map to `Tier::Low`.
+    pub fn tier_for_letter(&self, cluster_type: u8) -> Tier {
+        let rank = Self::core_type_rank(cluster_type);
+        if let Some(max_rank) = self.top_rank() {
+            if rank >= max_rank {
+                Tier::High
+            } else {
+                Tier::Low
+            }
+        } else if matches!(cluster_type.to_ascii_uppercase(), b'P' | b'S' | b'U' | b'X') {
             Tier::High
         } else {
             Tier::Low
@@ -80,7 +113,7 @@ impl CpuTopology {
     pub fn high_tier_mask(&self) -> Vec<bool> {
         self.cpus
             .iter()
-            .map(|c| Self::tier_of(c.cluster_type) == Tier::High)
+            .map(|c| self.tier_for_letter(c.cluster_type) == Tier::High)
             .collect()
     }
 
@@ -97,7 +130,7 @@ impl CpuTopology {
         ids.sort_by_key(|(id, _)| *id);
         let (mut low, mut high) = (0usize, 0usize);
         ids.into_iter()
-            .map(|(_, ty)| match Self::tier_of(ty) {
+            .map(|(_, ty)| match self.tier_for_letter(ty) {
                 Tier::Low => {
                     low += 1;
                     (Tier::Low, low - 1)
@@ -110,20 +143,13 @@ impl CpuTopology {
             .collect()
     }
 
-    /// Device-tree type letter of the low tier (`b'E'` or `b'M'`), if any.
-    /// When both exist (three-tier chips) the smaller core type wins.
+    /// Device-tree type letter of the smallest core in the low tier, if any.
     pub fn low_tier_type(&self) -> Option<u8> {
-        let mut types = self
-            .cpus
+        self.cpus
             .iter()
+            .filter(|c| self.tier_for_letter(c.cluster_type) == Tier::Low)
+            .min_by_key(|c| Self::core_type_rank(c.cluster_type))
             .map(|c| c.cluster_type)
-            .filter(|t| *t != b'P');
-        let first = types.next()?;
-        Some(if first == b'E' || types.any(|t| t == b'E') {
-            b'E'
-        } else {
-            first
-        })
     }
 }
 
@@ -375,6 +401,36 @@ mod tests {
         assert!(t.high_tier_mask().is_empty());
         assert!(t.clusters().is_empty());
         assert_eq!(t.low_tier_type(), None);
+        assert_eq!(t.tier_for_letter(b'E'), Tier::Low);
+        assert_eq!(t.tier_for_letter(b'M'), Tier::Low);
+        assert_eq!(t.tier_for_letter(b'P'), Tier::High);
+        assert_eq!(t.tier_for_letter(b'S'), Tier::High);
+    }
+
+    #[test]
+    fn future_super_s_and_low_power_l_tiers_rank_dynamically() {
+        // Future 3-tier layout where explicit `S` ("Super") sits above `P` and `E`:
+        let eps = topo(&[(0, b'E', 4), (1, b'P', 6), (2, b'S', 4)]);
+        assert_eq!(
+            eps.clusters(),
+            vec![(Tier::Low, 0), (Tier::Low, 1), (Tier::High, 0)]
+        );
+        assert_eq!(eps.low_tier_type(), Some(b'E'));
+        assert_eq!(eps.tier_for_letter(b'S'), Tier::High);
+        assert_eq!(eps.tier_for_letter(b'P'), Tier::Low);
+
+        // Future 2-tier `E` + `S` layout (without any `P` cluster):
+        let es = topo(&[(0, b'E', 4), (1, b'S', 6)]);
+        assert_eq!(es.clusters(), vec![(Tier::Low, 0), (Tier::High, 0)]);
+        assert_eq!(es.high_tier_mask().iter().filter(|&&h| h).count(), 6);
+
+        // Low-power media island `L` + `E` + `P`:
+        let lep = topo(&[(0, b'L', 2), (1, b'E', 4), (2, b'P', 6)]);
+        assert_eq!(lep.low_tier_type(), Some(b'L'));
+        assert_eq!(
+            lep.clusters(),
+            vec![(Tier::Low, 0), (Tier::Low, 1), (Tier::High, 0)]
+        );
     }
 
     // These names exist on every Mac, including CI virtual machines.

@@ -76,6 +76,148 @@ fn collect_output(child: &mut Child, deadline: Instant) -> Option<Output> {
     }
 }
 
+/// Sends `SIGTERM` to a positive process ID (`pid > 1`), returning `true` when
+/// the kernel accepted the signal.
+pub fn send_sigterm(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: `libc::kill` takes plain integers (`pid_t` and `SIGTERM`) and has
+    // no memory safety preconditions.
+    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut libc::c_void;
+    fn TISGetInputSourceProperty(
+        input_source: *mut libc::c_void,
+        property_key: *const libc::c_void,
+    ) -> *mut libc::c_void;
+    static kTISPropertyUnicodeKeyLayoutData: *const libc::c_void;
+    fn UCKeyTranslate(
+        key_layout_ptr: *const u8,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
+    fn LMGetKbdType() -> u8;
+}
+
+/// Maps any non-ASCII key character produced by the user's active macOS input
+/// source (Hebrew, Arabic, Ukrainian, Greek, Georgian, Armenian, Thai, etc.)
+/// back to the physical ANSI shortcut key via Carbon `UCKeyTranslate`.
+pub fn tis_lookup_physical_ascii(target: char) -> Option<char> {
+    // SAFETY: `pthread_main_np()` has no preconditions; Carbon's TIS APIs assert
+    // the main dispatch queue (`pthread_main_np() == 1`), which holds on the TUI
+    // thread and returns `None` cleanly on worker test threads.
+    if unsafe { libc::pthread_main_np() } != 1 {
+        return None;
+    }
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<(usize, Vec<(String, char)>)> =
+            const { std::cell::RefCell::new((0, Vec::new())) };
+    }
+    const VK_TO_ASCII: &[(u16, char, char)] = &[
+        (0, 'a', 'a'),
+        (11, 'b', 'b'),
+        (8, 'c', 'c'),
+        (2, 'd', 'd'),
+        (14, 'e', 'e'),
+        (3, 'f', 'f'),
+        (5, 'g', 'g'),
+        (4, 'h', 'h'),
+        (34, 'i', 'i'),
+        (38, 'j', 'j'),
+        (40, 'k', 'k'),
+        (37, 'l', 'l'),
+        (46, 'm', 'm'),
+        (45, 'n', 'n'),
+        (31, 'o', 'o'),
+        (35, 'p', 'p'),
+        (12, 'q', 'q'),
+        (15, 'r', 'r'),
+        (1, 's', 's'),
+        (17, 't', 't'),
+        (32, 'u', 'u'),
+        (9, 'v', 'v'),
+        (13, 'w', 'w'),
+        (7, 'x', 'x'),
+        (16, 'y', 'y'),
+        (6, 'z', 'z'),
+        (44, '/', '?'),
+        (24, '=', '+'),
+        (27, '-', '-'),
+    ];
+    let target_low: String = target.to_lowercase().collect();
+    // SAFETY: `src` is owned via the Create/Copy rule and released before return;
+    // `data` is borrowed from `src` and remains valid for the duration of this block,
+    // and `utf16` provides capacity `utf16.len()` to `UCKeyTranslate`.
+    unsafe {
+        let src = TISCopyCurrentKeyboardLayoutInputSource();
+        if src.is_null() {
+            return None;
+        }
+        let data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
+        let result = if !data.is_null() {
+            let ptr = core_foundation_sys::data::CFDataGetBytePtr(data as _);
+            if !ptr.is_null() {
+                let ptr_addr = ptr as usize;
+                CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    if guard.0 != ptr_addr {
+                        guard.0 = ptr_addr;
+                        guard.1.clear();
+                        let kbd_type = LMGetKbdType() as u32;
+                        for &(vk, unshifted_out, shifted_out) in VK_TO_ASCII {
+                            for (mod_state, mapped) in [(0u32, unshifted_out), (2u32, shifted_out)]
+                            {
+                                let mut dead: u32 = 0;
+                                let mut len: usize = 0;
+                                let mut utf16 = [0u16; 4];
+                                let rc = UCKeyTranslate(
+                                    ptr,
+                                    vk,
+                                    0,
+                                    mod_state,
+                                    kbd_type,
+                                    1,
+                                    &mut dead,
+                                    utf16.len(),
+                                    &mut len,
+                                    utf16.as_mut_ptr(),
+                                );
+                                if rc == 0 && len > 0 {
+                                    let s =
+                                        String::from_utf16_lossy(&utf16[..len.min(utf16.len())]);
+                                    guard.1.push((s.to_lowercase(), mapped));
+                                }
+                            }
+                        }
+                    }
+                    guard
+                        .1
+                        .iter()
+                        .find(|(low, _)| *low == target_low)
+                        .map(|(_, ch)| *ch)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        core_foundation_sys::base::CFRelease(src as _);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

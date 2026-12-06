@@ -134,30 +134,72 @@ fn strip_die_prefix(name: &str) -> (usize, &str) {
 /// Cluster offset per die — keeps cluster IDs unique across dies.
 const CLUSTERS_PER_DIE: usize = 100;
 
-fn parse_cpu_stats_core_key(name: &str) -> Option<CpuCoreKey> {
-    let (kind, suffix) = if let Some(rest) = name.strip_prefix("ECPU") {
-        (CpuKind::Efficiency, rest)
-    } else if let Some(rest) = name.strip_prefix("MCPU") {
-        (CpuKind::Efficiency, rest)
-    } else {
-        (CpuKind::Performance, name.strip_prefix("PCPU")?)
-    };
+/// Known and forward-compatible Apple Silicon core-tier prefix letters:
+/// `L` (low-power island), `E` (efficiency), `M` (middle / M5 Pro-Max performance),
+/// `P` (performance / M5 Pro-Max super), `S` (explicit super), `U`/`X` (ultra/extreme).
+const CORE_TYPE_LETTERS: &[u8] = b"LEMPSUX";
 
-    // Digit-suffix format: ECPU0, PCPU10 (single-die M1/M2/M3/M4)
+fn kind_for_core_letter(letter: u8, topology: &CpuTopology) -> Option<CpuKind> {
+    let up = letter.to_ascii_uppercase();
+    if !CORE_TYPE_LETTERS.contains(&up) {
+        return None;
+    }
+    Some(match topology.tier_for_letter(up) {
+        Tier::High => CpuKind::Performance,
+        Tier::Low => CpuKind::Efficiency,
+    })
+}
+
+#[cfg(test)]
+fn parse_cpu_stats_core_key(name: &str) -> Option<CpuCoreKey> {
+    parse_cpu_stats_core_key_with_topo(name, &CpuTopology::default())
+}
+
+fn parse_cpu_stats_core_key_with_topo(name: &str, topology: &CpuTopology) -> Option<CpuCoreKey> {
+    let first = *name.as_bytes().first()?;
+    let kind = kind_for_core_letter(first, topology)?;
+    let after_letter = &name[1..];
+    let suffix = after_letter.strip_prefix("CPU")?;
+
+    // 1. `_CPU` suffix format: `ECPU_CPU0`, `PCPU1_CPU3`, `MCPU0_CPU5`, `SCPU0_CPU2`
+    //    (used on multi-die Ultra chips after `DIE_N_` is stripped, and future chips).
+    if let Some(core) = suffix.strip_prefix("_CPU") {
+        return Some(CpuCoreKey {
+            kind,
+            cluster: 0,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+    if let Some((cluster, core)) = suffix.split_once("_CPU") {
+        return Some(CpuCoreKey {
+            kind,
+            cluster: parse_usize_ascii(cluster)?,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+
+    // 2. `cluster_core` underscore format: `MCPU0_0`, `SCPU1_3`.
+    if let Some((cluster, core)) = suffix.split_once('_') {
+        return Some(CpuCoreKey {
+            kind,
+            cluster: parse_usize_ascii(cluster)?,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+
+    // 3. Digit-suffix format: `ECPU0`, `MCPU15`, `PCPU140` (single-die M1–M5).
     if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
         let trimmed = if suffix.len() >= 3 && suffix.ends_with('0') {
             &suffix[..suffix.len() - 1]
         } else {
             suffix
         };
-
         let (cluster, core) = if trimmed.len() == 1 {
             (0, parse_usize_ascii(trimmed)?)
         } else {
             let (cluster, core) = trimmed.split_at(trimmed.len() - 1);
             (parse_usize_ascii(cluster)?, parse_usize_ascii(core)?)
         };
-
         return Some(CpuCoreKey {
             kind,
             cluster,
@@ -165,77 +207,86 @@ fn parse_cpu_stats_core_key(name: &str) -> Option<CpuCoreKey> {
         });
     }
 
-    // _CPU suffix format: ECPU_CPU0, PCPU1_CPU3 (multi-die Ultra after DIE_N_ stripped)
-    parse_acc_core_key(name, "ECPU", CpuKind::Efficiency)
-        .or_else(|| parse_acc_core_key(name, "PCPU", CpuKind::Performance))
+    None
 }
 
-fn parse_acc_core_key(name: &str, prefix: &str, kind: CpuKind) -> Option<CpuCoreKey> {
-    let rest = name.strip_prefix(prefix)?;
-    let (cluster, core) = if let Some(core) = rest.strip_prefix("_CPU") {
-        (0, parse_usize_ascii(core)?)
-    } else {
-        let (cluster, core) = rest.split_once("_CPU")?;
-        (parse_usize_ascii(cluster)?, parse_usize_ascii(core)?)
-    };
-
-    Some(CpuCoreKey {
-        kind,
-        cluster,
-        core,
-    })
-}
-
-fn parse_acc_cluster_total(name: &str, prefix: &str) -> Option<usize> {
-    let rest = name.strip_prefix(prefix)?;
-    if rest == "_CPU" {
-        Some(0)
-    } else {
-        parse_usize_ascii(rest.strip_suffix("_CPU")?)
-    }
-}
-
-fn parse_legacy_ecpu_core_key(name: &str) -> Option<CpuCoreKey> {
-    let rest = name.strip_prefix("MCPU")?;
-    let (cluster, core) = rest.split_once('_')?;
-    Some(CpuCoreKey {
-        kind: CpuKind::Efficiency,
-        cluster: parse_usize_ascii(cluster)?,
-        core: parse_usize_ascii(core)?,
-    })
-}
-
-fn parse_legacy_ecpu_cluster_total(name: &str) -> Option<usize> {
-    let rest = name.strip_prefix("MCPU")?;
-    (!rest.contains('_'))
-        .then(|| parse_usize_ascii(rest))
-        .flatten()
-}
-
+#[cfg(test)]
 fn parse_energy_core_key(name: &str) -> Option<CpuCoreKey> {
-    parse_legacy_ecpu_core_key(name)
-        .or_else(|| parse_acc_core_key(name, "EACC", CpuKind::Efficiency))
-        .or_else(|| parse_acc_core_key(name, "PACC", CpuKind::Performance))
-        .or_else(|| {
-            let core = parse_usize_ascii(name.strip_prefix("PACC_")?)?;
-            Some(CpuCoreKey {
-                kind: CpuKind::Performance,
-                cluster: 0,
-                core,
-            })
-        })
+    parse_energy_core_key_with_topo(name, &CpuTopology::default())
 }
 
+fn parse_energy_core_key_with_topo(name: &str, topology: &CpuTopology) -> Option<CpuCoreKey> {
+    let first = *name.as_bytes().first()?;
+    let kind = kind_for_core_letter(first, topology)?;
+    let rest = &name[1..];
+
+    // `{L,E,M,P,S,U,X}CPU{cluster}_{core}` (e.g. `MCPU0_0`, `SCPU0_1`)
+    if let Some(after_cpu) = rest.strip_prefix("CPU") {
+        let (cluster, core) = after_cpu.split_once('_')?;
+        return Some(CpuCoreKey {
+            kind,
+            cluster: parse_usize_ascii(cluster)?,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+
+    // `{L,E,M,P,S,U,X}ACC...` (`EACC_CPU0`, `MACC0_CPU5`, `PACC1_CPU4`, `PACC_0`, `SACC_2`)
+    let after_acc = rest.strip_prefix("ACC")?;
+    if let Some(core) = after_acc.strip_prefix("_CPU") {
+        return Some(CpuCoreKey {
+            kind,
+            cluster: 0,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+    if let Some((cluster, core)) = after_acc.split_once("_CPU") {
+        return Some(CpuCoreKey {
+            kind,
+            cluster: parse_usize_ascii(cluster)?,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+    if let Some(core) = after_acc.strip_prefix('_') {
+        return Some(CpuCoreKey {
+            kind,
+            cluster: 0,
+            core: parse_usize_ascii(core)?,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
 fn parse_energy_cluster_total(name: &str) -> Option<(CpuKind, usize)> {
-    parse_legacy_ecpu_cluster_total(name)
-        .map(|cluster| (CpuKind::Efficiency, cluster))
-        .or_else(|| {
-            parse_acc_cluster_total(name, "EACC").map(|cluster| (CpuKind::Efficiency, cluster))
-        })
-        .or_else(|| {
-            parse_acc_cluster_total(name, "PACC").map(|cluster| (CpuKind::Performance, cluster))
-        })
-        .or_else(|| (name == "PCPU").then_some((CpuKind::Performance, 0)))
+    parse_energy_cluster_total_with_topo(name, &CpuTopology::default())
+}
+
+fn parse_energy_cluster_total_with_topo(
+    name: &str,
+    topology: &CpuTopology,
+) -> Option<(CpuKind, usize)> {
+    let first = *name.as_bytes().first()?;
+    let kind = kind_for_core_letter(first, topology)?;
+    let rest = &name[1..];
+
+    // `{L,E,M,P,S,U,X}CPU` or `{L,E,M,P,S,U,X}CPU{cluster}` (`PCPU`, `MCPU0`, `SCPU`)
+    if let Some(after_cpu) = rest.strip_prefix("CPU") {
+        if after_cpu.is_empty() {
+            return Some((kind, 0));
+        }
+        if !after_cpu.contains('_') {
+            return Some((kind, parse_usize_ascii(after_cpu)?));
+        }
+        return None;
+    }
+
+    // `{L,E,M,P,S,U,X}ACC_CPU` or `{L,E,M,P,S,U,X}ACC{cluster}_CPU` (`EACC_CPU`, `MACC0_CPU`, `PACC1_CPU`)
+    let after_acc = rest.strip_prefix("ACC")?;
+    if after_acc == "_CPU" {
+        Some((kind, 0))
+    } else {
+        Some((kind, parse_usize_ascii(after_acc.strip_suffix("_CPU")?)?))
+    }
 }
 
 fn default_core_name(key: CpuCoreKey, multi_cluster: bool) -> String {
@@ -332,7 +383,7 @@ fn core_voltages(raw: &[(String, Vec<(u32, u32)>)], sram_key: &str) -> Vec<u32> 
     let Some((_, sram)) = raw.iter().find(|(k, _)| k == sram_key) else {
         return Vec::new();
     };
-    let plausible = |mv: u32| (300..=1600).contains(&mv);
+    let plausible = |mv: u32| (200..=1900).contains(&mv);
     let pick = |table: &[(u32, u32)]| -> Option<Vec<u32>> {
         (table.len() == sram.len()).then(|| {
             sram.iter()
@@ -472,7 +523,7 @@ fn select_dvfs_tables(raw: &[(String, Vec<(u32, u32)>)], sgx_gpu: Option<Vec<u32
         .iter()
         .filter(|(_, v)| {
             let max = v.last().copied().unwrap_or(0);
-            (300..=5000).contains(&max) && v.len() >= 3
+            (200..=6000).contains(&max) && v.len() >= 3
         })
         .max_by_key(|(_, v)| v.len())
     {
@@ -484,7 +535,7 @@ fn select_dvfs_tables(raw: &[(String, Vec<(u32, u32)>)], sgx_gpu: Option<Vec<u32
             .iter()
             .filter(|(_, v)| {
                 let max = v.last().copied().unwrap_or(0);
-                (300..=5000).contains(&max) && v.len() >= 3
+                (200..=6000).contains(&max) && v.len() >= 3
             })
             .max_by_key(|(_, v)| v.len())
         {
@@ -729,15 +780,17 @@ struct PmpPower {
 }
 
 /// Parse a PMP "Energy" histogram channel name into its CPU cluster:
-/// `PACC`, `PACC0`, `MACC1`, `EACC0`, each optionally followed by " SRAM".
-/// GPU channels (`AGX…`) and anything else return `None`.
+/// `PACC`, `PACC0`, `MACC1`, `EACC0`, `SACC0`, `UACC`, `LACC`, each optionally
+/// followed by " SRAM". GPU channels (`AGX…`) and anything else return `None`.
+#[cfg(test)]
 fn parse_pmp_cluster(name: &str) -> Option<ClusterKey> {
+    parse_pmp_cluster_with_topo(name, &CpuTopology::default())
+}
+
+fn parse_pmp_cluster_with_topo(name: &str, topology: &CpuTopology) -> Option<ClusterKey> {
     let base = name.strip_suffix(" SRAM").unwrap_or(name);
-    let kind = match base.chars().next()? {
-        'P' => CpuKind::Performance,
-        'E' | 'M' => CpuKind::Efficiency,
-        _ => return None,
-    };
+    let first = *base.as_bytes().first()?;
+    let kind = kind_for_core_letter(first, topology)?;
     let rest = base[1..].strip_prefix("ACC")?;
     let cluster = if rest.is_empty() {
         0
@@ -855,8 +908,10 @@ impl SocEstimator {
         // "Performance" core measured ≈ 0.55 of a "Super" core at equal V²·f;
         // efficiency cores are several times smaller still.
         let low_tier_cap = match topology.low_tier_type() {
+            Some(b'P') => 0.70,
             Some(b'M') => 0.55,
-            _ => 0.2,
+            Some(b'L') => 0.12,
+            _ => 0.20,
         };
         Self {
             clpc_clusters,
@@ -1636,9 +1691,11 @@ impl IOReportSampler {
                 if val <= 0 {
                     continue;
                 }
-                if let Some(key) = parse_energy_core_key(base) {
+                if let Some(key) = parse_energy_core_key_with_topo(base, &self.topology) {
                     *cores.entry((key.kind, key.cluster + offset)).or_default() += val;
-                } else if let Some((kind, cluster)) = parse_energy_cluster_total(base) {
+                } else if let Some((kind, cluster)) =
+                    parse_energy_cluster_total_with_topo(base, &self.topology)
+                {
                     *totals.entry((kind, cluster + offset)).or_default() += val;
                 }
             }
@@ -1724,10 +1781,11 @@ impl IOReportSampler {
                     let state_count = IOReportStateGetCount(ch);
                     let (die, base_name) = strip_die_prefix(&name);
                     let die_offset = die * CLUSTERS_PER_DIE;
-                    let stats_key = parse_cpu_stats_core_key(base_name).map(|mut k| {
-                        k.cluster += die_offset;
-                        k
-                    });
+                    let stats_key = parse_cpu_stats_core_key_with_topo(base_name, &self.topology)
+                        .map(|mut k| {
+                            k.cluster += die_offset;
+                            k
+                        });
                     if let Some(key) = stats_key {
                         if seen_stats_keys.insert(key) {
                             match key.kind {
@@ -1873,7 +1931,8 @@ impl IOReportSampler {
                 }
 
                 if let Some(die) = parse_pmp_group(&group) {
-                    let Some((kind, cluster)) = parse_pmp_cluster(&name) else {
+                    let Some((kind, cluster)) = parse_pmp_cluster_with_topo(&name, &self.topology)
+                    else {
                         continue;
                     };
                     let bins: Vec<(f32, i64)> = (0..IOReportStateGetCount(ch))
@@ -1907,20 +1966,20 @@ impl IOReportSampler {
                 let (die, base_name) = strip_die_prefix(&name);
                 let die_offset = die * CLUSTERS_PER_DIE;
 
-                // Block power channels use bare names on single-die chips (e.g. "ISP")
-                // but gain per-die suffixes on multi-die chips (e.g. "ISP0_0").
-                // Using starts_with() handles both and any future suffix convention.
-                match name.as_str() {
+                // Match `base_name` (after stripping any `DIE_N_` prefix) so both
+                // single-die ("ANE", "GPU Energy") and multi-die Ultra/Extreme
+                // ("DIE_0_ANE", "DIE_1_GPU Energy", "ISP0_0") channels accumulate cleanly.
+                match base_name {
                     n if n.ends_with("CPU Energy") => {
                         soc.cpu_w += watts;
                         raw.em_cpu_advanced |= val != 0;
                     }
-                    "GPU Energy" => {
+                    n if n.ends_with("GPU Energy") => {
                         soc.gpu_w += watts;
                     }
                     n if n.starts_with("ANE") => {
                         soc.ane_w += watts;
-                        soc.ane_parts.push((n.to_string(), watts));
+                        soc.ane_parts.push((name.clone(), watts));
                     }
                     n if n.starts_with("DRAM") => {
                         soc.dram_w += watts;
@@ -1951,7 +2010,9 @@ impl IOReportSampler {
                         soc.fabric_w += watts;
                     }
                     _ => {
-                        if let Some(mut key) = parse_energy_core_key(base_name) {
+                        if let Some(mut key) =
+                            parse_energy_core_key_with_topo(base_name, &self.topology)
+                        {
                             key.cluster += die_offset;
                             raw.em_cpu_advanced |= val != 0;
                             match key.kind {
@@ -1962,7 +2023,8 @@ impl IOReportSampler {
                                     pcpu_power.insert(key, (name.clone(), watts));
                                 }
                             }
-                        } else if let Some((kind, cluster)) = parse_energy_cluster_total(base_name)
+                        } else if let Some((kind, cluster)) =
+                            parse_energy_cluster_total_with_topo(base_name, &self.topology)
                         {
                             let cluster = cluster + die_offset;
                             raw.em_cpu_advanced |= val != 0;
@@ -2218,6 +2280,93 @@ mod tests {
                 cluster: 1,
                 core: 4,
             })
+        );
+    }
+
+    #[test]
+    fn parses_m5_ultra_and_future_super_ultra_low_island_core_channels() {
+        use crate::topology::TopoCpu;
+
+        // 1. Multi-die M5 Ultra (`DIE_1_` stripped -> `MCPU0_CPU5`, `MACC1_CPU3`, `MACC1_CPU`):
+        let (_, m_stats) = strip_die_prefix("DIE_1_MCPU0_CPU5");
+        assert_eq!(
+            parse_cpu_stats_core_key(m_stats),
+            Some(CpuCoreKey {
+                kind: CpuKind::Efficiency,
+                cluster: 0,
+                core: 5,
+            })
+        );
+        let (_, m_nrg) = strip_die_prefix("DIE_1_MACC1_CPU3");
+        assert_eq!(
+            parse_energy_core_key(m_nrg),
+            Some(CpuCoreKey {
+                kind: CpuKind::Efficiency,
+                cluster: 1,
+                core: 3,
+            })
+        );
+        assert_eq!(
+            parse_energy_cluster_total("MACC1_CPU"),
+            Some((CpuKind::Efficiency, 1))
+        );
+
+        // 2. Future 3-tier SoC (`E` + `P` + `S` Super): `S` becomes `Performance` (High),
+        //    while `P` and `E` fold cleanly into `Efficiency` (Low)!
+        let future_topo = CpuTopology {
+            cpus: vec![
+                TopoCpu {
+                    logical_cpu: 0,
+                    cluster: 0,
+                    cluster_type: b'E',
+                },
+                TopoCpu {
+                    logical_cpu: 1,
+                    cluster: 1,
+                    cluster_type: b'P',
+                },
+                TopoCpu {
+                    logical_cpu: 2,
+                    cluster: 2,
+                    cluster_type: b'S',
+                },
+            ],
+        };
+        assert_eq!(
+            parse_cpu_stats_core_key_with_topo("SCPU0_CPU2", &future_topo),
+            Some(CpuCoreKey {
+                kind: CpuKind::Performance,
+                cluster: 0,
+                core: 2,
+            })
+        );
+        assert_eq!(
+            parse_cpu_stats_core_key_with_topo("PCPU0_CPU1", &future_topo),
+            Some(CpuCoreKey {
+                kind: CpuKind::Efficiency,
+                cluster: 0,
+                core: 1,
+            })
+        );
+        assert_eq!(
+            parse_energy_core_key_with_topo("SACC_3", &future_topo),
+            Some(CpuCoreKey {
+                kind: CpuKind::Performance,
+                cluster: 0,
+                core: 3,
+            })
+        );
+        assert_eq!(
+            parse_pmp_cluster_with_topo("SACC0 SRAM", &future_topo),
+            Some((CpuKind::Performance, 0))
+        );
+        assert_eq!(
+            parse_pmp_cluster_with_topo("PACC0", &future_topo),
+            Some((CpuKind::Efficiency, 0))
+        );
+        assert_eq!(
+            parse_pmp_cluster_with_topo("LACC0", &future_topo),
+            Some((CpuKind::Efficiency, 0))
         );
     }
 

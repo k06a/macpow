@@ -1,10 +1,10 @@
+use crate::types::ThermalPressure;
 use crate::ui::format::*;
 use crate::ui::state::{ProcessSlice, SessionState, SoftwareMode};
-use crate::ui::tree::TreeRow;
-use macpow::types::ThermalPressure;
+use crate::ui::tree::{SectionKind, TreeRow};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
@@ -14,6 +14,8 @@ pub struct TreeViewport {
     pub scroll: usize,
     pub vis_h: usize,
     pub tree_x: u16,
+    pub sticky_top_row: Option<usize>,
+    pub sw_tab_hits: Vec<(u16, u16, u16, SoftwareMode)>,
 }
 
 pub struct HeaderBadges<'a> {
@@ -121,26 +123,135 @@ fn draw_bordered_box(
     Rect::new(left + 1, top + 1, area.width - 2, area.height - 2)
 }
 
-pub fn scroll_offset(cursor: usize, vis_h: usize, total: usize) -> usize {
-    if cursor < vis_h / 3 {
-        0
-    } else if cursor > total.saturating_sub(vis_h * 2 / 3) {
-        total.saturating_sub(vis_h)
-    } else {
-        cursor.saturating_sub(vis_h / 3)
+const MATCH_HL_STYLE: Style = Style::new()
+    .fg(Color::Black)
+    .bg(Color::Rgb(255, 210, 60))
+    .add_modifier(Modifier::BOLD);
+
+fn draw_highlighted_str(
+    buf: &mut Buffer,
+    mut x: u16,
+    y: u16,
+    text: &str,
+    base_style: Style,
+    needle_lower: &str,
+) {
+    if needle_lower.is_empty() {
+        buf.set_string(x, y, text, base_style);
+        return;
+    }
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    if needle_chars.is_empty() {
+        buf.set_string(x, y, text, base_style);
+        return;
+    }
+    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
+    let nlen = needle_chars.len();
+    if text_chars.len() < nlen {
+        buf.set_string(x, y, text, base_style);
+        return;
+    }
+
+    let mut byte_cursor = 0usize;
+    let mut i = 0usize;
+    while i + nlen <= text_chars.len() {
+        let matched = (0..nlen).all(|k| {
+            let mut lc = text_chars[i + k].1.to_lowercase();
+            lc.next() == Some(needle_chars[k]) && lc.next().is_none()
+        });
+        if matched {
+            let match_start = text_chars[i].0;
+            let match_end = if i + nlen < text_chars.len() {
+                text_chars[i + nlen].0
+            } else {
+                text.len()
+            };
+            if match_start > byte_cursor {
+                let pre = &text[byte_cursor..match_start];
+                buf.set_string(x, y, pre, base_style);
+                x += pre.width() as u16;
+            }
+            let hit = &text[match_start..match_end];
+            buf.set_string(x, y, hit, MATCH_HL_STYLE);
+            x += hit.width() as u16;
+            byte_cursor = match_end;
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    if byte_cursor < text.len() {
+        buf.set_string(x, y, &text[byte_cursor..], base_style);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tree_buf(
-    f: &mut Frame,
-    area: Rect,
-    rows: &[TreeRow],
+const WINDOW_BADGE_STYLE: Style = Style::new().fg(Color::Rgb(110, 195, 255));
+
+/// Clamps `prev_scroll` so `cursor` remains visible without forced re-centering jumps:
+/// - When `preserve_scroll` is `true` (mouse clicks on visible rows, idle redraws, wheel):
+///   `prev_scroll` is kept untouched whenever `cursor` already lies inside `[prev_scroll, prev_scroll + vis_h)`.
+/// - When `preserve_scroll` is `false` (keyboard cursor navigation):
+///   gently nudges scroll only when `cursor` enters the 2-row top/bottom edge margin.
+pub fn clamp_scroll(
+    prev_scroll: usize,
     cursor: usize,
-    collapsed: &HashSet<&'static str>,
-    session: &SessionState,
-    badges: &HeaderBadges<'_>,
-) -> TreeViewport {
+    vis_h: usize,
+    rows: &[TreeRow],
+    preserve_scroll: bool,
+) -> usize {
+    let total = rows.len();
+    if vis_h == 0 || total <= vis_h {
+        return 0;
+    }
+    let max_scroll = total - vis_h;
+    let mut scroll = prev_scroll.min(max_scroll);
+    let margin = if preserve_scroll {
+        0
+    } else {
+        2.min((vis_h - 1) / 2)
+    };
+    if cursor + margin >= scroll + vis_h {
+        scroll = (cursor + margin + 1).saturating_sub(vis_h);
+    }
+    // When `scroll > 0` and `rows[scroll]` is NOT itself a section header, `vi = 0`
+    // is occupied by the single active sticky section header (`rows[..scroll]`), so
+    // `rows[scroll]` would be covered unless `cursor >= scroll + 1` (or `cursor` IS
+    // that sticky header itself).
+    let sticky_hdr = if scroll > 0 && rows.get(scroll).is_some_and(|r| r.section.is_none()) {
+        rows[..scroll].iter().rposition(|r| r.section.is_some())
+    } else {
+        None
+    };
+    if Some(cursor) != sticky_hdr {
+        let top_pad = usize::from(sticky_hdr.is_some());
+        if cursor < scroll + top_pad + margin {
+            scroll = cursor.saturating_sub(top_pad + margin);
+            if scroll == 1 && rows.first().is_some_and(|r| r.section.is_some()) {
+                scroll = 0;
+            }
+        }
+    }
+    scroll.min(max_scroll)
+}
+
+pub struct TreeRenderView<'a> {
+    pub rows: &'a [TreeRow],
+    pub cursor: usize,
+    pub prev_scroll: usize,
+    pub preserve_scroll: bool,
+    pub collapsed: &'a HashSet<&'static str>,
+    pub session: &'a SessionState,
+    pub badges: &'a HeaderBadges<'a>,
+}
+
+pub fn draw_tree_buf(f: &mut Frame, area: Rect, view: &TreeRenderView<'_>) -> TreeViewport {
+    let rows = view.rows;
+    let cursor = view.cursor;
+    let prev_scroll = view.prev_scroll;
+    let preserve_scroll = view.preserve_scroll;
+    let collapsed = view.collapsed;
+    let session = view.session;
+    let badges = view.badges;
     let elapsed = fmt_elapsed(session.started_at.elapsed());
     let mut tags = String::new();
     if badges.paused {
@@ -156,7 +267,7 @@ pub fn draw_tree_buf(
         tags.push_str(&format!(" · [{tp}]"));
     }
     let title = format!(
-        " Power Tree ({}/{}) · {}{} ",
+        " macpow ({}/{}) · {}{} ",
         cursor + 1,
         rows.len(),
         elapsed,
@@ -175,58 +286,159 @@ pub fn draw_tree_buf(
 
     let pin_w: u16 = 2;
     let tree_x = inner.x + pin_w;
-    if inner.width < 20 || inner.height < 3 {
+    if inner.width < 24 || inner.height < 2 {
         return TreeViewport {
-            data_y: inner.y + 1,
+            data_y: inner.y,
             scroll: 0,
             vis_h: 0,
             tree_x,
+            sticky_top_row: None,
+            sw_tab_hits: Vec::new(),
         };
     }
-    let hdr_y = inner.y;
     let right = inner.right();
-    let spark_gap: u16 = if inner.width > 96 { 1 } else { 0 };
-    let spark_w = if inner.width > 96 {
-        (inner.width - 96 - 1).min(60)
+    const MIN_TABLE_W: u16 = 95;
+    let spark_gap: u16 = if inner.width > MIN_TABLE_W { 1 } else { 0 };
+    let spark_w = if inner.width > MIN_TABLE_W {
+        (inner.width - MIN_TABLE_W - 1).min(60)
     } else {
         0
     };
-    let tot_x = right
-        .saturating_sub(COL_TOT)
-        .saturating_sub(spark_w)
-        .saturating_sub(spark_gap);
-    let cur_x = tot_x.saturating_sub(COL_CUR);
-    let mem_x = cur_x.saturating_sub(COL_MEM);
-    let tmp_x = mem_x.saturating_sub(COL_TEMP);
-    let frq_x = tmp_x.saturating_sub(COL_FREQ);
     let spark_x = right.saturating_sub(spark_w);
+    let pct_x = right
+        .saturating_sub(spark_w)
+        .saturating_sub(spark_gap)
+        .saturating_sub(COL_PCT);
+    let tot_x = pct_x.saturating_sub(1).saturating_sub(COL_TOT);
+    let cur_x = tot_x.saturating_sub(COL_CUR);
+    let tmp_x = cur_x.saturating_sub(COL_TEMP);
+    let frq_x = tmp_x.saturating_sub(COL_FREQ);
 
-    buf.set_string(inner.x + 2, hdr_y, "Component", BOLD);
-    right_str(buf, frq_x, hdr_y, COL_FREQ, "Freq", BOLD);
-    right_str(buf, tmp_x, hdr_y, COL_TEMP, "Temp", BOLD);
-    right_str(buf, mem_x, hdr_y, COL_MEM, "Mem", BOLD);
-    right_str(buf, cur_x, hdr_y, COL_CUR, "Power", BOLD);
-    right_str(buf, tot_x, hdr_y, COL_TOT, "Cumulative", BOLD);
-    if spark_w > 0 {
-        right_str(buf, spark_x, hdr_y, spark_w, "History", BOLD);
-    }
+    let data_y = inner.y;
+    let vis_h = inner.height as usize;
+    let scroll = clamp_scroll(prev_scroll, cursor, vis_h, rows, preserve_scroll);
+    let sticky_top_row = if scroll > 0 && rows.get(scroll).is_some_and(|r| r.section.is_none()) {
+        rows[..scroll].iter().rposition(|r| r.section.is_some())
+    } else {
+        None
+    };
+    let mut sw_tab_hits: Vec<(u16, u16, u16, SoftwareMode)> = Vec::new();
+    let rule_style = Style::default().fg(Color::Rgb(60, 64, 74));
+    let filter_needle = badges.filter.trim().to_lowercase();
+    let mut in_software_section = rows[..scroll.min(rows.len())]
+        .iter()
+        .rev()
+        .find_map(|r| r.section)
+        .is_some_and(|s| matches!(s, SectionKind::Software(_)));
 
-    let data_y = hdr_y + 1;
-    let vis_h = inner.height.saturating_sub(1) as usize;
-    let total = rows.len();
-    let scroll = scroll_offset(cursor, vis_h, total);
-
-    for (vi, row) in rows.iter().skip(scroll).take(vis_h).enumerate() {
+    for vi in 0..vis_h.min(rows.len().saturating_sub(scroll)) {
         let y = data_y + vi as u16;
-        let abs_idx = scroll + vi;
+        let abs_idx = if vi == 0 {
+            sticky_top_row.unwrap_or(scroll)
+        } else {
+            scroll + vi
+        };
+        let row = &rows[abs_idx];
+
+        if let Some(sec) = row.section {
+            in_software_section = matches!(sec, SectionKind::Software(_));
+            let is_selected = abs_idx == cursor;
+            fill_char(buf, inner.x, right, y, '─', rule_style);
+            let hdr_col = |buf: &mut Buffer, x: u16, w: u16, txt: &str| {
+                right_str(buf, x, y, w, txt, BOLD);
+                if x + w < right {
+                    buf.set_string(x + w, y, " ", rule_style);
+                }
+            };
+            match sec {
+                SectionKind::Supply => {
+                    buf.set_string(tree_x, y, " Power Supply ", BOLD);
+                    hdr_col(buf, tmp_x, COL_TEMP, " Temp");
+                    hdr_col(buf, cur_x, COL_CUR, " Power");
+                    hdr_col(buf, tot_x, COL_TOT, " Energy");
+                }
+                SectionKind::Hardware => {
+                    buf.set_string(tree_x, y, " Hardware ", BOLD);
+                    hdr_col(buf, frq_x, COL_FREQ, " Freq");
+                    hdr_col(buf, tmp_x, COL_TEMP, " Temp");
+                    hdr_col(buf, cur_x, COL_CUR, " Power");
+                    hdr_col(buf, tot_x, COL_TOT, " Energy");
+                }
+                SectionKind::Software(active) => {
+                    let hdr_st = if is_selected {
+                        BOLD.fg(Color::Cyan)
+                    } else {
+                        BOLD
+                    };
+                    let hdr_lbl = " Software [";
+                    buf.set_string(tree_x, y, hdr_lbl, hdr_st);
+                    let mut tx = tree_x + hdr_lbl.width() as u16;
+                    let tabs_max_x = cur_x.saturating_sub(1);
+                    let compact = tabs_max_x.saturating_sub(tree_x) < 57;
+                    for (ti, &mode) in SoftwareMode::ALL.iter().enumerate() {
+                        if ti > 0 && tx + 1 < tabs_max_x {
+                            buf.set_string(tx, y, "|", DIM);
+                            tx += 1;
+                        }
+                        let is_active = mode == active;
+                        let lbl = if compact {
+                            mode.compact_tab_label()
+                        } else {
+                            mode.tab_label()
+                        };
+                        let tab_txt = format!(" {lbl} ");
+                        let tw = tab_txt.width() as u16;
+                        if tx + tw + 2 > tabs_max_x {
+                            break;
+                        }
+                        let st = if is_active {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else if is_selected {
+                            Style::default().fg(Color::White)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        };
+                        buf.set_string(tx, y, &tab_txt, st);
+                        sw_tab_hits.push((y, tx, tx + tw, mode));
+                        tx += tw;
+                    }
+                    if tx + 2 <= tabs_max_x {
+                        buf.set_string(tx, y, "] ", hdr_st);
+                    }
+                    let (c1, c2) = active.column_headers();
+                    hdr_col(buf, cur_x, COL_CUR, &format!(" {c1}"));
+                    hdr_col(buf, tot_x, COL_TOT, &format!(" {c2}"));
+                }
+            }
+            hdr_col(buf, pct_x, COL_PCT, " %");
+            if spark_w >= 8 {
+                right_str(buf, spark_x, y, spark_w, " History", BOLD);
+            }
+            if is_selected {
+                for cx in inner.x..right {
+                    if let Some(cell) = buf.cell_mut(Position::new(cx, y)) {
+                        if cell.bg == Color::Reset {
+                            cell.set_bg(CURSOR_BG);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         if row.is_sep {
-            fill_char(buf, inner.x, inner.right(), y, '─', TREE_STYLE);
+            fill_char(buf, inner.x, right, y, '─', rule_style);
             continue;
         }
 
         if row.pinned {
             buf.set_string(inner.x, y, PIN_MARKER, Style::default().fg(Color::Cyan));
+        }
+        if !row.pct.is_empty() {
+            right_str(buf, pct_x, y, COL_PCT, &row.pct, DIM);
         }
 
         buf.set_string(tree_x, y, &row.prefix, TREE_STYLE);
@@ -246,25 +458,68 @@ pub fn draw_tree_buf(
             frq_x
         } else if !row.temp.is_empty() {
             tmp_x
-        } else if !row.mem.is_empty() {
-            mem_x
         } else if !row.current.is_empty() {
             cur_x
         } else if !row.total.is_empty() {
             tot_x
+        } else if !row.pct.is_empty() {
+            pct_x
         } else {
             right.saturating_sub(spark_w).saturating_sub(spark_gap)
         };
         let max_label_w = right_col_x.saturating_sub(label_x.saturating_add(1)) as usize;
 
-        if row.has_children {
-            buf.set_string(label_x, y, indicator, TREE_STYLE);
-            let lbl_start = label_x + indicator.width() as u16;
-            let lbl_text = truncate_str(&row.label, max_label_w.saturating_sub(indicator.width()));
-            buf.set_string(lbl_start, y, &lbl_text, row.label_style);
+        let row_hl_needle = if in_software_section && row.key != Some("software") {
+            filter_needle.as_str()
         } else {
-            let truncated = truncate_str(&row.label, max_label_w);
-            buf.set_string(label_x, y, &truncated, row.label_style);
+            ""
+        };
+        let mut lbl_start = label_x;
+        let mut used_prefix_w = 0usize;
+        if row.has_children {
+            buf.set_string(lbl_start, y, indicator, TREE_STYLE);
+            lbl_start += indicator.width() as u16;
+            used_prefix_w += indicator.width();
+        }
+        let rem_w = max_label_w.saturating_sub(used_prefix_w);
+        if row.window_pid.is_some() && rem_w > 3 {
+            let split_idx = row
+                .label
+                .find(" · ")
+                .or_else(|| row.label.find(" ("))
+                .unwrap_or(row.label.len());
+            let name_raw = &row.label[..split_idx];
+            let rest_raw = &row.label[split_idx..];
+            let name_clipped = truncate_str(name_raw, rem_w);
+            let name_w = name_clipped.width();
+            draw_highlighted_str(
+                buf,
+                lbl_start,
+                y,
+                &name_clipped,
+                row.label_style,
+                row_hl_needle,
+            );
+            lbl_start += name_w as u16;
+            if name_w + 2 <= rem_w {
+                buf.set_string(lbl_start, y, " ❐", WINDOW_BADGE_STYLE);
+                lbl_start += 2;
+                let rest_rem = rem_w.saturating_sub(name_w + 2);
+                if rest_rem > 0 && !rest_raw.is_empty() {
+                    let rest_clipped = truncate_str(rest_raw, rest_rem);
+                    draw_highlighted_str(
+                        buf,
+                        lbl_start,
+                        y,
+                        &rest_clipped,
+                        row.label_style,
+                        row_hl_needle,
+                    );
+                }
+            }
+        } else {
+            let lbl_text = truncate_str(&row.label, rem_w);
+            draw_highlighted_str(buf, lbl_start, y, &lbl_text, row.label_style, row_hl_needle);
         }
 
         if !row.freq.is_empty() {
@@ -272,9 +527,6 @@ pub fn draw_tree_buf(
         }
         if !row.temp.is_empty() {
             right_str(buf, tmp_x, y, COL_TEMP, &row.temp, DIM);
-        }
-        if !row.mem.is_empty() {
-            right_str(buf, mem_x, y, COL_MEM, &row.mem, DIM);
         }
         if !row.current.is_empty() {
             right_str(buf, cur_x, y, COL_CUR, &row.current, row.current_style);
@@ -287,20 +539,16 @@ pub fn draw_tree_buf(
             if let Some(key) = row.chart_key.or(row.key) {
                 if let Some(hist) = session.history.get(key) {
                     let w = spark_w as usize;
-                    let skip = hist.len().saturating_sub(w);
-                    let vis_len = hist.len() - skip;
-                    let vis_max = hist
-                        .iter()
-                        .skip(skip)
-                        .copied()
-                        .fold(0.0f64, f64::max)
-                        .max(1e-6);
+                    let (skip, vis_len, vis_max_raw) = hist.tail_stats(w);
+                    let vis_max = vis_max_raw.max(1e-6);
                     let kind = chart_kind_of(key);
-                    for (ci, &val) in hist.iter().skip(skip).enumerate() {
+                    for ci in 0..vis_len {
+                        let val = hist.tail_value(skip, ci);
                         let x = spark_x + (w - vis_len + ci) as u16;
                         let level = (val / vis_max * 7.0).round() as usize;
                         let ch = SPARK_CHARS[level.min(7)];
                         let color = match kind {
+                            ChartKind::MemoryBytes => MEM_COLOR,
                             ChartKind::BytesRate => Color::Rgb(80, 140, 255),
                             ChartKind::WakeupsRate => WAKEUP_COLOR,
                             ChartKind::Power => power_color(val as f32),
@@ -314,7 +562,9 @@ pub fn draw_tree_buf(
         if abs_idx == cursor {
             for cx in inner.x..inner.right() {
                 if let Some(cell) = buf.cell_mut(Position::new(cx, y)) {
-                    cell.set_bg(CURSOR_BG);
+                    if cell.bg == Color::Reset {
+                        cell.set_bg(CURSOR_BG);
+                    }
                 }
             }
         }
@@ -325,6 +575,8 @@ pub fn draw_tree_buf(
         scroll,
         vis_h,
         tree_x,
+        sticky_top_row,
+        sw_tab_hits,
     }
 }
 
@@ -334,22 +586,25 @@ pub fn draw_charts(
     keys: &[&'static str],
     pinned: &[&'static str],
     session: &SessionState,
+    slot_height: u16,
+    is_dragging: bool,
 ) {
     if keys.is_empty() || area.height == 0 {
         return;
     }
 
-    let max_slots = (area.height / CHART_HEIGHT).max(1) as usize;
+    let eff_slot_h = slot_height.max(4);
+    let max_slots = (area.height / eff_slot_h).max(1) as usize;
     let shown_keys = &keys[..keys.len().min(max_slots)];
 
     for (i, &key) in shown_keys.iter().enumerate() {
-        let y_offset = (i as u16).saturating_mul(CHART_HEIGHT);
+        let y_offset = (i as u16).saturating_mul(eff_slot_h);
         if y_offset >= area.height {
             break;
         }
-        let slot_h = CHART_HEIGHT.min(area.height - y_offset);
+        let slot_h = eff_slot_h.min(area.height - y_offset);
         let chart_area = Rect::new(area.x, area.y + y_offset, area.width, slot_h);
-        let axis_w = chart_area.width.min(6);
+        let axis_w = chart_area.width.min(7);
         let axis_area = Rect::new(chart_area.x, chart_area.y, axis_w, chart_area.height);
         let plot_area = Rect::new(
             chart_area.x + axis_w,
@@ -363,7 +618,7 @@ pub fn draw_charts(
             .current_by_key
             .get(key)
             .copied()
-            .or_else(|| data.and_then(|b| b.back().copied()))
+            .or_else(|| data.and_then(|b| b.back()))
             .unwrap_or(0.0);
 
         let is_pinned = pinned.contains(&key);
@@ -376,31 +631,32 @@ pub fn draw_charts(
 
         let vis_w = plot_area.width.saturating_sub(2) as usize;
         let (skip, vis_len, vis_max) = match data {
-            Some(b) => {
-                let s = b.len().saturating_sub(vis_w);
-                let mx = b.iter().skip(s).copied().fold(0.0f64, f64::max);
-                (s, b.len() - s, mx)
-            }
+            Some(b) => b.tail_stats(vis_w),
             None => (0, 0, 0.0),
         };
-        let scale_max = nice_scale(vis_max);
         let kind = chart_kind_of(key);
+        let scale_max = match kind {
+            ChartKind::MemoryBytes => nice_bytes_scale(vis_max),
+            ChartKind::BytesRate => nice_rate_scale(vis_max),
+            _ => nice_scale(vis_max),
+        };
 
         let scale_h = axis_area.height;
         let fmt_axis = |v: f64| -> String {
             match kind {
-                ChartKind::BytesRate => human_rate(v),
+                ChartKind::MemoryBytes => fmt_axis_bytes(v),
+                ChartKind::BytesRate => fmt_axis_rate(v),
                 ChartKind::WakeupsRate => fmt_axis_wakeups(v),
                 ChartKind::Power => fmt_axis_power(v),
             }
         };
         let buf = f.buffer_mut();
-        if axis_area.width > 0 && scale_h > 0 {
-            let max_w = axis_area.width as usize;
+        if axis_area.width > 1 && scale_h > 0 {
+            let label_w = axis_area.width.saturating_sub(1);
             let mut put_axis = |row: u16, val: f64| {
                 let s = fmt_axis(val);
-                let clipped = truncate_str(&s, max_w);
-                buf.set_string(axis_area.x, axis_area.y + row, &clipped, DIM);
+                let clipped = truncate_str(&s, label_w as usize);
+                right_str(buf, axis_area.x, axis_area.y + row, label_w, &clipped, DIM);
             };
             put_axis(0, scale_max);
             if scale_h >= 3 {
@@ -411,14 +667,31 @@ pub fn draw_charts(
             }
         }
 
+        let is_sw_power = key == "software"
+            || key.starts_with("pid.")
+            || key.starts_with("grp.pwr.")
+            || key.starts_with("pio.");
+        let pfx = session
+            .prefix_by_key
+            .get(key)
+            .copied()
+            .unwrap_or(if is_sw_power {
+                PowerPrefix::Estimated
+            } else {
+                PowerPrefix::Exact
+            })
+            .symbol();
         let title_value = match kind {
-            ChartKind::BytesRate => human_rate(current),
-            ChartKind::WakeupsRate => fmt_wakeups_rate(current),
+            ChartKind::MemoryBytes => human_bytes(current),
+            ChartKind::BytesRate => human_rate(current).trim().to_string(),
+            ChartKind::WakeupsRate => fmt_wakeups_rate(current).trim().to_string(),
             ChartKind::Power => {
-                if current.abs() < 0.1 && current.abs() > 0.0 {
-                    format!("{:.1} mW", current * 1000.0)
+                if is_sw_power {
+                    format!("{pfx}{}", fmt_adaptive_power(current as f32).trim())
+                } else if current.abs() < 0.1 && current.abs() > 0.0 {
+                    format!("{pfx}{:.1} mW", current * 1000.0)
                 } else {
-                    format!("{:.3} W", current)
+                    format!("{pfx}{:.3} W", current)
                 }
             }
         };
@@ -429,7 +702,23 @@ pub fn draw_charts(
             pin_icon
         );
         let inspector = session.inspector_by_key.get(key).map(String::as_str);
-        let chart_inner = draw_bordered_box(buf, plot_area, DIM, &title, title_style, inspector);
+        let border_st = if i == 0 && is_dragging {
+            Style::default().fg(Color::Cyan)
+        } else {
+            DIM
+        };
+        let chart_inner =
+            draw_bordered_box(buf, plot_area, border_st, &title, title_style, inspector);
+        if i == 0 && plot_area.width > 14 {
+            let grip = " ⇕ ";
+            let gx = plot_area.right().saturating_sub(5);
+            let gst = if is_dragging {
+                BOLD.fg(Color::Cyan)
+            } else {
+                DIM
+            };
+            buf.set_string(gx, plot_area.y, grip, gst);
+        }
 
         if chart_inner.width == 0 || chart_inner.height == 0 || scale_max <= 0.0 {
             continue;
@@ -442,18 +731,24 @@ pub fn draw_charts(
         let max_eighths = inner_h * 8;
         let bottom_y = chart_inner.y + chart_inner.height - 1;
 
-        for (ci, &val) in hist.iter().skip(skip).enumerate() {
+        for ci in 0..vis_len {
+            let val = hist.tail_value(skip, ci);
             let x = chart_inner.x + (vis_w.saturating_sub(vis_len) + ci) as u16;
             if x >= chart_inner.right() {
                 continue;
             }
             let color = match kind {
+                ChartKind::MemoryBytes => MEM_COLOR,
                 ChartKind::BytesRate => Color::Rgb(80, 140, 255),
                 ChartKind::WakeupsRate => WAKEUP_COLOR,
                 ChartKind::Power => power_color(val as f32),
             };
-            let bar_eighths =
-                ((val / scale_max * max_eighths as f64).round() as usize).min(max_eighths);
+            let raw_eighths = (val / scale_max * max_eighths as f64).round() as usize;
+            let bar_eighths = if val > 0.0 && raw_eighths == 0 {
+                1
+            } else {
+                raw_eighths.min(max_eighths)
+            };
             let full_rows = bar_eighths / 8;
             let remainder = bar_eighths % 8;
 
@@ -505,7 +800,10 @@ pub fn draw_footer(f: &mut Frame, area: Rect, prompt: &FooterPrompt<'_>) {
                     (" /", key_style),
                     (" filter: ", plain),
                     (&q, BOLD),
-                    ("   (Enter keep · Esc clear)", DIM),
+                    (
+                        "   (↑↓ move · ←→ expand/collapse · Enter keep · Esc clear)",
+                        DIM,
+                    ),
                 ],
             );
         }
@@ -569,6 +867,8 @@ pub fn draw_footer(f: &mut Frame, area: Rect, prompt: &FooterPrompt<'_>) {
                     (&sort_lbl, plain),
                     ("g", key_style),
                     (grp_lbl, plain),
+                    ("w", key_style),
+                    (" win  ", plain),
                     ("/", key_style),
                     (" find  ", plain),
                     ("a/i", key_style),
@@ -631,38 +931,37 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
         ("Space", "Pin/unpin chart for current mode"),
         ("", ""),
         ("Slices & Filters", ""),
-        ("Tab / m", "Software: Power → Disk → Net → Wake"),
-        ("s", "Sort: total → rate/power → mem"),
-        ("g", "Toggle App grouping vs flat PIDs"),
+        ("Tab / m / 1-5", "Tabs: Power·Mem·Disk·Net·Wake"),
+        ("s", "Sort: total/used → rate/delta → name"),
+        ("g", "Toggle causal process tree vs PIDs"),
         ("z", "Quiet mode (hide idle <10 mW rows)"),
-        ("/", "Filter Software by name or PID"),
+        ("/", "Filter Software by name, tag, PID"),
         ("", ""),
         ("Session & Actions", ""),
-        ("p", "Pause / resume live screen"),
-        ("r", "Reset totals, timer, and min/max"),
-        ("y", "Copy session report to clipboard"),
-        ("x", "Send SIGTERM to selected process"),
+        ("w", "Focus window of ❐ app/process"),
+        ("p / r", "Pause live / Reset totals & timer"),
+        ("y / x", "Copy report / Send SIGTERM"),
         ("a  /  i", "Cycle SMA (0/5/10s) / redraw rate"),
     ];
 
     let right_rows: &[(&str, &str)] = &[
         ("Provenance & Symbols", ""),
         ("0.123 W", "Direct hardware rail / counter"),
-        ("≈0.123 W", "Physical model estimate"),
+        ("≈0.123 W", "Physical / proportional model"),
         ("≤0.123 W", "USB descriptor upper bound"),
         ("n/a", "Gated rail without fallback"),
-        ("37°C / ~37°C", "Fresh vs cached sensor reading"),
+        ("❐", "Has desktop window (press w)"),
         ("[no-sleep]", "Holds macOS sleep/display lock"),
         ("[dead]", "Exited <30s ago (totals kept)"),
         ("", ""),
         ("System Signals", ""),
-        ("· 52%", "Subsystem share of System watts"),
+        ("% col", "Share of Totals (Wh / RAM / I/O)"),
         ("swap / Warn", "VM swap rate / memory pressure"),
         ("Thermal: *", "OS thermal throttling pressure"),
         ("MIE %", "Panel backlight energy throttle"),
         ("", ""),
         ("Layouts", ""),
-        ("EN / RU", "Shortcuts work in Latin & Cyrillic"),
+        ("Any Layout", "Carbon TIS maps all keyboard scripts"),
     ];
 
     let mid_w = (inner.width / 2).max(20);

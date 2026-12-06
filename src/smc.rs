@@ -290,10 +290,12 @@ fn fp_divisor(t: &str) -> Option<(f32, bool)> {
 
 /// Number of keys an enumeration walks for a reported `#KEY` value.
 ///
-/// Apple Silicon Macs report about 1500–3900 keys (3864 on an M5 Max). The
-/// bound keeps a corrupt count from turning into billions of SMC calls.
+/// Single-die Apple Silicon Macs report 1,500–3,900 keys (3,864 on an M5 Max);
+/// 2-die Ultra and future 4-die Extreme configurations scale up to ~8,000–16,000
+/// keys. Capping at 32,768 gives 8× headroom over M5 Max while preventing a
+/// corrupt SMC count from issuing millions of kernel calls.
 fn bounded_key_count(reported: u32) -> u32 {
-    reported.min(8192)
+    reported.min(32_768)
 }
 
 /// Category of the temperature sensors whose key matches none of the known
@@ -303,10 +305,24 @@ pub const TEMP_CATEGORY_OTHER: &str = "Other";
 /// Category of a temperature key, chosen by its prefix; "Other" when no prefix
 /// is listed.
 fn temp_category(key: &str) -> &'static str {
-    // Longer prefixes first: TPMP/TPSP must match before Tp (CPU)
+    // Longer prefixes first:
+    // - TPMP / TPSP / TMVR / TVMR are Master/Slave PMIC & 3.8V AON VRM inductors
+    //   (Apple schematic: "SLAVEPMU,BUCK10INDUCTORPROXIMITY(TPSP)", "3.8VAONVR(TMVR)").
+    // - Ts0P / Ts1P / Ts0S are Palmrest / Trackpad skin sensors (~33-35 °C).
+    // - TH0a/b, TH1a/b, TN0* are dual-bank NAND SSD controller & flash sensors.
     const PREFIXES: &[(&str, &str)] = &[
-        ("TPMP", "Trackpad"),
-        ("TPSP", "Trackpad"),
+        ("TPMP", "VRM"),
+        ("TPSP", "VRM"),
+        ("TMVR", "VRM"),
+        ("TVMR", "VRM"),
+        ("Ts0P", "Trackpad"),
+        ("Ts1P", "Trackpad"),
+        ("Ts0S", "Trackpad"),
+        ("TH0a", "SSD"),
+        ("TH0b", "SSD"),
+        ("TH1a", "SSD"),
+        ("TH1b", "SSD"),
+        ("TN0", "SSD"),
         ("TD", "Display"),
         ("Tp", "CPU"),
         ("Te", "CPU"),
@@ -363,10 +379,11 @@ pub struct SmcConnection {
     temp_slots: Option<Vec<TempSensorSlot>>,
     /// Whether `read_temperatures` covers the sensors of no known category.
     uncategorized_temps: bool,
-    key_info_cache: std::collections::HashMap<u32, SmcKeyInfoData>,
+    /// Caches `Some(info)` for present SMC keys and `None` for keys absent on
+    /// this Mac so probing fallback rail keys never triggers repeated kernel traps.
+    key_info_cache: std::collections::HashMap<u32, Option<SmcKeyInfoData>>,
+    cached_num_fans: Option<u32>,
 }
-
-unsafe impl Send for SmcConnection {}
 
 impl SmcConnection {
     pub fn open() -> Result<Self> {
@@ -391,6 +408,7 @@ impl SmcConnection {
                 temp_slots: None,
                 uncategorized_temps: true,
                 key_info_cache: std::collections::HashMap::new(),
+                cached_num_fans: None,
             })
         }
     }
@@ -415,7 +433,7 @@ impl SmcConnection {
         if let Ok(keys) = handle.join() {
             let selected = selected_temp_keys(keys, self.uncategorized_temps);
             for k in &selected {
-                self.key_info_cache.insert(k.key_fcc, k.info);
+                self.key_info_cache.insert(k.key_fcc, Some(k.info));
             }
             self.temp_slots = Some(
                 selected
@@ -458,35 +476,49 @@ impl SmcConnection {
         }
     }
 
-    fn read_key_info(&mut self, key: u32) -> Result<SmcKeyInfoData> {
+    fn lookup_key_info_opt(&mut self, key: u32) -> Option<SmcKeyInfoData> {
         if let Some(&cached) = self.key_info_cache.get(&key) {
-            return Ok(cached);
+            return cached;
         }
         let mut input = SmcKeyData::default();
         input.key = key;
         input.data8 = SMC_CMD_READ_KEYINFO;
-        let out = self.call(&input)?;
-        self.key_info_cache.insert(key, out.key_info);
-        Ok(out.key_info)
+        let found = self
+            .call(&input)
+            .ok()
+            .map(|out| out.key_info)
+            .filter(|info| info.data_size > 0 && info.data_type != 0);
+        self.key_info_cache.insert(key, found);
+        found
     }
 
-    pub fn read_key_raw(&mut self, key_str: &str) -> Result<(SmcKeyInfoData, [u8; 32])> {
-        let key = fourcc(key_str);
-        let info = self.read_key_info(key)?;
-        // Some Apple SMCs return kr=0 with size=0/type=0 when the FOURCC isn't
-        // present (e.g. `PBwo` on M5 Max). Treat that as a missing key so callers
-        // can `or_else` to a fallback key correctly.
-        if info.data_size == 0 || info.data_type == 0 {
-            bail!("SMC key {:?} not present (data_size=0)", key_str);
-        }
+    fn read_key_info(&mut self, key: u32) -> Result<SmcKeyInfoData> {
+        self.lookup_key_info_opt(key)
+            .ok_or_else(|| anyhow::anyhow!("SMC key not present"))
+    }
 
+    fn read_key_raw_opt(&mut self, key_str: &str) -> Option<(SmcKeyInfoData, [u8; 32])> {
+        let key = fourcc(key_str);
+        let info = self.lookup_key_info_opt(key)?;
         let mut input = SmcKeyData::default();
         input.key = key;
         input.data8 = SMC_CMD_READ_BYTES;
         input.key_info = info;
+        let out = self.call(&input).ok()?;
+        Some((info, out.bytes))
+    }
 
-        let out = self.call(&input)?;
-        Ok((info, out.bytes))
+    pub fn read_key_raw(&mut self, key_str: &str) -> Result<(SmcKeyInfoData, [u8; 32])> {
+        self.read_key_raw_opt(key_str)
+            .ok_or_else(|| anyhow::anyhow!("SMC key {:?} not present", key_str))
+    }
+
+    /// Allocation-free optional float read for hot polling loops (avoids formatting
+    /// `anyhow::Error` strings when optional keys are absent on a given Mac).
+    pub fn read_f32_opt(&mut self, key_str: &str) -> Option<f32> {
+        let (info, bytes) = self.read_key_raw_opt(key_str)?;
+        let size = (info.data_size as usize).min(bytes.len());
+        decode_f32(info.data_type, &bytes[..size])
     }
 
     /// Read a float value from an SMC key (handles `flt `, `ioft`, `sp78` types).
@@ -647,23 +679,36 @@ impl SmcConnection {
     // ── fans ─────────────────────────────────────────────────────────────────
 
     pub fn read_fans(&mut self) -> Vec<FanInfo> {
-        let num_fans = self
-            .read_key_raw("FNum")
-            .ok()
-            .filter(|(info, _)| info.data_size >= 1)
-            .map(|(_, bytes)| bytes[0] as u32)
-            .unwrap_or(0);
+        let num_fans = match self.cached_num_fans {
+            Some(n) => n,
+            None => {
+                let n = self
+                    .read_key_raw_opt("FNum")
+                    .filter(|(info, _)| info.data_size >= 1)
+                    .map(|(_, bytes)| bytes[0] as u32)
+                    .unwrap_or(0);
+                self.cached_num_fans = Some(n);
+                n
+            }
+        };
 
         (0..num_fans.min(8))
             .filter_map(|i| {
-                let actual = self.read_f32(&format!("F{}Ac", i)).ok()?;
-                let min = self.read_f32(&format!("F{}Mn", i)).unwrap_or(0.0);
-                let max = self.read_f32(&format!("F{}Mx", i)).unwrap_or(0.0);
+                let actual = self.read_f32_opt(&format!("F{}Ac", i))?;
+                let min = self.read_f32_opt(&format!("F{}Mn", i)).unwrap_or(0.0);
+                let max = self.read_f32_opt(&format!("F{}Mx", i)).unwrap_or(0.0);
                 let power = if max > 0.0 {
                     let ratio = (actual / max).clamp(0.0, 1.0);
                     crate::metrics::MAX_FAN_W * ratio.powi(3)
                 } else {
                     0.0
+                };
+                let smc_power_w = match (
+                    self.read_f32_opt(&format!("F{}PV", i)),
+                    self.read_f32_opt(&format!("F{}PC", i)),
+                ) {
+                    (Some(v), Some(c)) if v > 0.0 && c >= 0.0 && (v * c).is_finite() => Some(v * c),
+                    _ => None,
                 };
                 Some(FanInfo {
                     id: i,
@@ -672,16 +717,82 @@ impl SmcConnection {
                     min_rpm: min,
                     max_rpm: max,
                     estimated_power_w: power,
+                    smc_power_w,
                 })
             })
             .collect()
     }
 
-    // ── system power ─────────────────────────────────────────────────────────
+    // ── system & board power rails ───────────────────────────────────────────
+
+    fn read_first_pos(&mut self, keys: &[&str]) -> f32 {
+        for &k in keys {
+            if let Some(v) = self.read_f32_opt(k) {
+                if v.is_finite() && v > 0.0 {
+                    return v;
+                }
+            }
+        }
+        0.0
+    }
+
+    fn read_first_nonneg(&mut self, keys: &[&str]) -> Option<f32> {
+        for &k in keys {
+            if let Some(v) = self.read_f32_opt(k) {
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads physical SMC board power shunts (`VRM/PMIC`, `NAND SSD`, `5V S2`,
+    /// `Keyboard LED`, `Speaker Amps`) for Kirchhoff decomposition of `PSTR`.
+    pub fn read_power_rails(&mut self) -> crate::types::SmcRails {
+        let soc_vrm_w = self.read_first_pos(&["PSVR"]);
+        let mvr_3v8_w = self.read_first_pos(&["P3F2", "PMVC", "PMVR"]);
+        let pmic_master_w = self.read_first_pos(&["PPMC", "PPMR"]);
+        let pmic_slave_w = self.read_first_pos(&["PPSC"]);
+        let vrm_input_w = soc_vrm_w + mvr_3v8_w + pmic_master_w + pmic_slave_w;
+
+        let ssd_bank0_w = self.read_first_pos(&["PHCR"]) + self.read_first_pos(&["PH0R"]);
+        let ssd_bank1_w = self.read_first_pos(&["PHDR"]) + self.read_first_pos(&["PH1R"]);
+        let mut ssd_rail_w = ssd_bank0_w + ssd_bank1_w;
+        if ssd_rail_w == 0.0 {
+            ssd_rail_w = self.read_first_pos(&["PSDR"]);
+        }
+
+        let rail_5v_w = self.read_first_pos(&["P5SR", "PO5R"]);
+        let keyboard_rail_w = self.read_first_nonneg(&["PFLR", "PKBC"]);
+        let audio_rail_w = match (
+            self.read_first_nonneg(&["PALR"]),
+            self.read_first_nonneg(&["PARR"]),
+        ) {
+            (Some(l), Some(r)) => Some(l + r),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+
+        crate::types::SmcRails {
+            soc_vrm_w,
+            mvr_3v8_w,
+            pmic_master_w,
+            pmic_slave_w,
+            vrm_input_w,
+            ssd_bank0_w,
+            ssd_bank1_w,
+            ssd_rail_w,
+            rail_5v_w,
+            keyboard_rail_w,
+            audio_rail_w,
+        }
+    }
 
     /// Read total system power from SMC `PSTR` key (watts). Returns 0 if unavailable.
     pub fn read_system_power(&mut self) -> f32 {
-        self.read_f32("PSTR").unwrap_or(0.0)
+        self.read_f32_opt("PSTR").unwrap_or(0.0)
     }
 }
 
@@ -901,8 +1012,14 @@ mod tests {
     #[test]
     fn temp_category_keeps_every_other_prefix() {
         for (key, category) in [
-            ("TPMP", "Trackpad"),
-            ("TPSP", "Trackpad"),
+            ("TPMP", "VRM"),
+            ("TPSP", "VRM"),
+            ("TMVR", "VRM"),
+            ("TVMR", "VRM"),
+            ("Ts0P", "Trackpad"),
+            ("Ts1P", "Trackpad"),
+            ("TH0a", "SSD"),
+            ("TN01", "SSD"),
             ("TD00", "Display"),
             ("Tp00", "CPU"),
             ("Te05", "CPU"),
@@ -968,9 +1085,10 @@ mod tests {
     fn bounded_key_count_passes_real_counts_and_caps_corrupt_ones() {
         assert_eq!(bounded_key_count(0), 0);
         assert_eq!(bounded_key_count(3864), 3864);
-        assert_eq!(bounded_key_count(8192), 8192);
+        assert_eq!(bounded_key_count(16_384), 16_384);
+        assert_eq!(bounded_key_count(32_768), 32_768);
         // The #KEY payload 00 00 0f 18 read in the wrong byte order.
-        assert_eq!(bounded_key_count(0x180f_0000), 8192);
-        assert_eq!(bounded_key_count(u32::MAX), 8192);
+        assert_eq!(bounded_key_count(0x180f_0000), 32_768);
+        assert_eq!(bounded_key_count(u32::MAX), 32_768);
     }
 }

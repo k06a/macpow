@@ -25,8 +25,11 @@ const BIN: &str = env!("CARGO_BIN_EXE_macpow");
 /// take over a second under load.
 const LIMIT: Duration = Duration::from_secs(60);
 
+static PTY_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
 /// Starts `macpow` with both output streams captured through pipes.
 fn spawn(args: &[&str]) -> Child {
+    let _guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -97,10 +100,16 @@ fn stderr_of(child: &mut Child) -> String {
 
 #[test]
 fn version_prints_the_package_version() {
-    let out = Command::new(BIN)
-        .arg("--version")
-        .output()
-        .expect("failed to start macpow");
+    let child = {
+        let _guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Command::new(BIN)
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start macpow")
+    };
+    let out = child.wait_with_output().expect("wait failed");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
@@ -133,10 +142,16 @@ fn dump_exits_non_zero_when_ioreport_is_unavailable() {
     // IOReport reaches the kernel through an IOKit user client; deny those.
     const PROFILE: &str = "(version 1)(allow default)(deny iokit-open)";
     let sandboxed = |program: &str, args: &[&str]| {
-        Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", PROFILE, program])
-            .args(args)
-            .output()
+        let child = {
+            let _guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", PROFILE, program])
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?
+        };
+        child.wait_with_output()
     };
     // sandbox-exec does not nest, so it fails when the tests themselves run
     // inside a sandbox. Nothing can be checked then.
@@ -256,6 +271,12 @@ impl Tui {
     }
 
     fn start_as(attach: Attach) -> Self {
+        // Guard `openpty` + `FD_CLOEXEC` + `spawn` across parallel test threads:
+        // `openpty(3)` has no atomic `O_CLOEXEC` flag on macOS, so without a lock
+        // a concurrent `Command::spawn` on another test thread can inherit `master`
+        // before `fcntl(FD_CLOEXEC)` runs and keep the PTY open after `close_terminal`.
+        let spawn_guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
             ws_row: 50,
@@ -319,6 +340,7 @@ impl Tui {
         // Our copies of the terminal side must not outlive this function: as
         // long as one is open, macpow closing its own goes unnoticed.
         drop(command);
+        drop(spawn_guard);
 
         let screen = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&screen);
@@ -370,10 +392,16 @@ impl Tui {
 
     /// The PID of the macpow that the shell of `Attach::UnderShell` runs.
     fn pid_under_shell(&self) -> libc::pid_t {
-        let children = Command::new("/usr/bin/pgrep")
-            .args(["-P", &self.child.id().to_string()])
-            .output()
-            .expect("failed to run pgrep");
+        let child = {
+            let _guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Command::new("/usr/bin/pgrep")
+                .args(["-P", &self.child.id().to_string()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to run pgrep")
+        };
+        let children = child.wait_with_output().expect("pgrep wait failed");
         let children = String::from_utf8_lossy(&children.stdout);
         children
             .trim()
@@ -471,4 +499,31 @@ fn tui_exits_when_its_shell_is_killed() {
     wait(&mut tui.child);
 
     wait_until_gone(macpow);
+}
+
+#[test]
+fn tui_rapid_scroll_tab_switch_and_click_burst_stays_instantaneous() {
+    let mut tui = Tui::start();
+    tui.wait_for_first_frame();
+
+    let burst_start = Instant::now();
+    // Blast 250+ rapid scroll keys, tab switches (`1`..`5`, `m`, `Tab`), sort cycles (`s`),
+    // and SGR mouse clicks across rows over the real PTY, followed immediately by `q`.
+    let mut payload = Vec::with_capacity(900);
+    for step in 0..20 {
+        payload.extend_from_slice(b"jjkk12345ms\t");
+        let row = 4 + (step % 16);
+        payload.extend_from_slice(format!("\x1b[<65;24;{row}M\x1b[<0;24;{row}M").as_bytes());
+    }
+    payload.push(b'q');
+    tui.type_keys(&payload);
+
+    let status = wait(&mut tui.child);
+    let elapsed = burst_start.elapsed();
+    assert_eq!(status.code(), Some(0), "status: {status:?}");
+    tui.assert_terminal_restored();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "PTY interactive burst took too long ({elapsed:?}), indicating event/render lag"
+    );
 }

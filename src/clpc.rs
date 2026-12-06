@@ -1,4 +1,5 @@
 //! AppleCLPC energy reports — the live energy source on macOS 27+.
+#![forbid(unsafe_code)]
 //!
 //! macOS 27 made the kernel PMGR driver recompute the IOReport "Energy Model"
 //! counters (CPU, per-core, DRAM, ANE, …) only when the *sampling* task holds

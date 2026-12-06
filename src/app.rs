@@ -1,14 +1,17 @@
+#![forbid(unsafe_code)]
+
+use crate::metrics::SamplerOptions;
+use crate::types::*;
 use crate::ui::format::*;
 use crate::ui::render::{
     draw_charts, draw_footer, draw_help_overlay, draw_tree_buf, FooterPrompt, HeaderBadges,
+    TreeRenderView,
 };
 use crate::ui::state::{
     active_process_slice_source, soc_core_watts, total_usb_watts, MetricsSma, ProcessSlice,
     SessionState, SoftwareMode,
 };
-use crate::ui::tree::{build_visible_rows, ViewConfig};
-use macpow::metrics::SamplerOptions;
-use macpow::types::*;
+use crate::ui::tree::{build_visible_rows, TreeRow, ViewConfig};
 use ratatui::crossterm;
 use ratatui::layout::Rect;
 use ratatui::Frame;
@@ -21,11 +24,32 @@ use unicode_width::UnicodeWidthStr;
 const DOUBLE_CLICK_MAX: Duration = Duration::from_millis(450);
 const TOAST_DURATION: Duration = Duration::from_millis(2500);
 
+#[derive(Clone, PartialEq, Eq)]
+struct RowsCacheSig {
+    gen_seq: u64,
+    sma_window: u32,
+    sw_mode: SoftwareMode,
+    proc_slice: ProcessSlice,
+    grouped: bool,
+    quiet: bool,
+    filter_query: String,
+    keep_pid: Option<i32>,
+    keep_root_pid: Option<i32>,
+    collapsed_len: usize,
+    collapsed_xor: usize,
+    collapsed_sum: usize,
+    pinned: Vec<&'static str>,
+    machine_name: String,
+}
+
 pub struct App {
     pub metrics: Metrics,
     pending_metrics: Option<Metrics>,
     pub cursor: usize,
+    last_synced_cursor: usize,
     cursor_key: Option<&'static str>,
+    cursor_pid: Option<i32>,
+    cursor_root_pid: Option<i32>,
     pub session: SessionState,
     sma: MetricsSma,
     pub sma_window: u32,
@@ -44,19 +68,32 @@ pub struct App {
     pub pinned: Vec<&'static str>,
     pub collapsed: HashSet<&'static str>,
     pub total_rows: usize,
+    cached_rows: Vec<TreeRow>,
+    rows_cache_sig: Option<RowsCacheSig>,
+    has_forced_kept_row: bool,
     row_keys_cache: Vec<Option<&'static str>>,
     row_chart_keys_cache: Vec<Option<&'static str>>,
     row_parents_cache: Vec<Option<&'static str>>,
     row_pids_cache: Vec<Option<i32>>,
+    row_window_pids_cache: Vec<Option<i32>>,
+    row_root_pids_cache: Vec<Option<i32>>,
     row_labels_cache: Vec<String>,
     row_has_children: Vec<bool>,
-    row_toggle_end_x: Vec<u16>,
+    row_prefix_w: Vec<u16>,
     pub row_is_sep: Vec<bool>,
     pub machine_name: String,
+    tree_x: u16,
     tree_data_y: u16,
     tree_scroll: usize,
     tree_vis_h: usize,
-    term_height: u16,
+    preserve_scroll: bool,
+    pub sticky_top_row: Option<usize>,
+    pub chart_slot_height: u16,
+    chart_top_y: Option<u16>,
+    active_chart_slots: usize,
+    last_area_height: u16,
+    dragging_chart_border: bool,
+    sw_tab_hits: Vec<(u16, u16, u16, SoftwareMode)>,
     last_click: Option<(usize, Instant)>,
     dirty: bool,
 }
@@ -74,7 +111,10 @@ impl App {
             metrics: Metrics::default(),
             pending_metrics: None,
             cursor: 1,
+            last_synced_cursor: 1,
             cursor_key: Some("system"),
+            cursor_pid: None,
+            cursor_root_pid: None,
             session: SessionState::new(),
             sma: MetricsSma::new(0.0),
             sma_window: 0,
@@ -92,15 +132,21 @@ impl App {
             sampling_interval_ms: interval_ms,
             pinned: Vec::new(),
             collapsed: [
-                "wifi",
-                "bluetooth",
+                "adapter",
+                "vrm",
+                "display",
                 "ssd",
+                "peripherals",
+                "human_io",
                 "ecpu",
                 "pcpu",
                 "gpu",
                 "ane",
-                "display",
                 "fabric",
+                "wifi",
+                "bluetooth",
+                "usb",
+                "fans",
                 "usb0",
                 "usb1",
                 "usb2",
@@ -110,25 +156,37 @@ impl App {
                 "usb6",
                 "usb7",
                 "ethernet",
-                "ssd_nand",
                 "trackpad",
             ]
             .into_iter()
             .collect(),
             total_rows: 0,
+            cached_rows: Vec::new(),
+            rows_cache_sig: None,
+            has_forced_kept_row: false,
             row_keys_cache: Vec::new(),
             row_chart_keys_cache: Vec::new(),
             row_parents_cache: Vec::new(),
             row_pids_cache: Vec::new(),
+            row_window_pids_cache: Vec::new(),
+            row_root_pids_cache: Vec::new(),
             row_labels_cache: Vec::new(),
             row_has_children: Vec::new(),
-            row_toggle_end_x: Vec::new(),
+            row_prefix_w: Vec::new(),
             row_is_sep: Vec::new(),
             machine_name,
+            tree_x: 2,
             tree_data_y: 0,
             tree_scroll: 0,
             tree_vis_h: 0,
-            term_height: 40,
+            preserve_scroll: true,
+            sticky_top_row: None,
+            chart_slot_height: CHART_HEIGHT,
+            chart_top_y: None,
+            active_chart_slots: 1,
+            last_area_height: 40,
+            dragging_chart_border: false,
+            sw_tab_hits: Vec::new(),
             last_click: None,
             dirty: true,
         }
@@ -140,13 +198,18 @@ impl App {
         }
     }
 
-    pub fn take_dirty(&mut self) -> bool {
+    pub fn peek_dirty(&mut self) -> bool {
         if let Some((_, since)) = &self.toast {
             if since.elapsed() >= TOAST_DURATION {
                 self.toast = None;
                 self.dirty = true;
             }
         }
+        self.dirty
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        let _ = self.peek_dirty();
         std::mem::replace(&mut self.dirty, false)
     }
 
@@ -203,8 +266,7 @@ impl App {
         if let Some((pid, name)) = self.confirm_kill.take() {
             if let KeyCode::Char(ch) = key.code {
                 if normalize_shortcut_char(ch) == 'y' {
-                    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-                    if rc == 0 {
+                    if crate::process_utils::send_sigterm(pid) {
                         self.set_toast(format!("Sent SIGTERM to {name} (pid {pid})"));
                     } else {
                         self.set_toast(format!("Could not signal pid {pid} (permission denied)"));
@@ -221,37 +283,56 @@ impl App {
                 KeyCode::Enter => {
                     self.filter_editing = false;
                     self.dirty = true;
+                    return false;
                 }
                 KeyCode::Esc => {
                     self.filter_editing = false;
                     self.filter_query.clear();
+                    self.sync_rows_cache(false);
                     self.dirty = true;
+                    return false;
                 }
                 KeyCode::Backspace => {
                     self.filter_query.pop();
+                    self.on_filter_query_edited();
                     self.dirty = true;
+                    return false;
                 }
                 KeyCode::Char(ch) if !ch.is_control() => {
                     self.filter_query.push(ch);
+                    self.on_filter_query_edited();
                     self.dirty = true;
+                    return false;
                 }
-                _ => {}
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Tab
+                | KeyCode::BackTab => {
+                    // Fall through so navigation and ←/→ tree expand/collapse
+                    // work seamlessly while filtering without leaving search!
+                }
+                _ => return false,
             }
-            return false;
         }
 
         if let KeyCode::Char(ch) = key.code {
-            if ch == '?' {
+            let norm = normalize_shortcut_char(ch);
+            if ch == '?' || norm == '?' {
                 self.show_help = true;
                 self.dirty = true;
                 return false;
             }
-            if ch == '/' {
+            if ch == '/' || norm == '/' {
                 self.filter_editing = true;
                 self.dirty = true;
                 return false;
             }
-            let norm = normalize_shortcut_char(ch);
             match norm {
                 'q' => return true,
                 'k' => {
@@ -264,10 +345,12 @@ impl App {
                 }
                 'h' => {
                     self.collapse_or_parent();
+                    self.sync_rows_cache(false);
                     self.dirty = true;
                 }
                 'l' => {
                     self.expand_or_child();
+                    self.sync_rows_cache(false);
                     self.dirty = true;
                 }
                 'p' => {
@@ -279,8 +362,22 @@ impl App {
                     self.dirty = true;
                 }
                 'm' => {
-                    self.sw_mode = self.sw_mode.next();
-                    self.dirty = true;
+                    self.switch_sw_mode(self.sw_mode.next());
+                }
+                '1' => {
+                    self.switch_sw_mode(SoftwareMode::Power);
+                }
+                '2' => {
+                    self.switch_sw_mode(SoftwareMode::Memory);
+                }
+                '3' => {
+                    self.switch_sw_mode(SoftwareMode::Disk);
+                }
+                '4' => {
+                    self.switch_sw_mode(SoftwareMode::Network);
+                }
+                '5' => {
+                    self.switch_sw_mode(SoftwareMode::Wakeups);
                 }
                 's' => {
                     self.proc_slice = self.proc_slice.next();
@@ -296,6 +393,9 @@ impl App {
                 }
                 'y' => {
                     self.yank_session_report();
+                }
+                'w' => {
+                    self.focus_selected_window();
                 }
                 'x' => {
                     self.prompt_kill_selected();
@@ -339,12 +439,10 @@ impl App {
                 }
             }
             KeyCode::Tab => {
-                self.sw_mode = self.sw_mode.next();
-                self.dirty = true;
+                self.switch_sw_mode(self.sw_mode.next());
             }
             KeyCode::BackTab => {
-                self.sw_mode = self.sw_mode.prev();
-                self.dirty = true;
+                self.switch_sw_mode(self.sw_mode.prev());
             }
             KeyCode::Up => {
                 self.move_cursor(-1);
@@ -356,20 +454,24 @@ impl App {
             }
             KeyCode::Left => {
                 self.collapse_or_parent();
+                self.sync_rows_cache(false);
                 self.dirty = true;
             }
             KeyCode::Right | KeyCode::Enter => {
                 self.expand_or_child();
+                self.sync_rows_cache(false);
                 self.dirty = true;
             }
             KeyCode::Home => {
                 self.cursor = cursor_target(&self.row_is_sep, 0, 0);
+                self.preserve_scroll = false;
                 self.sync_cursor_key();
                 self.dirty = true;
             }
             KeyCode::End => {
                 let last = self.row_is_sep.len().saturating_sub(1);
                 self.cursor = cursor_target(&self.row_is_sep, last, 0);
+                self.preserve_scroll = false;
                 self.sync_cursor_key();
                 self.dirty = true;
             }
@@ -392,6 +494,37 @@ impl App {
             if let Some(m) = self.pending_metrics.take() {
                 self.ingest(m);
             }
+        }
+    }
+
+    pub fn selected_window_pid(&self) -> Option<i32> {
+        let mut idx = self.cursor;
+        for _ in 0..8 {
+            if let Some(Some(wpid)) = self.row_window_pids_cache.get(idx).copied() {
+                return Some(wpid);
+            }
+            let Some(Some(parent)) = self.row_parents_cache.get(idx).copied() else {
+                break;
+            };
+            let Some(pidx) = self.row_keys_cache.iter().position(|k| *k == Some(parent)) else {
+                break;
+            };
+            if pidx == idx {
+                break;
+            }
+            idx = pidx;
+        }
+        None
+    }
+
+    fn focus_selected_window(&mut self) {
+        let Some(wpid) = self.selected_window_pid() else {
+            self.set_toast("Selected row has no application window");
+            return;
+        };
+        match crate::process_power::focus_process_window(wpid) {
+            Ok(name) => self.set_toast(format!("Switched to {name}")),
+            Err(msg) => self.set_toast(msg),
         }
     }
 
@@ -448,8 +581,17 @@ impl App {
             self.session.wh_diff(c.display_est_wh, b.display_est_wh)
         }) + self.session.wh_diff(c.display_soc_wh, b.display_soc_wh)
             + self.session.wh_diff(c.display_ext_wh, b.display_ext_wh);
+        let (_, ssd_measured) = m.effective_ssd_w();
         let ssd_w = s.ssd.get();
-        let ssd_wh = self.session.wh_diff(c.ssd_wh, b.ssd_wh);
+        let ssd_wh = if ssd_measured {
+            self.session.wh_diff(c.ssd_smc_wh, b.ssd_smc_wh)
+        } else {
+            self.session.wh_diff(c.ssd_wh, b.ssd_wh)
+        };
+        let vrm_w = s.vrm_loss.get();
+        let vrm_wh = self.session.vrm_loss_wh(m);
+        let rail_5v_w = s.rail_5v.get();
+        let rail_5v_wh = self.session.wh_diff(c.rail_5v_io_wh, b.rail_5v_io_wh);
         let (usb_w, _) = total_usb_watts(m);
         let periph_w = s.wifi.get() + s.bluetooth.get() + s.pcie.get() + usb_w;
 
@@ -472,13 +614,35 @@ impl App {
                 m.battery.percent, m.battery.drain_w, m.battery.health_pct, m.battery.cycle_count
             ));
         }
+        let soc_pfx = if m.soc.cpu_estimated { "≈" } else { "" };
+        let disp_pfx = if m.backlight_power_w > 0.0 { "" } else { "≈" };
+        let ssd_pfx = if ssd_measured { "" } else { "≈" };
+        let (_, fans_measured) = m.effective_fans_w();
+        let (_, kbd_measured) = m.effective_keyboard_w();
+        let r5_pfx = if (fans_measured || s.fan_total.get() == 0.0)
+            && (kbd_measured || s.keyboard.get() == 0.0)
+        {
+            ""
+        } else {
+            "≈"
+        };
+        let (_, usb_measured) = total_usb_watts(m);
+        let periph_pfx = if (m.wifi_power_w > 0.0 || s.wifi.get() == 0.0)
+            && s.bluetooth.get() == 0.0
+            && (usb_measured || usb_w == 0.0)
+        {
+            ""
+        } else {
+            "≈"
+        };
+
         out.push_str(&format!(
             "- System Total: {:.3} W ({})\n",
             sys_w,
             fmt_wh(sys_wh).trim()
         ));
         out.push_str(&format!(
-            "  - SoC: {:.3} W ({}) [CPU {:.2} W, GPU {:.2} W, ANE {:.2} W, DRAM {:.2} W]\n",
+            "  - SoC: {soc_pfx}{:.3} W ({soc_pfx}{}) [CPU {:.2} W, GPU {:.2} W, ANE {:.2} W, DRAM {:.2} W]\n",
             soc_w,
             fmt_wh(soc_wh).trim(),
             s.cpu.get(),
@@ -486,17 +650,31 @@ impl App {
             s.ane.get(),
             s.dram.get()
         ));
+        if vrm_w > 0.01 {
+            out.push_str(&format!(
+                "  - Power Regulators (VRM / PMIC): {:.3} W ({})\n",
+                vrm_w,
+                fmt_wh(vrm_wh).trim()
+            ));
+        }
+        if rail_5v_w > 0.01 {
+            out.push_str(&format!(
+                "  - 5V System Rail (Retimers / IO): {r5_pfx}{:.3} W ({r5_pfx}{})\n",
+                rail_5v_w,
+                fmt_wh(rail_5v_wh).trim()
+            ));
+        }
         out.push_str(&format!(
-            "  - Display: {:.3} W ({})\n",
+            "  - Display: {disp_pfx}{:.3} W ({disp_pfx}{})\n",
             disp_w,
             fmt_wh(disp_wh).trim()
         ));
         out.push_str(&format!(
-            "  - SSD: {:.3} W ({})\n",
+            "  - SSD: {ssd_pfx}{:.3} W ({ssd_pfx}{})\n",
             ssd_w,
             fmt_wh(ssd_wh).trim()
         ));
-        out.push_str(&format!("  - Peripherals: {:.3} W\n", periph_w));
+        out.push_str(&format!("  - Peripherals: {periph_pfx}{:.3} W\n", periph_w));
 
         let procs = active_process_slice_source(m);
         if !procs.is_empty() {
@@ -519,8 +697,8 @@ impl App {
                     "  - {} (pid {}): {}, {}, RAM {}\n",
                     strip_control_chars(&p.name),
                     p.pid,
-                    fmt_adaptive_power(p.power_w).trim(),
-                    fmt_wh(adj_mj / 3600.0 / 1000.0).trim(),
+                    fmt_adaptive_power_est(p.power_w).trim(),
+                    fmt_wh_est(adj_mj / 3600.0 / 1000.0).trim(),
                     human_bytes(p.phys_mem_bytes as f64)
                 ));
             }
@@ -551,13 +729,63 @@ impl App {
 
     fn move_cursor(&mut self, delta: i32) {
         self.cursor = cursor_target(&self.row_is_sep, self.cursor, delta);
+        self.preserve_scroll = false;
         self.sync_cursor_key();
     }
 
-    fn sync_cursor_key(&mut self) {
-        if let Some(Some(k)) = self.row_keys_cache.get(self.cursor) {
-            self.cursor_key = Some(*k);
+    fn scroll_wheel(&mut self, delta: i32) {
+        if self.tree_vis_h > 0 && self.total_rows > self.tree_vis_h {
+            let max_scroll = self.total_rows - self.tree_vis_h;
+            self.tree_scroll =
+                (self.tree_scroll as isize + delta as isize).clamp(0, max_scroll as isize) as usize;
         }
+        self.cursor = cursor_target(&self.row_is_sep, self.cursor, delta);
+        if self.tree_vis_h > 2 && self.total_rows > self.tree_vis_h {
+            let lo = self
+                .tree_scroll
+                .saturating_add(usize::from(self.tree_scroll > 0));
+            let hi =
+                (self.tree_scroll + self.tree_vis_h - 1).min(self.total_rows.saturating_sub(1));
+            if self.cursor < lo {
+                self.cursor = cursor_target(&self.row_is_sep, lo, 0);
+            } else if self.cursor > hi {
+                self.cursor = cursor_target(&self.row_is_sep, hi, 0);
+            }
+        }
+        self.preserve_scroll = true;
+        self.sync_cursor_key();
+    }
+
+    fn resolve_owning_pid(&self, row_idx: usize) -> Option<i32> {
+        let mut idx = row_idx;
+        for _ in 0..6 {
+            if let Some(Some(pid)) = self.row_pids_cache.get(idx).copied() {
+                return Some(pid);
+            }
+            let Some(Some(parent)) = self.row_parents_cache.get(idx).copied() else {
+                break;
+            };
+            let Some(pidx) = self.row_keys_cache.iter().position(|k| *k == Some(parent)) else {
+                break;
+            };
+            if pidx == idx {
+                break;
+            }
+            idx = pidx;
+        }
+        None
+    }
+
+    fn sync_cursor_key(&mut self) {
+        self.cursor_key = self.row_keys_cache.get(self.cursor).copied().flatten();
+        self.cursor_pid = self.resolve_owning_pid(self.cursor);
+        self.cursor_root_pid = self
+            .row_root_pids_cache
+            .get(self.cursor)
+            .copied()
+            .flatten()
+            .filter(|&rp| rp != 0);
+        self.last_synced_cursor = self.cursor;
     }
 
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
@@ -570,25 +798,93 @@ impl App {
             return;
         }
         match mouse.kind {
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.dragging_chart_border {
+                    self.dragging_chart_border = false;
+                    self.dirty = true;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.dragging_chart_border && self.last_area_height > MIN_TREE_HEIGHT + 5 {
+                    let footer_h = 1u16;
+                    let max_chart_h = self
+                        .last_area_height
+                        .saturating_sub(MIN_TREE_HEIGHT + footer_h);
+                    let desired_total = self
+                        .last_area_height
+                        .saturating_sub(footer_h)
+                        .saturating_sub(mouse.row)
+                        .clamp(4, max_chart_h.max(4));
+                    let slots = self.active_chart_slots.max(1) as u16;
+                    let new_slot_h = (desired_total / slots).clamp(4, (max_chart_h / slots).max(4));
+                    if new_slot_h != self.chart_slot_height {
+                        self.chart_slot_height = new_slot_h;
+                        self.preserve_scroll = true;
+                        self.dirty = true;
+                    }
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let y = mouse.row;
+                let x = mouse.column;
+                if let Some(cy) = self.chart_top_y {
+                    if y == cy || (cy > 0 && y == cy - 1) {
+                        self.dragging_chart_border = true;
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                if let Some(&(_, _, _, clicked_mode)) = self
+                    .sw_tab_hits
+                    .iter()
+                    .find(|&&(ty, xs, xe, _)| ty == y && x >= xs && x < xe)
+                {
+                    let on_sw_proc = self
+                        .row_root_pids_cache
+                        .get(self.cursor)
+                        .copied()
+                        .flatten()
+                        .is_some();
+                    if !on_sw_proc {
+                        if let Some(pos) = self
+                            .row_keys_cache
+                            .iter()
+                            .position(|k| *k == Some("sw_tabs"))
+                        {
+                            self.cursor = pos;
+                            self.sync_cursor_key();
+                        }
+                    }
+                    self.sw_mode = clicked_mode;
+                    self.preserve_scroll = !on_sw_proc;
+                    self.sync_rows_cache(false);
+                    self.dirty = true;
+                    return;
+                }
                 if y >= self.tree_data_y {
                     let vi = (y - self.tree_data_y) as usize;
                     if vi < self.tree_vis_h {
-                        let target = self.tree_scroll + vi;
+                        let target = if vi == 0 {
+                            self.sticky_top_row.unwrap_or(self.tree_scroll)
+                        } else {
+                            self.tree_scroll + vi
+                        };
                         if target < self.total_rows
                             && !self.row_is_sep.get(target).copied().unwrap_or(false)
                         {
                             let now = Instant::now();
                             let has_kids =
                                 self.row_has_children.get(target).copied().unwrap_or(false);
-                            let toggle_x = self.row_toggle_end_x.get(target).copied().unwrap_or(0);
+                            let toggle_x = self.tree_x
+                                + self.row_prefix_w.get(target).copied().unwrap_or(0)
+                                + 2;
                             let on_disclosure = has_kids && mouse.column <= toggle_x;
                             let is_double_click = self.last_click.is_some_and(|(prev_row, t)| {
                                 prev_row == target && now.duration_since(t) <= DOUBLE_CLICK_MAX
                             });
 
                             self.cursor = target;
+                            self.preserve_scroll = true;
                             self.sync_cursor_key();
                             if on_disclosure || (has_kids && is_double_click) {
                                 self.toggle_row_collapse(target);
@@ -602,11 +898,11 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp => {
-                self.move_cursor(-3);
+                self.scroll_wheel(-3);
                 self.dirty = true;
             }
             MouseEventKind::ScrollDown => {
-                self.move_cursor(3);
+                self.scroll_wheel(3);
                 self.dirty = true;
             }
             _ => {}
@@ -640,6 +936,10 @@ impl App {
     }
 
     fn collapse_or_parent(&mut self) {
+        if self.row_keys_cache.get(self.cursor).copied().flatten() == Some("sw_tabs") {
+            self.sw_mode = self.sw_mode.prev();
+            return;
+        }
         if let Some(Some(key)) = self.row_keys_cache.get(self.cursor) {
             let has_kids = self
                 .row_has_children
@@ -654,12 +954,17 @@ impl App {
         if let Some(Some(parent)) = self.row_parents_cache.get(self.cursor) {
             if let Some(pos) = self.row_keys_cache.iter().position(|k| *k == Some(*parent)) {
                 self.cursor = pos;
+                self.preserve_scroll = false;
                 self.sync_cursor_key();
             }
         }
     }
 
     fn expand_or_child(&mut self) {
+        if self.row_keys_cache.get(self.cursor).copied().flatten() == Some("sw_tabs") {
+            self.sw_mode = self.sw_mode.next();
+            return;
+        }
         if let Some(Some(key)) = self.row_keys_cache.get(self.cursor) {
             let has_kids = self
                 .row_has_children
@@ -678,6 +983,7 @@ impl App {
                 .map(|(i, _)| i)
             {
                 self.cursor = pos;
+                self.preserve_scroll = false;
                 self.sync_cursor_key();
             }
         }
@@ -694,11 +1000,17 @@ impl App {
     }
 
     fn expand_all(&mut self) {
+        for _ in 0..5 {
+            self.collapsed.clear();
+            self.sync_rows_cache(false);
+        }
         self.collapsed.clear();
     }
 
     fn reset(&mut self) {
         self.session.reset(&self.metrics, &mut self.sma);
+        self.cursor_pid = None;
+        self.cursor_root_pid = None;
         self.set_toast("Session totals and timer reset");
     }
 
@@ -730,7 +1042,7 @@ impl App {
     fn chart_keys(&self, cursor_key: Option<&'static str>) -> Vec<&'static str> {
         let mut keys: Vec<&'static str> = Vec::new();
         if let Some(ck) = cursor_key {
-            if !self.pinned.contains(&ck) && self.session.history.contains_key(ck) {
+            if !self.pinned.contains(&ck) && self.session.has_chart_series(ck) {
                 keys.push(ck);
             }
         }
@@ -740,10 +1052,70 @@ impl App {
         keys
     }
 
-    pub fn draw(&mut self, f: &mut Frame) {
-        let area = f.area();
-        self.term_height = area.height;
+    fn switch_sw_mode(&mut self, mode: SoftwareMode) {
+        self.sw_mode = mode;
+        self.preserve_scroll = false;
+        self.sync_rows_cache(false);
+        self.dirty = true;
+    }
 
+    fn on_filter_query_edited(&mut self) {
+        if !self.filter_query.trim().is_empty() {
+            self.collapsed.remove("software");
+            self.sync_rows_cache(true);
+        } else {
+            self.sync_rows_cache(false);
+        }
+    }
+
+    fn compute_rows_sig(&self) -> RowsCacheSig {
+        let mut xor_acc = 0usize;
+        let mut sum_acc = 0usize;
+        for &k in &self.collapsed {
+            let h = (k.as_ptr() as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.len();
+            xor_acc ^= h;
+            sum_acc = sum_acc.wrapping_add(h);
+        }
+        let (sig_keep_pid, sig_keep_root_pid) = if self.has_forced_kept_row {
+            (self.cursor_pid, self.cursor_root_pid)
+        } else {
+            (None, None)
+        };
+        RowsCacheSig {
+            gen_seq: self.session.gen_seq(),
+            sma_window: self.sma_window,
+            sw_mode: self.sw_mode,
+            proc_slice: self.proc_slice,
+            grouped: self.grouped,
+            quiet: self.quiet,
+            filter_query: self.filter_query.clone(),
+            keep_pid: sig_keep_pid,
+            keep_root_pid: sig_keep_root_pid,
+            collapsed_len: self.collapsed.len(),
+            collapsed_xor: xor_acc,
+            collapsed_sum: sum_acc,
+            pinned: self.pinned.clone(),
+            machine_name: self.machine_name.clone(),
+        }
+    }
+
+    fn sync_rows_cache(&mut self, snap_to_software_match: bool) {
+        if self.cursor != self.last_synced_cursor {
+            self.sync_cursor_key();
+        }
+        if !snap_to_software_match {
+            let sig = self.compute_rows_sig();
+            if self.rows_cache_sig.as_ref() == Some(&sig) {
+                return;
+            }
+        }
+        self.rebuild_visible_rows(snap_to_software_match);
+    }
+
+    fn rebuild_visible_rows(&mut self, snap_to_software_match: bool) {
+        if self.cursor != self.last_synced_cursor {
+            self.sync_cursor_key();
+        }
         let view_cfg = ViewConfig {
             sw_mode: self.sw_mode,
             proc_slice: self.proc_slice,
@@ -751,9 +1123,10 @@ impl App {
             quiet: self.quiet,
             filter: &self.filter_query,
             machine_name: &self.machine_name,
-            term_height: self.term_height,
+            keep_pid: self.cursor_pid,
+            keep_root_pid: self.cursor_root_pid,
         };
-        let rows = build_visible_rows(
+        let (rows, forced_keep_used) = build_visible_rows(
             &self.metrics,
             &self.sma,
             &mut self.session,
@@ -761,46 +1134,102 @@ impl App {
             &self.pinned,
             &view_cfg,
         );
-
+        self.has_forced_kept_row = forced_keep_used;
         self.total_rows = rows.len();
 
         let prev_key = self
-            .row_keys_cache
-            .get(self.cursor)
-            .copied()
-            .flatten()
-            .or(self.cursor_key);
-        self.row_keys_cache = rows.iter().map(|r| r.key).collect();
-        self.row_chart_keys_cache = rows.iter().map(|r| r.chart_key.or(r.key)).collect();
-        self.row_parents_cache = rows.iter().map(|r| r.parent).collect();
-        self.row_pids_cache = rows.iter().map(|r| r.pid).collect();
-        self.row_labels_cache = rows.iter().map(|r| r.label.clone()).collect();
-        self.row_has_children = rows.iter().map(|r| r.has_children).collect();
-        self.row_is_sep = rows.iter().map(|r| r.is_sep).collect();
+            .cursor_key
+            .or_else(|| self.row_keys_cache.get(self.cursor).copied().flatten());
+        let prev_pid = self.cursor_pid;
+        let prev_root_pid = self.cursor_root_pid;
 
-        if let Some(pk) = prev_key {
-            if let Some(pos) = self.row_keys_cache.iter().position(|k| *k == Some(pk)) {
-                self.cursor = pos;
+        self.row_keys_cache.clear();
+        self.row_chart_keys_cache.clear();
+        self.row_parents_cache.clear();
+        self.row_pids_cache.clear();
+        self.row_window_pids_cache.clear();
+        self.row_root_pids_cache.clear();
+        self.row_labels_cache.clear();
+        self.row_has_children.clear();
+        self.row_prefix_w.clear();
+        self.row_is_sep.clear();
+        for r in &rows {
+            self.row_keys_cache.push(r.key);
+            self.row_chart_keys_cache.push(r.chart_key.or(r.key));
+            self.row_parents_cache.push(r.parent);
+            self.row_pids_cache.push(r.pid);
+            self.row_window_pids_cache.push(r.window_pid);
+            self.row_root_pids_cache.push(r.root_pid);
+            self.row_labels_cache.push(r.label.clone());
+            self.row_has_children.push(r.has_children);
+            self.row_prefix_w.push(r.prefix.width() as u16);
+            self.row_is_sep.push(r.is_sep);
+        }
+
+        let restored = prev_key
+            .and_then(|pk| self.row_keys_cache.iter().position(|k| *k == Some(pk)))
+            .or_else(|| {
+                prev_pid.and_then(|pp| self.row_pids_cache.iter().position(|p| *p == Some(pp)))
+            })
+            .or_else(|| {
+                prev_root_pid
+                    .filter(|&rp| rp != 0)
+                    .and_then(|rp| self.row_root_pids_cache.iter().position(|r| *r == Some(rp)))
+            });
+        if let Some(pos) = restored {
+            self.cursor = pos;
+        }
+        let mut snapped_to_match = false;
+        if snap_to_software_match && !self.filter_query.trim().is_empty() {
+            if let Some(sw_idx) = self
+                .row_keys_cache
+                .iter()
+                .position(|k| *k == Some("software"))
+            {
+                if self.cursor <= sw_idx || restored.is_none() {
+                    if let Some(first_match) = (sw_idx + 1..self.total_rows)
+                        .find(|&i| !self.row_is_sep[i] && self.row_keys_cache[i].is_some())
+                    {
+                        self.cursor = first_match;
+                        self.preserve_scroll = false;
+                        snapped_to_match = true;
+                    }
+                }
             }
         }
-        self.cursor = cursor_target(
+        let clamped = cursor_target(
             &self.row_is_sep,
             self.cursor.min(self.total_rows.saturating_sub(1)),
             0,
         );
-        self.sync_cursor_key();
+        let clamped_moved = clamped != self.cursor;
+        self.cursor = clamped;
+        if restored.is_none() || snapped_to_match || clamped_moved {
+            self.sync_cursor_key();
+        } else {
+            self.last_synced_cursor = self.cursor;
+        }
 
         for r in &rows {
             if let Some(key) = r.key {
                 if !r.label.is_empty()
                     && self.session.labels.get(key).map(String::as_str) != Some(r.label.as_str())
                 {
-                    self.session
-                        .labels
-                        .insert(key, strip_control_chars(&r.label));
+                    let cleaned = strip_control_chars(&r.label);
+                    if self.session.labels.get(key).map(String::as_str) != Some(cleaned.as_str()) {
+                        self.session.labels.insert(key, cleaned);
+                    }
                 }
             }
         }
+        self.cached_rows = rows;
+        self.rows_cache_sig = Some(self.compute_rows_sig());
+    }
+
+    pub fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        self.session.adapt_history_cap(area.width as usize);
+        self.sync_rows_cache(false);
 
         let cursor_chart_key = self
             .row_chart_keys_cache
@@ -818,13 +1247,14 @@ impl App {
         let chart_keys = self.chart_keys(cursor_chart_key);
 
         let max_chart_h = area.height.saturating_sub(MIN_TREE_HEIGHT + 1);
-        let max_slots = (max_chart_h / CHART_HEIGHT) as usize;
+        let eff_slot_h = self.chart_slot_height.clamp(4, max_chart_h.max(4));
+        let max_slots = (max_chart_h / eff_slot_h) as usize;
         let chart_slots = if max_slots == 0 {
             0
         } else {
             chart_keys.len().min(max_slots)
         };
-        let chart_h = chart_slots as u16 * CHART_HEIGHT;
+        let chart_h = chart_slots as u16 * eff_slot_h;
 
         let footer_h = area.height.min(1);
         let chart_h = chart_h.min(area.height.saturating_sub(footer_h));
@@ -833,6 +1263,14 @@ impl App {
         let tree_area = Rect::new(area.x, area.y, area.width, tree_h);
         let chart_area = Rect::new(area.x, area.y + tree_h, area.width, chart_h);
         let footer_area = Rect::new(area.x, area.y + tree_h + chart_h, area.width, footer_h);
+
+        self.last_area_height = area.height;
+        self.active_chart_slots = chart_slots;
+        self.chart_top_y = if chart_h > 0 {
+            Some(chart_area.y)
+        } else {
+            None
+        };
 
         let badges = HeaderBadges {
             paused: self.paused,
@@ -843,22 +1281,34 @@ impl App {
         let vp = draw_tree_buf(
             f,
             tree_area,
-            &rows,
-            self.cursor,
-            &self.collapsed,
-            &self.session,
-            &badges,
+            &TreeRenderView {
+                rows: &self.cached_rows,
+                cursor: self.cursor,
+                prev_scroll: self.tree_scroll,
+                preserve_scroll: self.preserve_scroll,
+                collapsed: &self.collapsed,
+                session: &self.session,
+                badges: &badges,
+            },
         );
+        self.tree_x = vp.tree_x;
         self.tree_data_y = vp.data_y;
         self.tree_scroll = vp.scroll;
         self.tree_vis_h = vp.vis_h;
-        self.row_toggle_end_x = rows
-            .iter()
-            .map(|r| vp.tree_x + r.prefix.width() as u16 + 2)
-            .collect();
+        self.sticky_top_row = vp.sticky_top_row;
+        self.preserve_scroll = true;
+        self.sw_tab_hits = vp.sw_tab_hits;
 
         if chart_h > 0 {
-            draw_charts(f, chart_area, &chart_keys, &self.pinned, &self.session);
+            draw_charts(
+                f,
+                chart_area,
+                &chart_keys,
+                &self.pinned,
+                &self.session,
+                eff_slot_h,
+                self.dragging_chart_border,
+            );
         }
 
         let prompt = if self.filter_editing {
@@ -909,7 +1359,7 @@ pub fn cursor_target(is_sep: &[bool], cursor: usize, delta: i32) -> usize {
 
 fn read_machine_name() -> String {
     let read = |name: &str| {
-        macpow::topology::sysctl_string(name)
+        crate::topology::sysctl_string(name)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
@@ -926,7 +1376,7 @@ fn read_machine_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::state::{proc_key, soc_core_watts, usb_key};
+    use crate::ui::state::{soc_core_watts, usb_key, HistoryBuf};
     use crate::ui::temp_map::{group_sensor_suffixes, selected_cpu_core_temps, suffix_to_base62};
     use crate::ui::tree::{split_usage_by_tier, tier_label};
 
@@ -1014,6 +1464,10 @@ mod tests {
         assert_eq!(app.proc_slice, ProcessSlice::Cumulative);
         app.handle_key(KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::NONE));
         assert_eq!(app.proc_slice, ProcessSlice::Power);
+        app.handle_key(KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::NONE));
+        assert_eq!(app.proc_slice, ProcessSlice::Name);
+        app.handle_key(KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::NONE));
+        assert_eq!(app.proc_slice, ProcessSlice::Cumulative);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('ш'), KeyModifiers::NONE));
         assert_eq!(app.interval_ms, 500);
@@ -1091,6 +1545,16 @@ mod tests {
             for v in [top, top / 2.0] {
                 let label = fmt_axis_power(v);
                 assert!(label.chars().count() <= 6, "{v} W -> {label:?}");
+            }
+        }
+        for max_bps in [0.0, 500.0, 48_000.0, 1_095_680.0, 85e6, 3.2e9] {
+            let top = nice_rate_scale(max_bps);
+            for v in [top, top / 2.0, 0.0] {
+                let label = fmt_axis_rate(v);
+                assert!(
+                    label.chars().count() <= 6 && !label.contains('…'),
+                    "{v} B/s -> {label:?}"
+                );
             }
         }
     }
@@ -1278,6 +1742,32 @@ mod tests {
     }
 
     #[test]
+    fn selects_quad_die_extreme_core_temps_across_base62_banks() {
+        // 4 dies × (2 E-cores + 2 P-cores) using banks '0'/'1' (die 0), '5'/'6' (die 1),
+        // 'A'/'B' (die 2), 'F'/'G' (die 3):
+        let mut temps = Vec::new();
+        for (die, (eb, pb)) in [('0', '1'), ('5', '6'), ('A', 'B'), ('F', 'G')]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 40.0 + (die as f32) * 10.0;
+            temps.push(cpu_sensor(&format!("Te{eb}0"), base));
+            temps.push(cpu_sensor(&format!("Te{eb}1"), base + 1.0));
+            temps.extend(make_triplet(&format!("Tp{pb}"), 0, base + 5.0));
+            temps.extend(make_triplet(&format!("Tp{pb}"), 1, base + 6.0));
+        }
+        let (e_temps, p_temps) = selected_cpu_core_temps(&temps, 8, 8);
+        assert_eq!(
+            vals(&e_temps),
+            vec![40.0, 41.0, 50.0, 51.0, 60.0, 61.0, 70.0, 71.0]
+        );
+        assert_eq!(
+            vals(&p_temps),
+            vec![45.0, 46.0, 55.0, 56.0, 65.0, 66.0, 75.0, 76.0]
+        );
+    }
+
+    #[test]
     fn ignores_flat_placeholder_tp0_bank() {
         let temps: Vec<_> = (0..40)
             .map(|idx| cpu_sensor(&format!("Tp0{}", b62(idx)), 40.0))
@@ -1447,9 +1937,10 @@ mod tests {
         });
 
         let mut app = App::new(250);
+        app.collapsed.clear();
         app.machine_name = "Test Mac".into();
         app.update(m);
-        app.pinned = vec![proc_key(&mut app.session.proc_keys, 4242), usb_key(0)];
+        app.pinned = vec![app.session.proc_key_for(4242), usb_key(0)];
 
         let lines = render_screen(&mut app, 120, 60);
         let leaked: Vec<&String> = lines
@@ -1462,8 +1953,8 @@ mod tests {
         );
 
         for text in [
-            " evil]52;c;AAAA[2J (pid 4242) — 0.500 W [pinned]",
-            " Stick]52;c;AAAA[2J (1.5Mbps) — 0.000 W [pinned]",
+            " evil]52;c;AAAA[2J (pid 4242) — ≈500.0 mW [pinned]",
+            " Stick]52;c;AAAA[2J (1.5Mbps) — ≤0.000 W [pinned]",
             "Buds]52;c;AAAA[2J Headphones [80%]",
         ] {
             assert!(
@@ -1508,35 +1999,51 @@ mod tests {
 
         let mut app = App::new(250);
         app.update(m);
-        let lines = render_screen(&mut app, 110, 40);
+        let lines = render_screen(&mut app, 115, 40);
 
+        // Hardware section shows DRAM used/total right on DRAM row:
         assert!(lines
             .iter()
-            .any(|l| l.contains("Mem") && l.contains("Power")));
+            .any(|l| l.contains("Hardware") && l.contains("Power") && l.contains("Energy")));
+        assert!(lines.iter().any(|l| l.contains("DRAM (82.3/128 GB)")));
+
+        // Switch Software to `[Memory]` tab (key `2`):
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('2'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.sw_mode, SoftwareMode::Memory);
+        let lines = render_screen(&mut app, 115, 40);
         assert!(lines
             .iter()
-            .any(|l| l.contains("DRAM (128 GB)") && l.contains("82.3 GB")));
+            .any(|l| l.contains("Memory²") && l.contains("ΔRAM/s") && l.contains("Used RAM")));
         assert!(lines
             .iter()
-            .any(|l| l.contains("Software · Power (top") && l.contains("82/128 GB")));
+            .any(|l| l.contains("All Processes") && l.contains("82.3/128 GB")));
         assert!(lines
             .iter()
             .any(|l| l.contains("live-worker (pid 101)") && l.contains("512.0 MB")));
-        let dead_line = lines
+        // Switch back to Power to verify dead process exists in Power tab without claiming live RAM in Memory tab:
+        assert!(!lines.iter().any(|l| l.contains("256.0 MB")));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('1'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let lines = render_screen(&mut app, 115, 40);
+        assert!(lines
             .iter()
-            .find(|l| l.contains("exited-worker (pid 202) [dead]"))
-            .expect("dead process row rendered");
-        assert!(
-            !dead_line.contains("256.0 MB"),
-            "exited process must not claim live RAM: {dead_line}"
-        );
+            .any(|l| l.contains("exited-worker (pid 202) [dead]")));
     }
 
     #[test]
     fn software_modes_cycle_power_disk_network_and_wakeups_with_inspector() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
 
         let mut m = Metrics::default();
+        m.dram_gb = 64;
+        m.mem_used_gb = 24.0;
         m.all_procs_power_w = 1.5;
         m.all_procs_energy_mj = 3600.0 * 1000.0;
         m.all_procs_disk_bps = 20.0 * 1024.0 * 1024.0;
@@ -1554,9 +2061,14 @@ mod tests {
             pid: 777,
             name: "sync-daemon".into(),
             power_w: 1.5,
+            pcpu_power_w: 0.9,
+            ecpu_power_w: 0.2,
+            gpu_power_w: 0.3,
+            ssd_power_w: 0.1,
             energy_mj: 3600.0 * 1000.0,
             alive: true,
-            phys_mem_bytes: 64 * 1024 * 1024,
+            phys_mem_bytes: 512 * 1024 * 1024,
+            mem_delta_bps: 4.0 * 1024.0 * 1024.0,
             session_disk_read_bytes: 300 * 1024 * 1024,
             session_disk_write_bytes: 200 * 1024 * 1024,
             disk_read_bps: 12.0 * 1024.0 * 1024.0,
@@ -1574,15 +2086,27 @@ mod tests {
         app.update(m);
 
         // 1. Power mode + [no-sleep] assertion + multi-axis Inspector on bottom border
-        let lines = render_screen(&mut app, 125, 45);
+        let lines = render_screen(&mut app, 130, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("Software · Power") && l.contains("1.500 W")));
+            .any(|l| l.contains("Software [ Power¹ | Memory² | Disk³ | Net⁴ | Wakeups⁵ ]")));
+        // Move cursor onto the selectable `sw_tabs` row and switch modes with Right / Left arrows!
+        let sw_tabs_idx = app
+            .row_keys_cache
+            .iter()
+            .position(|k| *k == Some("sw_tabs"))
+            .expect("sw_tabs row is selectable");
+        app.cursor = sw_tabs_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Memory);
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Power);
+
         app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        let lines = render_screen(&mut app, 125, 45);
+        let lines = render_screen(&mut app, 130, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("sync-daemon (pid 777) [no-sleep] — 1.500 W")));
+            .any(|l| l.contains("sync-daemon (pid 777) [no-sleep] — ≈1.500 W")));
         assert!(
             lines
                 .iter()
@@ -1590,38 +2114,88 @@ mod tests {
             "multi-axis Inspector should appear on chart bottom border"
         );
 
-        // 2. Tab -> Disk I/O
+        // Expand process in [Power] mode: shows ONLY hardware power breakdown, NOT Disk Read / Net!
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let lines = render_screen(&mut app, 130, 45);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("P-CPU") && l.contains("≈900.0 mW")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("GPU (Metal)") && l.contains("≈300.0 mW")));
+        assert!(!lines.iter().any(|l| l.contains("↓ Download")));
+
+        // 2. Tab -> Memory mode (`±ΔRAM/s` + `Used RAM` + Used RAM chart) + cursor steps onto Peak Footprint!
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Memory);
+        let lines = render_screen(&mut app, 130, 45);
+        assert!(lines.iter().any(|l| l.contains("sync-daemon")
+            && l.contains("+4.0 MB/s")
+            && l.contains("512.0 MB")));
+        let before_cur = app.cursor;
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 130, 45);
+        assert_eq!(
+            app.cursor,
+            before_cur + 1,
+            "cursor must rest cleanly on Peak Footprint without snapping back"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 130, 45);
+
+        // 3. Tab -> Disk I/O (expanded process shows ONLY Disk Read & Disk Write!)
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.sw_mode, SoftwareMode::Disk);
-        let lines = render_screen(&mut app, 125, 45);
+        let lines = render_screen(&mut app, 130, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("Software · Disk I/O") && l.contains("20.0 MB/s")));
+            .any(|l| l.contains("Disk Read") && l.contains("12.0 MB/s")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Disk Write") && l.contains("8.0 MB/s")));
+        assert!(!lines.iter().any(|l| l.contains("↓ Download")));
+        assert!(!lines.iter().any(|l| l.contains("GPU (Metal)")));
 
-        // 3. 'ь' -> Network
+        // 4. 'ь' -> Network (expanded process shows ONLY ↓ Download & ↑ Upload!)
         app.handle_key(KeyEvent::new(KeyCode::Char('ь'), KeyModifiers::NONE));
         assert_eq!(app.sw_mode, SoftwareMode::Network);
-        let lines = render_screen(&mut app, 125, 45);
+        let lines = render_screen(&mut app, 130, 45);
         assert!(lines
             .iter()
-            .any(|l| l.contains("Software · Network") && l.contains("4.0 MB/s")));
+            .any(|l| l.contains("↓ Download") && l.contains("3.0 MB/s")));
+        assert!(!lines.iter().any(|l| l.contains("Disk Read")));
 
-        // 4. Tab -> Wakeups
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        // 5. Mouse click directly on `5:Wakeups` tab on the Software section header!
+        let &(tab_y, tab_xs, _, _) = app
+            .sw_tab_hits
+            .iter()
+            .find(|(_, _, _, mode)| *mode == SoftwareMode::Wakeups)
+            .expect("Wakeups tab hit region recorded");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab_xs + 1,
+            row: tab_y,
+            modifiers: KeyModifiers::NONE,
+        });
         assert_eq!(app.sw_mode, SoftwareMode::Wakeups);
-        let lines = render_screen(&mut app, 125, 45);
-        assert!(lines.iter().any(|l| l.contains("Software · Wakeups")
-            && l.contains("240.0 /s")
-            && l.contains("4.8k")));
+        let lines = render_screen(&mut app, 130, 45);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Wakeups⁵") && l.contains("Wake/s")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("240.0/s") && l.contains("4.8k")));
     }
 
     #[test]
-    fn app_grouping_folds_helper_processes_and_g_toggles_flat_pids() {
+    fn app_grouping_folds_causal_children_while_keeping_unrelated_same_name_pids_separate() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut m = Metrics::default();
+        // Causal parent-child app tree: Cursor (500) -> Cursor Helper (501, ppid=500, workspace="macpow")
         m.top_processes.push(ProcessPower {
             pid: 500,
+            ppid: 1,
             name: "Cursor".into(),
             power_w: 0.6,
             energy_mj: 2000.0,
@@ -1631,30 +2205,60 @@ mod tests {
         });
         m.top_processes.push(ProcessPower {
             pid: 501,
+            ppid: 500,
             name: "Cursor Helper (Renderer)".into(),
+            context: "macpow".into(),
             power_w: 0.9,
             energy_mj: 3000.0,
             alive: true,
             phys_mem_bytes: 1536 * 1024 * 1024,
             ..Default::default()
         });
+        // Two unrelated `macpow` processes started in two separate zsh shells:
+        m.top_processes.push(ProcessPower {
+            pid: 801,
+            ppid: 301,
+            name: "macpow".into(),
+            power_w: 0.08,
+            energy_mj: 400.0,
+            alive: true,
+            phys_mem_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 802,
+            ppid: 302,
+            name: "macpow".into(),
+            power_w: 0.07,
+            energy_mj: 350.0,
+            alive: true,
+            phys_mem_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        });
 
         let mut app = App::new(250);
         app.update(m);
 
-        let lines = render_screen(&mut app, 120, 40);
-        assert!(lines.iter().any(|l| l.contains("Cursor (2 procs)")
-            && l.contains("2.00 GB")
-            && l.contains("1.500 W")));
+        let lines = render_screen(&mut app, 125, 40);
+        // Causal tree folds into one group rooted at pid 500 with workspace context tag:
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Cursor · macpow (pid 500, 2 procs)") && l.contains("1.500 W")));
         assert!(!lines.iter().any(|l| l.contains("Cursor Helper (Renderer)")));
+        // Unrelated `macpow` processes NEVER merge:
+        assert!(lines.iter().any(|l| l.contains("macpow (pid 801)")));
+        assert!(lines.iter().any(|l| l.contains("macpow (pid 802)")));
+        assert!(!lines
+            .iter()
+            .any(|l| l.contains("macpow (pid 801, 2 procs)")));
 
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         assert!(!app.grouped);
-        let lines = render_screen(&mut app, 120, 40);
+        let lines = render_screen(&mut app, 125, 40);
         assert!(lines.iter().any(|l| l.contains("Cursor (pid 500)")));
         assert!(lines
             .iter()
-            .any(|l| l.contains("Cursor Helper (Renderer) (pid 501)")));
+            .any(|l| l.contains("Cursor Helper (Renderer) · macpow (pid 501)")));
     }
 
     #[test]
@@ -1724,5 +2328,1997 @@ mod tests {
         let report = app.format_session_report();
         assert!(report.contains("# macpow Session Report — M5 Max Test"));
         assert!(report.contains("System Total:"));
+    }
+
+    #[test]
+    fn smc_kirchhoff_rails_decompose_rest_of_system_without_double_counting() {
+        let mut m = Metrics::default();
+        m.sys_power_w = 32.5;
+        m.soc.cpu_w = 5.0;
+        m.soc.gpu_w = 4.2;
+        m.soc.dram_w = 2.9;
+        m.soc.fabric_w = 5.8;
+        m.soc.total_w = 17.9;
+        m.backlight_power_w = 5.2;
+        m.wifi_power_w = 0.03;
+        // Measured SMC board shunts:
+        // VRM input = 9.3 + 7.5 + 2.4 + 5.5 = 24.7 W -> VRM loss = 24.7 - 17.9 = 6.80 W
+        m.smc_rails = SmcRails {
+            soc_vrm_w: 9.3,
+            mvr_3v8_w: 7.5,
+            pmic_master_w: 2.4,
+            pmic_slave_w: 5.5,
+            vrm_input_w: 24.7,
+            ssd_bank0_w: 0.40,
+            ssd_bank1_w: 0.42,
+            ssd_rail_w: 0.82,
+            rail_5v_w: 0.75,
+            keyboard_rail_w: Some(0.05),
+            audio_rail_w: Some(0.08),
+        };
+        m.fans.push(FanInfo {
+            id: 0,
+            name: "Fan 0".into(),
+            actual_rpm: 3000.0,
+            min_rpm: 2300.0,
+            max_rpm: 7800.0,
+            estimated_power_w: 0.06,
+            smc_power_w: Some(0.10),
+        });
+        m.temperatures.push(TempSensor {
+            key: "TPSP".into(),
+            category: "VRM".into(),
+            value_celsius: 59.0,
+            stale: false,
+        });
+        m.temperatures.push(TempSensor {
+            key: "Ts0P".into(),
+            category: "Trackpad".into(),
+            value_celsius: 35.0,
+            stale: false,
+        });
+
+        // Verify Kirchhoff sum:
+        // SoC 17.9 + VRM 6.8 + SSD 0.82 + Disp 5.2 + Kbd 0.05 + Audio 0.08 + Fans 0.10
+        // + 5V_IO (0.75 - 0.10 - 0.05 = 0.60) + WiFi 0.03 = 31.58 W -> Rest = 32.50 - 31.58 = 0.92 W
+        let mut app = App::new(250);
+        app.update(m);
+        app.collapsed.remove("peripherals");
+        app.collapsed.remove("human_io");
+        let lines = render_screen(&mut app, 130, 45);
+
+        assert!(lines.iter().any(|l| l.contains("VRM / PMIC (72% eff)")
+            && l.contains("6.800 W")
+            && l.contains("59°C")));
+        // SSD, Fans, Keyboard, Audio are measured via SMC (no `≈` prefix!):
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("SSD") && l.contains("0.820 W") && !l.contains("≈0.820 W")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("5V System Rail (IO)") && l.contains("0.600 W")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Trackpad / Palmrest") && l.contains("35°C")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Rest of System") && l.contains("≈0.920 W")));
+
+        // Expanding VRM shows live thermal-colored stage losses summing to 6.800 W:
+        app.collapsed.remove("vrm");
+        let lines = render_screen(&mut app, 130, 45);
+        // 9.3 / 24.7 * 6.8 = 2.560 W
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("SoC Buck VRM (PSVR · 9.3W in)") && l.contains("≈2.560 W")));
+    }
+
+    #[test]
+    fn energy_wh_and_mwh_right_edges_align_without_overflowing_into_sparkline() {
+        for &wh in &[
+            0.0, 0.06952, 0.2571, 0.77549, 0.99999, 1.468, 38.646, 999.999,
+        ] {
+            let exact = fmt_wh(wh);
+            let approx = format!("≈{}", exact.trim_start());
+            assert!(
+                exact.width() <= COL_TOT as usize,
+                "fmt_wh({wh}) = {exact:?} ({} cols) exceeds COL_TOT={COL_TOT}",
+                exact.width()
+            );
+            assert!(
+                approx.width() <= COL_TOT as usize,
+                "approx({wh}) = {approx:?} ({} cols) exceeds COL_TOT={COL_TOT}",
+                approx.width()
+            );
+        }
+        assert_eq!(fmt_wh(38.646).width(), fmt_wh(0.2571).width());
+
+        let mut m = Metrics::default();
+        m.sys_power_w = 30.0;
+        m.soc.total_w = 15.0;
+        m.soc.cpu_w = 15.0;
+        m.cumulative.sys_wh = 38.646;
+        m.cumulative.cpu_wh = 21.235;
+        m.cumulative.ssd_wh = 0.2571;
+        m.ssd_power_w = 0.106;
+        let mut app = App::new(250);
+        app.update(m);
+        let lines = render_screen(&mut app, 120, 35);
+        let sys_line = lines.iter().find(|l| l.contains("38.646 Wh")).unwrap();
+        let ssd_line = lines.iter().find(|l| l.contains("257.10 mWh")).unwrap();
+        let wh_end = sys_line.find("Wh").unwrap() + "Wh".len();
+        let mwh_end = ssd_line.find("mWh").unwrap() + "mWh".len();
+        // Compare display column positions (char width, not UTF-8 byte offsets due to `≈` / tree glyphs):
+        let wh_col = sys_line[..wh_end].width();
+        let mwh_col = ssd_line[..mwh_end].width();
+        assert_eq!(
+            wh_col, mwh_col,
+            "Wh and mWh must end on the exact same display column!\n  sys: {sys_line}\n  ssd: {ssd_line}"
+        );
+        let pct_pos = sys_line
+            .find("100%")
+            .expect("100% column present on System Total");
+        assert!(
+            pct_pos > wh_end,
+            "% column must appear immediately AFTER Total column: {sys_line}"
+        );
+    }
+
+    #[test]
+    fn procargs_context_extracts_cursor_workspaces_chrome_services_and_cli_scripts() {
+        use crate::process_power::parse_procargs_context;
+        assert_eq!(
+            parse_procargs_context(
+                "Cursor Helper (Plugin)",
+                &["Cursor Helper (Plugin): extension-host (user) macpow [4-5]".into()]
+            ),
+            "macpow"
+        );
+        assert_eq!(
+            parse_procargs_context(
+                "Google Chrome Helper",
+                &[
+                    "Google Chrome Helper".into(),
+                    "--type=utility".into(),
+                    "--utility-sub-type=network.mojom.NetworkService".into(),
+                ]
+            ),
+            "Network"
+        );
+        assert_eq!(
+            parse_procargs_context(
+                "rustc",
+                &[
+                    "rustc".into(),
+                    "--crate-name".into(),
+                    "macpow".into(),
+                    "--edition=2021".into(),
+                ]
+            ),
+            "macpow"
+        );
+        assert_eq!(
+            parse_procargs_context(
+                "node",
+                &[
+                    "node".into(),
+                    "/Users/dev/Projects/webapp/node_modules/.bin/next".into(),
+                ]
+            ),
+            "webapp · next"
+        );
+    }
+
+    #[test]
+    fn freq_and_compact_temp_range_have_clean_gap_without_sticking() {
+        let mut m = Metrics::default();
+        m.sys_power_w = 20.0;
+        m.soc.total_w = 10.0;
+        m.soc.gpu_w = 4.0;
+        m.soc.gpu_freq_mhz = 2258;
+        m.temperatures.push(TempSensor {
+            key: "Tg01".into(),
+            category: "GPU".into(),
+            value_celsius: 53.0,
+            stale: false,
+        });
+        m.temperatures.push(TempSensor {
+            key: "Tg02".into(),
+            category: "GPU".into(),
+            value_celsius: 69.0,
+            stale: false,
+        });
+        let mut app = App::new(250);
+        app.update(m);
+        let lines = render_screen(&mut app, 120, 35);
+        let gpu_line = lines.iter().find(|l| l.contains("2258 MHz")).unwrap();
+        assert!(
+            gpu_line.contains("53–69°C"),
+            "group temp should render compact range without parens: {gpu_line}"
+        );
+        assert!(
+            !gpu_line.contains("MHz53"),
+            "Freq and Temp must never touch without whitespace: {gpu_line}"
+        );
+        assert!(
+            gpu_line.contains("2258 MHz   53–69°C"),
+            "expected clean 3-space separation between 2258 MHz and 53–69°C: {gpu_line}"
+        );
+        assert_eq!(fmt_pct(0.0), "");
+        assert_eq!(fmt_pct(0.2), "  0%");
+        assert_eq!(fmt_pct(4.2), "  4%");
+        assert_eq!(fmt_pct(55.4), " 55%");
+        assert_eq!(fmt_pct(99.8), "100%");
+    }
+
+    #[test]
+    fn filter_mode_supports_left_right_expand_collapse_and_highlights_match() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::style::Color;
+        let mut m = Metrics::default();
+        m.sys_power_w = 10.0;
+        let pool_id = crate::process_power::system_pool_group_id("LegacyImporterHost");
+        for pid in [1704, 1705] {
+            m.top_processes.push(ProcessPower {
+                pid,
+                ppid: 1,
+                group_root_pid: pool_id,
+                group_root_name: "LegacyImporterHost".into(),
+                name: "LegacyImporterHost".into(),
+                power_w: 0.1,
+                energy_mj: 200.0,
+                alive: true,
+                phys_mem_bytes: 18 * 1024 * 1024,
+                ..Default::default()
+            });
+        }
+        let mut app = App::new(250);
+        app.update(m);
+        let _ = render_screen(&mut app, 120, 40);
+
+        // Enter live filter and type "porter" WITHOUT pressing Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "porter".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.filter_editing, "still in live filter editing mode");
+
+        // Verify collapsed group is selected and "porter" is highlighted in golden-amber!
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut hl_chars = String::new();
+        for y in 0..40 {
+            for x in 0..120 {
+                let cell = &buf[(x, y)];
+                if cell.bg == Color::Rgb(255, 210, 60) {
+                    hl_chars.push_str(cell.symbol());
+                }
+            }
+        }
+        assert_eq!(
+            hl_chars, "porter",
+            "matched substring should be highlighted"
+        );
+
+        // Press Right arrow WHILE filter_editing is true -> expands the group!
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let expanded = render_screen(&mut app, 120, 40);
+        assert!(
+            expanded
+                .iter()
+                .any(|l| l.contains("LegacyImporterHost (pid 1704)")),
+            "Right arrow in filter mode must expand tree node"
+        );
+
+        // Press Left arrow WHILE filter_editing is true -> collapses the group back!
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let recollapsed = render_screen(&mut app, 120, 40);
+        assert!(
+            !recollapsed
+                .iter()
+                .any(|l| l.contains("LegacyImporterHost (pid 1704)")),
+            "Left arrow in filter mode must collapse tree node"
+        );
+    }
+
+    #[test]
+    fn multi_window_app_builds_generalized_scope_role_and_ppid_hierarchy() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut m = Metrics::default();
+        m.sys_power_w = 12.0;
+        let mk = |pid: i32, ppid: i32, name: &str, ctx: &str, mb: u64| ProcessPower {
+            pid,
+            ppid,
+            group_root_pid: 100,
+            group_root_name: "StudioApp".into(),
+            name: name.into(),
+            context: ctx.into(),
+            power_w: 0.1,
+            energy_mj: mb as f64 * 10.0,
+            alive: true,
+            phys_mem_bytes: mb * 1024 * 1024,
+            ..Default::default()
+        };
+        m.top_processes.extend([
+            mk(100, 1, "StudioApp", "", 200),
+            mk(101, 100, "StudioApp Renderer", "", 900),
+            mk(102, 100, "StudioApp Renderer", "", 800),
+            mk(103, 100, "StudioApp Renderer", "", 700),
+            mk(110, 100, "StudioApp Plugin", "alpha", 300),
+            mk(111, 110, "lsp-worker", "semantic", 600),
+            mk(112, 100, "StudioApp Helper", "alpha · fileWatcher", 100),
+        ]);
+
+        let mut app = App::new(250);
+        app.sw_mode = SoftwareMode::Memory;
+        app.proc_slice = ProcessSlice::Cumulative;
+        app.update(m);
+        let _ = render_screen(&mut app, 120, 45);
+
+        // Select StudioApp via filter, then clear filter so we inspect normal unfiltered tree labels!
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "StudioApp".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let lvl1 = render_screen(&mut app, 120, 45);
+        assert!(
+            lvl1.iter()
+                .any(|l| l.contains("StudioApp Renderer (3 procs)")),
+            "3 leaf renderers must bucket into one role folder: {lvl1:#?}"
+        );
+        assert!(
+            lvl1.iter().any(|l| l.contains("alpha (3 procs)")),
+            "siblings sharing window/workspace scope 'alpha' must group into a scope folder: {lvl1:#?}"
+        );
+        assert!(
+            lvl1.iter()
+                .any(|l| l.contains("StudioApp · main (pid 100)")),
+            "root process itself appears as · main: {lvl1:#?}"
+        );
+        assert!(
+            !lvl1.iter().any(|l| l.contains("lsp-worker")),
+            "nested grandchild stays collapsed until drilled into"
+        );
+
+        // Drill down with arrow keys: Down -> StudioApp Renderer, Down -> alpha (3 procs), Right -> expand alpha!
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let lvl2 = render_screen(&mut app, 120, 45);
+        assert!(
+            lvl2.iter()
+                .any(|l| l.contains("StudioApp Plugin (pid 110, 2 procs)")),
+            "expanding scope folder reveals collapsible ppid subtree: {lvl2:#?}"
+        );
+        assert!(
+            lvl2.iter()
+                .any(|l| l.contains("StudioApp Helper · fileWatcher (pid 112)")),
+            "redundant 'alpha · ' scope prefix is stripped inside 'alpha' folder: {lvl2:#?}"
+        );
+
+        // Right moves into StudioApp Plugin (pid 110, 2 procs), next Right expands it to reveal self + lsp-worker!
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let lvl3 = render_screen(&mut app, 120, 45);
+        assert!(
+            lvl3.iter()
+                .any(|l| l.contains("StudioApp Plugin · self (pid 110)")),
+            "expanding parent helper shows its own footprint as · self: {lvl3:#?}"
+        );
+        assert!(
+            lvl3.iter()
+                .any(|l| l.contains("lsp-worker · semantic (pid 111)")),
+            "grandchild lsp-worker appears inside parent helper subtree: {lvl3:#?}"
+        );
+    }
+
+    #[test]
+    fn click_never_jumps_scroll_display_precedes_storage_and_window_badge_resolves() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut m = Metrics::default();
+        m.sys_power_w = 14.0;
+        // Windowed app vs headless background daemon + 25 extra processes so total_rows > vis_h
+        m.top_processes.push(ProcessPower {
+            pid: 500,
+            ppid: 1,
+            group_root_pid: 500,
+            group_root_name: "Safari".into(),
+            name: "Safari".into(),
+            window_count: 2,
+            power_w: 1.5,
+            energy_mj: 5000.0,
+            alive: true,
+            phys_mem_bytes: 512 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 501,
+            ppid: 500,
+            group_root_pid: 500,
+            group_root_name: "Safari".into(),
+            name: "WebContent".into(),
+            window_count: 0,
+            power_w: 0.5,
+            energy_mj: 1000.0,
+            alive: true,
+            phys_mem_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        });
+        for i in 0..25 {
+            m.top_processes.push(ProcessPower {
+                pid: 2000 + i,
+                ppid: 1,
+                name: format!("worker_{i:02}"),
+                power_w: 0.05,
+                energy_mj: (100 - i) as f64 * 10.0,
+                alive: true,
+                phys_mem_bytes: 16 * 1024 * 1024,
+                ..Default::default()
+            });
+        }
+
+        let mut app = App::new(250);
+        app.update(m);
+        let screen0 = render_screen(&mut app, 120, 26);
+
+        // 1. Display must precede Storage (SSD) in Hardware
+        let disp_pos = screen0
+            .iter()
+            .position(|l| l.contains("Display"))
+            .expect("Display row present");
+        let ssd_pos = screen0
+            .iter()
+            .position(|l| l.contains("Storage (SSD)"))
+            .expect("Storage row present");
+        assert!(
+            disp_pos < ssd_pos,
+            "Display ({disp_pos}) must appear above Storage ({ssd_pos})"
+        );
+
+        // 2. Clicking near the bottom of the visible viewport must NOT jump `tree_scroll`!
+        assert_eq!(app.tree_scroll, 0);
+        let click_row_y = app.tree_data_y + (app.tree_vis_h as u16) - 3;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 20,
+            row: click_row_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let _ = render_screen(&mut app, 120, 26);
+        assert_eq!(
+            app.tree_scroll, 0,
+            "clicking a visible row must never auto-scroll / jump viewport"
+        );
+
+        // 3. Window badge `❐ ` appears on windowed Safari group, not on headless worker_00,
+        //    and `selected_window_pid()` resolves to 500 even from child WebContent!
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "Safari".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let safari_screen = render_screen(&mut app, 120, 30);
+        assert!(
+            safari_screen.iter().any(|l| l.contains("Safari ❐")),
+            "windowed app must display ❐ indicator right after name: {safari_screen:#?}"
+        );
+        assert_eq!(app.selected_window_pid(), Some(500));
+
+        // Expand Safari and move onto headless WebContent child -> `w` still resolves parent Safari window (500)!
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 120, 30);
+        assert_eq!(
+            app.selected_window_pid(),
+            Some(500),
+            "pressing w on child helper inside windowed app should resolve parent app window"
+        );
+    }
+
+    #[test]
+    fn switching_tabs_keeps_selected_app_even_across_group_and_single_pid_shapes() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut m = Metrics::default();
+        m.sys_power_w = 10.0;
+        // Slack has 2 processes in Memory (`grp.row.712`), but ONLY 1 helper has Network bytes (`proc.713`)!
+        m.top_processes.push(ProcessPower {
+            pid: 712,
+            ppid: 1,
+            group_root_pid: 712,
+            group_root_name: "Slack".into(),
+            name: "Slack".into(),
+            window_count: 1,
+            power_w: 0.2,
+            energy_mj: 500.0,
+            alive: true,
+            phys_mem_bytes: 300 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 713,
+            ppid: 712,
+            group_root_pid: 712,
+            group_root_name: "Slack".into(),
+            name: "Slack Helper".into(),
+            context: "Network".into(),
+            power_w: 0.1,
+            energy_mj: 200.0,
+            net_rx_bps: 4096.0,
+            session_net_rx_bytes: 1_000_000,
+            alive: true,
+            phys_mem_bytes: 120 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 888,
+            ppid: 1,
+            group_root_pid: 888,
+            group_root_name: "Calendar".into(),
+            name: "Calendar".into(),
+            window_count: 1,
+            alive: true,
+            phys_mem_bytes: 90 * 1024 * 1024,
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 889,
+            ppid: 1,
+            group_root_pid: 889,
+            group_root_name: "Notes".into(),
+            name: "Notes".into(),
+            alive: true,
+            phys_mem_bytes: 80 * 1024 * 1024,
+            ..Default::default()
+        });
+        for i in 0..10 {
+            m.top_processes.push(ProcessPower {
+                pid: 3000 + i,
+                ppid: 1,
+                name: format!("other_{i}"),
+                power_w: 0.5,
+                energy_mj: 2000.0,
+                disk_read_bps: 2048.0,
+                session_disk_read_bytes: 500_000,
+                net_rx_bps: 8192.0,
+                session_net_rx_bytes: 5_000_000,
+                wakeups_per_sec: 12.0,
+                session_wakeups: 300,
+                alive: true,
+                phys_mem_bytes: 500 * 1024 * 1024,
+                ..Default::default()
+            });
+        }
+
+        let mut app = App::new(250);
+        app.sw_mode = SoftwareMode::Memory;
+        app.update(m);
+        let _ = render_screen(&mut app, 120, 45);
+
+        // Select Slack on Memory tab (`grp.row`), then clear filter
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "Slack".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.row_root_pids_cache[app.cursor], Some(712));
+
+        // Cycle through ALL 5 tabs (`m` × 5: Disk -> Network -> Wakeups -> Power -> Memory):
+        // Slack has 0 Disk and 0 Wakeups, yet MUST appear with zeros while selected
+        // (whereas unselected zero-I/O `Calendar` and `Notes` remain filtered out!).
+        for expected_mode in [
+            SoftwareMode::Disk,
+            SoftwareMode::Network,
+            SoftwareMode::Wakeups,
+            SoftwareMode::Power,
+            SoftwareMode::Memory,
+        ] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+            assert_eq!(app.sw_mode, expected_mode);
+            let lines = render_screen(&mut app, 120, 45);
+            assert_eq!(
+                app.row_root_pids_cache[app.cursor],
+                Some(712),
+                "Slack must stay selected on {expected_mode:?}"
+            );
+            if matches!(expected_mode, SoftwareMode::Disk | SoftwareMode::Wakeups) {
+                assert!(
+                    lines.iter().any(|l| l.contains("Slack")),
+                    "selected zero-activity Slack must be shown with zeros on {expected_mode:?}"
+                );
+                assert!(
+                    !lines.iter().any(|l| l.contains("Calendar"))
+                        && !lines.iter().any(|l| l.contains("Notes")),
+                    "unselected zero-activity apps must NOT clutter {expected_mode:?}"
+                );
+            }
+        }
+
+        // Now select zero-I/O `Calendar (pid 888)` on Memory, switch to Disk (`3`),
+        // verify it renders with `0 B/s` & `0 B`, then move cursor up onto `other_9`
+        // and confirm `Calendar` disappears immediately once no longer selected!
+        let cal_idx = app
+            .row_pids_cache
+            .iter()
+            .position(|&p| p == Some(888))
+            .expect("Calendar present on Memory tab");
+        app.cursor = cal_idx;
+        app.sync_cursor_key();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Disk);
+        let disk_with_cal = render_screen(&mut app, 120, 45);
+        assert_eq!(app.row_pids_cache[app.cursor], Some(888));
+        assert!(
+            disk_with_cal
+                .iter()
+                .any(|l| l.contains("Calendar") && l.contains("0 B/s") && l.contains("0 B")),
+            "Calendar must render with 0 B/s and 0 B on Disk tab:\n{disk_with_cal:#?}"
+        );
+        assert!(!disk_with_cal.iter().any(|l| l.contains("Notes")));
+
+        // Move cursor up (`k`) off `Calendar` onto `other_9`: `Calendar` vanishes cleanly!
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        let disk_after_move = render_screen(&mut app, 120, 45);
+        assert_eq!(app.row_pids_cache[app.cursor], Some(3009));
+        assert!(
+            !disk_after_move.iter().any(|l| l.contains("Calendar")),
+            "zero-disk Calendar must disappear once deselected"
+        );
+    }
+
+    #[test]
+    fn adapter_usb_pd_modes_and_mouse_chart_resize_work_cleanly() {
+        use crate::types::AdapterPdo;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut m = Metrics::default();
+        m.sys_power_w = 32.0;
+        m.adapter_power_w = 56.0;
+        m.adapter.connected = true;
+        m.adapter.watts = 65;
+        m.adapter.voltage_mv = 20_000;
+        m.adapter.current_ma = 3_250;
+        m.adapter.active_pdo_index = Some(4);
+        m.adapter.pdos = vec![
+            AdapterPdo {
+                index: 0,
+                voltage_mv: 5_000,
+                current_ma: 3_000,
+            },
+            AdapterPdo {
+                index: 1,
+                voltage_mv: 9_000,
+                current_ma: 3_000,
+            },
+            AdapterPdo {
+                index: 2,
+                voltage_mv: 12_000,
+                current_ma: 3_000,
+            },
+            AdapterPdo {
+                index: 3,
+                voltage_mv: 15_000,
+                current_ma: 3_000,
+            },
+            AdapterPdo {
+                index: 4,
+                voltage_mv: 20_000,
+                current_ma: 3_250,
+            },
+        ];
+        m.cumulative.adapter_smc_wh = 0.0;
+
+        let mut app = App::new(250);
+        app.collapsed.remove("adapter");
+        app.update(m.clone());
+        m.cumulative.adapter_smc_wh = 0.250; // 250 mWh charged in 20V mode
+        app.update(m);
+
+        let lines = render_screen(&mut app, 120, 40);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Power Adapter 65W (20.0V × 3.25A · 5 PD modes)")),
+            "adapter header should summarize negotiated mode and PD count: {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("USB-PD  5.0V × 3.00A (15W max)")),
+            "5V PDO listed inside Power Adapter: {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("USB-PD 20.0V × 3.25A (65W max) [active]")
+                    && l.contains("250.00 mWh")
+                    && l.contains("100%")),
+            "active 20V PDO shows accumulated Wh and 100% share: {lines:#?}"
+        );
+
+        // Mouse-drag top border of bottom chart upward to double its height (7 -> 14)!
+        assert_eq!(app.chart_slot_height, 7);
+        let cy = app.chart_top_y.expect("chart visible");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 40,
+            row: cy,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.dragging_chart_border);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 40,
+            row: 25, // 40 - 1 - 25 = 14 rows tall!
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 40,
+            row: 25,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.dragging_chart_border);
+        assert_eq!(app.chart_slot_height, 14);
+    }
+
+    #[test]
+    fn sticky_section_headers_displace_each_other_without_stacking() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let mut m = Metrics::default();
+        m.sys_power_w = 18.0;
+        m.adapter.connected = true;
+        m.adapter.watts = 65;
+        m.adapter.voltage_mv = 20_000;
+        m.adapter.current_ma = 3_250;
+        for i in 0..30 {
+            m.top_processes.push(ProcessPower {
+                pid: 4000 + i,
+                ppid: 1,
+                name: format!("app_{i:02}"),
+                power_w: 0.1,
+                energy_mj: (50 - i) as f64 * 10.0,
+                alive: true,
+                phys_mem_bytes: 32 * 1024 * 1024,
+                ..Default::default()
+            });
+        }
+
+        let mut app = App::new(250);
+        app.collapsed.clear(); // Expand Hardware so Hardware spans several rows too
+        app.update(m);
+
+        // 1. At top (`scroll == 0`), top row `lines[1]` is `Power Supply`
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let top_screen = render_screen(&mut app, 130, 22);
+        assert!(
+            top_screen[1].contains("Power Supply"),
+            "top row starts with Power Supply: {}",
+            top_screen[1]
+        );
+
+        // 2. Scroll down into middle of Hardware -> `Hardware` displaces `Power Supply` on `lines[1]`!
+        for _ in 0..10 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let hw_screen = render_screen(&mut app, 130, 22);
+        assert!(
+            hw_screen[1].contains("Hardware"),
+            "Hardware header sticks at lines[1], displacing Power Supply: {}",
+            hw_screen[1]
+        );
+        assert!(
+            !hw_screen[1].contains("Power Supply") && !hw_screen[2].contains("Power Supply"),
+            "Power Supply does not stack beneath or above Hardware"
+        );
+
+        // 3. Scroll down deep into Software (`End`) -> `Software [ Power (1) | ... ]` displaces `Hardware` on `lines[1]`!
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let sw_screen = render_screen(&mut app, 130, 22);
+        assert!(
+            sw_screen[1].contains("Software [ Power¹ | Memory² | Disk³ | Net⁴ | Wakeups⁵ ]"),
+            "Software header with superscript numbered tabs sticks at lines[1]: {}",
+            sw_screen[1]
+        );
+        assert!(
+            !sw_screen[2].contains("Hardware") && !sw_screen[2].contains("Power Supply"),
+            "earlier headers never stack under sticky Software header: {}",
+            sw_screen[2]
+        );
+
+        // 4. Clicking `Memory (2)` right on the sticky `Software` header at row `y = 1` switches tabs!
+        let (tab_y, tab_xs, _, _) = app
+            .sw_tab_hits
+            .iter()
+            .copied()
+            .find(|(_, _, _, mode)| *mode == SoftwareMode::Memory)
+            .expect("Memory (2) tab hit box registered on sticky header");
+        assert_eq!(tab_y, 1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab_xs + 2,
+            row: tab_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.sw_mode, SoftwareMode::Memory);
+    }
+
+    #[test]
+    fn network_mode_renders_remote_endpoints_sorts_slices_resets_and_navigates_every_row() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut m = Metrics::default();
+        m.sys_power_w = 12.0;
+        m.all_procs_net_bps = 113.0 * 1024.0;
+        m.all_procs_net_bytes = 100 * 1024 * 1024;
+
+        // Grouped multi-process app (`Cursor`: pid 500 + helper pid 501)
+        m.top_processes.push(ProcessPower {
+            pid: 500,
+            ppid: 1,
+            group_root_pid: 500,
+            group_root_name: "Cursor".into(),
+            name: "Cursor".into(),
+            window_count: 1,
+            alive: true,
+            net_rx_bps: 20.0 * 1024.0,
+            net_tx_bps: 10.0 * 1024.0,
+            session_net_rx_bytes: 50 * 1024 * 1024,
+            session_net_tx_bytes: 10 * 1024 * 1024,
+            net_endpoints: vec![NetEndpoint {
+                host: "amazonaws.com".into(),
+                rx_bps: 20.0 * 1024.0,
+                tx_bps: 10.0 * 1024.0,
+                session_rx_bytes: 50 * 1024 * 1024,
+                session_tx_bytes: 10 * 1024 * 1024,
+            }],
+            ..Default::default()
+        });
+        m.top_processes.push(ProcessPower {
+            pid: 501,
+            ppid: 500,
+            group_root_pid: 500,
+            group_root_name: "Cursor".into(),
+            name: "Cursor Helper".into(),
+            context: "Network".into(),
+            alive: true,
+            net_rx_bps: 60.0 * 1024.0,
+            net_tx_bps: 10.0 * 1024.0,
+            session_net_rx_bytes: 15 * 1024 * 1024,
+            session_net_tx_bytes: 5 * 1024 * 1024,
+            net_endpoints: vec![
+                NetEndpoint {
+                    host: "cloudflare.com".into(),
+                    rx_bps: 55.0 * 1024.0,
+                    tx_bps: 5.0 * 1024.0,
+                    session_rx_bytes: 8 * 1024 * 1024,
+                    session_tx_bytes: 2 * 1024 * 1024,
+                },
+                NetEndpoint {
+                    host: "github.com".into(),
+                    rx_bps: 5.0 * 1024.0,
+                    tx_bps: 5.0 * 1024.0,
+                    session_rx_bytes: 7 * 1024 * 1024,
+                    session_tx_bytes: 3 * 1024 * 1024,
+                },
+            ],
+            ..Default::default()
+        });
+        // Standalone daemon (`apsd`: 15 MB on `apple.com:5223` + 5 MB unattributed remainder -> `Other Hosts`!)
+        m.top_processes.push(ProcessPower {
+            pid: 379,
+            ppid: 1,
+            name: "apsd".into(),
+            alive: true,
+            net_rx_bps: 10.0 * 1024.0,
+            net_tx_bps: 3.0 * 1024.0,
+            session_net_rx_bytes: 16 * 1024 * 1024,
+            session_net_tx_bytes: 4 * 1024 * 1024,
+            net_endpoints: vec![NetEndpoint {
+                host: "apple.com:5223".into(),
+                rx_bps: 8.0 * 1024.0,
+                tx_bps: 2.0 * 1024.0,
+                session_rx_bytes: 12 * 1024 * 1024,
+                session_tx_bytes: 3 * 1024 * 1024,
+            }],
+            ..Default::default()
+        });
+
+        let mut app = App::new(250);
+        app.update(m);
+
+        // Switch to Network (`4`) and interactively expand `apsd (pid 379)`:
+        // Its `⇄ apple.com:5223` and `⇄ Other Hosts` rows must start collapsed (`▸ ⇄ ...`),
+        // with named `apple.com:5223` above `Other Hosts`!
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.sw_mode, SoftwareMode::Network);
+        let _ = render_screen(&mut app, 130, 55);
+
+        let apsd_idx = app
+            .row_labels_cache
+            .iter()
+            .position(|l| l.contains("apsd (pid 379)"))
+            .expect("apsd row visible");
+        app.cursor = apsd_idx;
+        app.sync_cursor_key();
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let apsd_expanded = render_screen(&mut app, 130, 55);
+        let apple_collapsed_pos = apsd_expanded
+            .iter()
+            .position(|l| l.contains("▸ ⇄ apple.com:5223"))
+            .expect("apple.com:5223 must start collapsed");
+        let other_collapsed_pos = apsd_expanded
+            .iter()
+            .position(|l| l.contains("▸ ⇄ Other Hosts") && l.contains("5.0 MB"))
+            .expect("unattributed 5.0 MB remainder must appear as collapsed ⇄ Other Hosts");
+        assert!(
+            apple_collapsed_pos < other_collapsed_pos,
+            "named host must appear above Other Hosts"
+        );
+
+        // Move onto `⇄ apple.com:5223` and press `Right` (`→`) to expand its Download & Upload!
+        let apple_idx = app
+            .row_labels_cache
+            .iter()
+            .position(|l| l == "⇄ apple.com:5223")
+            .expect("apple.com:5223 host row present");
+        app.cursor = apple_idx;
+        app.sync_cursor_key();
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let host_expanded = render_screen(&mut app, 130, 60);
+        assert!(
+            host_expanded
+                .iter()
+                .any(|l| l.contains("▾ ⇄ apple.com:5223")
+                    && l.contains("15%")
+                    && l.contains("10.0 KB/s")
+                    && l.contains("15.0 MB")),
+            "expanded apple.com:5223 header missing:\n{host_expanded:#?}"
+        );
+        // Verify child `├─ ↓ Download` (8.0 KB/s, 12.0 MB, 12%) and `└─ ↑ Upload` (2.0 KB/s, 3.0 MB, 3%)
+        // appear immediately beneath `▾ ⇄ apple.com:5223`!
+        let apple_line_pos = host_expanded
+            .iter()
+            .position(|l| l.contains("▾ ⇄ apple.com:5223"))
+            .unwrap();
+        let dl_line = &host_expanded[apple_line_pos + 1];
+        let ul_line = &host_expanded[apple_line_pos + 2];
+        assert!(
+            dl_line.contains("├─ ↓ Download")
+                && dl_line.contains("12%")
+                && dl_line.contains("8.0 KB/s")
+                && dl_line.contains("12.0 MB"),
+            "unexpected host ↓ Download row: {dl_line:?}"
+        );
+        assert!(
+            ul_line.contains("└─ ↑ Upload")
+                && ul_line.contains("3%")
+                && ul_line.contains("2.0 KB/s")
+                && ul_line.contains("3.0 MB"),
+            "unexpected host ↑ Upload row: {ul_line:?}"
+        );
+
+        // Navigate Down onto `↓ Download`, Down onto `↑ Upload`, Left back to `⇄ apple.com:5223`,
+        // and Left again to collapse `⇄ apple.com:5223`!
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 130, 60);
+        assert_eq!(app.cursor, apple_idx + 1);
+        assert_eq!(app.row_labels_cache[app.cursor], "↓ Download");
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 130, 60);
+        assert_eq!(app.cursor, apple_idx + 2);
+        assert_eq!(app.row_labels_cache[app.cursor], "↑ Upload");
+
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 130, 60);
+        assert_eq!(
+            app.cursor, apple_idx,
+            "Left on Upload child must jump back to parent host row"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let host_recollapsed = render_screen(&mut app, 130, 60);
+        assert!(
+            host_recollapsed
+                .iter()
+                .any(|l| l.contains("▸ ⇄ apple.com:5223")),
+            "second Left on expanded host row must collapse it"
+        );
+
+        // Now expand all (`+`) so AppGroup, SubNodes, PIDs, AND every `⇄ <host>` (including `Other Hosts`) expand!
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        let lines = render_screen(&mut app, 130, 80);
+
+        // Domain rows must NEVER display the desktop window badge `❐` (only app/process rows do),
+        // while `selected_window_pid()` still walks parent links to `Cursor` (pid 500)!
+        for line in lines.iter().filter(|l| l.contains("⇄ ")) {
+            assert!(
+                !line.contains('❐'),
+                "domain row must not render window badge ❐: {line:?}"
+            );
+        }
+        let aws_row_idx = app
+            .row_labels_cache
+            .iter()
+            .position(|l| l == "⇄ amazonaws.com")
+            .unwrap();
+        app.cursor = aws_row_idx + 1; // `↓ Download` under `⇄ amazonaws.com`
+        app.sync_cursor_key();
+        assert_eq!(
+            app.selected_window_pid(),
+            Some(500),
+            "pressing w on host Download child still resolves parent Cursor window"
+        );
+
+        // Verify `▾ ⇄ Other Hosts` expands into `↓ Download` (2.0 KB/s, 4.0 MB) and `↑ Upload` (1.0 KB/s, 1.0 MB):
+        let other_pos = lines
+            .iter()
+            .position(|l| {
+                l.contains("▾ ⇄ Other Hosts") && l.contains("3.0 KB/s") && l.contains("5.0 MB")
+            })
+            .expect("missing expanded Other Hosts row");
+        assert!(
+            lines[other_pos + 1].contains("├─ ↓ Download")
+                && lines[other_pos + 1].contains("2.0 KB/s")
+                && lines[other_pos + 1].contains("4.0 MB")
+        );
+        assert!(
+            lines[other_pos + 2].contains("└─ ↑ Upload")
+                && lines[other_pos + 2].contains("1.0 KB/s")
+                && lines[other_pos + 2].contains("1.0 MB")
+        );
+
+        // Verify remote hosts render with `%` share, live rate, session bytes, AND expanded Rx/Tx:
+        let aws_pos = lines
+            .iter()
+            .position(|l| {
+                l.contains("▾ ⇄ amazonaws.com")
+                    && l.contains("60%")
+                    && l.contains("30.0 KB/s")
+                    && l.contains("60.0 MB")
+            })
+            .expect("missing expanded amazonaws.com row");
+        assert!(
+            lines[aws_pos + 1].contains("├─ ↓ Download")
+                && lines[aws_pos + 1].contains("50%")
+                && lines[aws_pos + 1].contains("20.0 KB/s")
+                && lines[aws_pos + 1].contains("50.0 MB")
+        );
+        assert!(
+            lines[aws_pos + 2].contains("└─ ↑ Upload")
+                && lines[aws_pos + 2].contains("10%")
+                && lines[aws_pos + 2].contains("10.0 KB/s")
+                && lines[aws_pos + 2].contains("10.0 MB")
+        );
+        assert!(lines.iter().any(|l| l.contains("▾ ⇄ cloudflare.com")
+            && l.contains("60.0 KB/s")
+            && l.contains("10.0 MB")));
+        assert!(lines.iter().any(|l| l.contains("▾ ⇄ github.com")
+            && l.contains("10.0 KB/s")
+            && l.contains("10.0 MB")));
+
+        // Verify slice sorting (`s`):
+        // Default `Cumulative` (`sort:total`): amazonaws.com (60 MB) precedes cloudflare.com (10 MB)
+        let pos_aws_tot = lines
+            .iter()
+            .position(|l| l.contains("⇄ amazonaws.com"))
+            .unwrap();
+        let pos_cf_tot = lines
+            .iter()
+            .position(|l| l.contains("⇄ cloudflare.com"))
+            .unwrap();
+        assert!(pos_aws_tot < pos_cf_tot);
+
+        // Press `s` -> `ProcessSlice::Power` (`sort:rate`): cloudflare.com (60 KB/s) precedes amazonaws.com (30 KB/s)!
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(app.proc_slice, ProcessSlice::Power);
+        let rate_lines = render_screen(&mut app, 130, 75);
+        let pos_cf_rate = rate_lines
+            .iter()
+            .position(|l| l.contains("⇄ cloudflare.com"))
+            .unwrap();
+        let pos_aws_rate = rate_lines
+            .iter()
+            .position(|l| l.contains("⇄ amazonaws.com"))
+            .unwrap();
+        assert!(
+            pos_cf_rate < pos_aws_rate,
+            "in rate slice, 60 KB/s cloudflare.com must sort above 30 KB/s amazonaws.com"
+        );
+
+        // Press `s` again -> `ProcessSlice::Name` (`sort:name`): alphabetical A–Z
+        // (`apsd` precedes `Cursor`, and `amazonaws.com` < `cloudflare.com` < `github.com`)!
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(app.proc_slice, ProcessSlice::Name);
+        let name_lines = render_screen(&mut app, 130, 95);
+        assert!(
+            name_lines.iter().any(|l| l.contains("by name")),
+            "expected 'by name' in header: {name_lines:#?}"
+        );
+        let pos_apsd_name = app
+            .row_labels_cache
+            .iter()
+            .position(|l| l.starts_with("apsd (pid 379)"))
+            .unwrap();
+        let pos_cursor_name = app
+            .row_labels_cache
+            .iter()
+            .position(|l| l.starts_with("Cursor") && l.contains("2 procs)"))
+            .unwrap();
+        assert!(
+            pos_apsd_name < pos_cursor_name,
+            "in name slice, case-insensitive A–Z must put apsd before Cursor"
+        );
+        let pos_aws_name = name_lines
+            .iter()
+            .position(|l| l.contains("⇄ amazonaws.com"))
+            .unwrap();
+        let pos_cf_name = name_lines
+            .iter()
+            .position(|l| l.contains("⇄ cloudflare.com"))
+            .unwrap();
+        let pos_gh_name = name_lines
+            .iter()
+            .position(|l| l.contains("⇄ github.com"))
+            .unwrap();
+        assert!(pos_aws_name < pos_cf_name && pos_cf_name < pos_gh_name);
+
+        // Full cursor sweep across EVERY row (including all AppGroup, per-PID, and per-host Rx/Tx rows):
+        // Calling `render_screen` after EVERY keypress ensures `rebuild_visible_rows` never snaps
+        // the cursor back onto a parent row!
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let _ = render_screen(&mut app, 130, 75);
+        let usable_indices: Vec<usize> = (0..app.total_rows)
+            .filter(|&i| !app.row_is_sep[i])
+            .collect();
+        assert_eq!(app.cursor, usable_indices[0]);
+        for &expected_idx in usable_indices.iter().skip(1) {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            let _ = render_screen(&mut app, 130, 75);
+            assert_eq!(
+                app.cursor,
+                expected_idx,
+                "cursor got stuck or snapped at row {} ({:?})",
+                expected_idx,
+                app.row_labels_cache.get(expected_idx)
+            );
+        }
+        for &expected_idx in usable_indices.iter().rev().skip(1) {
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            let _ = render_screen(&mut app, 130, 75);
+            assert_eq!(app.cursor, expected_idx);
+        }
+
+        // Live domain filter (`/github`) matches processes by remote endpoint hostname!
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "github".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let filtered = render_screen(&mut app, 130, 45);
+        assert!(filtered.iter().any(|l| l.contains("Cursor")));
+        assert!(!filtered.iter().any(|l| l.contains("apsd (pid 379)")));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Session reset (`r`) baselines per-endpoint cumulative bytes too!
+        app.proc_slice = ProcessSlice::Cumulative;
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let after_reset = render_screen(&mut app, 130, 45);
+        assert!(
+            after_reset
+                .iter()
+                .any(|l| l.contains("(no process network I/O in this session)")),
+            "reset in Cumulative slice should zero prior endpoint bytes cleanly"
+        );
+    }
+
+    #[test]
+    fn slot_recycling_zero_pruning_uniform_compression_and_window_resize_prevent_unbounded_growth()
+    {
+        use std::sync::Arc;
+        let mut app = App::new(250);
+
+        // 1. Churn 1,000 short-lived processes + groups + network endpoints sequentially:
+        //    allocated slots MUST recycle in O(1) without unbounded `Box::leak` growth!
+        for wave in 0..1000i32 {
+            let root = 10_000 + wave * 2;
+            let child = root + 1;
+            let mut m = Metrics::default();
+            m.process_candidates = Arc::new(vec![
+                ProcessPower {
+                    pid: root,
+                    ppid: 1,
+                    group_root_pid: root,
+                    group_root_name: "ephemeral-build".into(),
+                    name: "cargo".into(),
+                    power_w: 1.5,
+                    energy_mj: 500.0,
+                    phys_mem_bytes: 32 * 1024 * 1024,
+                    net_rx_bps: 4_096.0,
+                    session_net_rx_bytes: 8_192,
+                    net_endpoints: vec![NetEndpoint {
+                        host: format!("edge-{wave}.example.com"),
+                        rx_bps: 4_096.0,
+                        tx_bps: 0.0,
+                        session_rx_bytes: 8_192,
+                        session_tx_bytes: 0,
+                    }],
+                    alive: true,
+                    ..Default::default()
+                },
+                ProcessPower {
+                    pid: child,
+                    ppid: root,
+                    group_root_pid: root,
+                    group_root_name: "ephemeral-build".into(),
+                    name: "rustc".into(),
+                    power_w: 2.0,
+                    energy_mj: 800.0,
+                    phys_mem_bytes: 64 * 1024 * 1024,
+                    alive: true,
+                    ..Default::default()
+                },
+            ]);
+            app.update(m);
+        }
+        // Final wave clears all ephemeral processes:
+        app.update(Metrics::default());
+
+        let (alloc_p, alloc_g, alloc_e) = app.session.allocated_slot_totals();
+        let (act_p, act_g, act_e) = app.session.active_slot_totals();
+        assert_eq!(
+            (act_p, act_g, act_e),
+            (0, 0, 0),
+            "all dead slots must evict"
+        );
+        assert!(
+            alloc_p <= 4 && alloc_g <= 2 && alloc_e <= 4,
+            "expected slot reuse across 1,000 waves, got allocated=({alloc_p}, {alloc_g}, {alloc_e})"
+        );
+
+        // 2. Constant RAM stays in `HistoryBuf::Uniform` (0 heap VecDeque), and transient
+        //    power that decays back to 0.0 across `max_history_len` ticks is pruned completely!
+        let mut app2 = App::new(250);
+        let cap = app2.session.max_history_len();
+        for tick in 0..(cap + 8) {
+            let mut m = Metrics::default();
+            m.process_candidates = Arc::new(vec![ProcessPower {
+                pid: 777,
+                ppid: 1,
+                name: "daemon".into(),
+                power_w: if tick == 0 { 2.5 } else { 0.0 },
+                energy_mj: 250.0,
+                phys_mem_bytes: 16 * 1024 * 1024,
+                alive: true,
+                ..Default::default()
+            }]);
+            app2.update(m);
+        }
+        let pkey = app2.session.proc_key_for(777);
+        let mkey = app2.session.proc_sub_key(777, 8);
+        assert!(
+            !app2.session.history.contains_key(pkey),
+            "all-zero decayed process series must be pruned from history"
+        );
+        assert!(
+            matches!(
+                app2.session.history.get(mkey),
+                Some(HistoryBuf::Uniform { .. })
+            ),
+            "unchanging process RAM must stay in zero-heap HistoryBuf::Uniform"
+        );
+
+        // 3. Window resize adapts `max_history_len` and trims samples exceeding new cap!
+        let _ = render_screen(&mut app2, 700, 30);
+        assert!(app2.session.max_history_len() >= 691);
+        for i in 0..700 {
+            app2.session.push_history("cpu", (i % 7 + 1) as f64);
+        }
+        assert!(app2.session.history["cpu"].len() > 500);
+        let _ = render_screen(&mut app2, 120, 30);
+        let shrunk_cap = app2.session.max_history_len();
+        assert!(
+            app2.session.history["cpu"].len() <= shrunk_cap,
+            "shrinking window back to standard width must trim excess history immediately"
+        );
+    }
+
+    #[test]
+    fn interactive_scroll_tab_switch_and_click_latency_quality_gate() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use std::sync::Arc;
+
+        // Build a heavy realistic 550-process Mac workload (multi-window apps,
+        // system worker pools, network endpoints, USB-PD profiles, SoC cores).
+        let mut procs: Vec<ProcessPower> = Vec::with_capacity(550);
+        for w in 0..40i32 {
+            let pid = 5000 + w;
+            procs.push(ProcessPower {
+                pid,
+                ppid: if w == 0 { 1 } else { 5000 },
+                group_root_pid: 5000,
+                group_root_name: "Cursor".into(),
+                name: if w == 0 {
+                    "Cursor".into()
+                } else {
+                    "Cursor Helper".into()
+                },
+                context: format!("ws-{} · ext-host", w % 5),
+                window_count: u16::from(w == 0),
+                power_w: 0.12,
+                energy_mj: 400.0 + w as f64 * 10.0,
+                phys_mem_bytes: 180 * 1024 * 1024,
+                disk_read_bps: 4096.0,
+                session_disk_read_bytes: 200_000,
+                net_rx_bps: 8192.0,
+                session_net_rx_bytes: 500_000,
+                net_endpoints: vec![
+                    NetEndpoint {
+                        host: "github.com".into(),
+                        rx_bps: 4096.0,
+                        tx_bps: 512.0,
+                        session_rx_bytes: 300_000,
+                        session_tx_bytes: 40_000,
+                    },
+                    NetEndpoint {
+                        host: "amazonaws.com".into(),
+                        rx_bps: 4096.0,
+                        tx_bps: 512.0,
+                        session_rx_bytes: 200_000,
+                        session_tx_bytes: 20_000,
+                    },
+                ],
+                wakeups_per_sec: 15.0,
+                session_wakeups: 400,
+                alive: true,
+                ..Default::default()
+            });
+        }
+        for i in 0..60i32 {
+            let pid = 6000 + i;
+            procs.push(ProcessPower {
+                pid,
+                ppid: 1,
+                group_root_pid: pid,
+                group_root_name: format!("App_{i:02}"),
+                name: format!("App_{i:02}"),
+                window_count: u16::from(i % 3 == 0),
+                power_w: (i % 7) as f32 * 0.08,
+                energy_mj: (i % 9) as f64 * 150.0,
+                phys_mem_bytes: (40 + i as u64) * 1024 * 1024,
+                disk_write_bps: if i % 2 == 0 { 2048.0 } else { 0.0 },
+                session_disk_write_bytes: if i % 2 == 0 { 100_000 } else { 0 },
+                net_rx_bps: if i % 3 == 0 { 2048.0 } else { 0.0 },
+                session_net_rx_bytes: if i % 3 == 0 { 150_000 } else { 0 },
+                wakeups_per_sec: if i % 2 == 1 { 8.0 } else { 0.0 },
+                session_wakeups: if i % 2 == 1 { 120 } else { 0 },
+                alive: true,
+                ..Default::default()
+            });
+        }
+        for i in 0..450i32 {
+            procs.push(ProcessPower {
+                pid: 10_000 + i,
+                ppid: 10_000,
+                group_root_pid: 10_000,
+                group_root_name: "LegacyImporterHost".into(),
+                name: "LegacyImporterHost".into(),
+                phys_mem_bytes: 4 * 1024 * 1024,
+                alive: true,
+                ..Default::default()
+            });
+        }
+
+        let mut app = App::new(250);
+        for tick in 0..20 {
+            let mut m = Metrics::default();
+            m.sys_power_w = 24.0 + (tick % 5) as f32;
+            m.all_procs_power_w = 9.5;
+            m.all_procs_energy_mj = 40_000.0;
+            m.all_procs_disk_bps = 120_000.0;
+            m.all_procs_disk_bytes = 9_000_000;
+            m.all_procs_net_bps = 350_000.0;
+            m.all_procs_net_bytes = 25_000_000;
+            m.all_procs_wakeups_per_sec = 900.0;
+            m.all_procs_wakeups = 30_000;
+            m.mem_used_gb = 64.0;
+            m.dram_gb = 128;
+            m.process_candidates = Arc::new(procs.clone());
+            app.update(m);
+        }
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(136, 45)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+
+        let percentile_us = |samples: &mut [u128], pct: usize| -> u128 {
+            samples.sort_unstable();
+            samples[(samples.len() * pct / 100).min(samples.len() - 1)]
+        };
+
+        // 1. Rapid keyboard + mouse-wheel scrolling (200 frames): must hit cached rows (0 rebuilds)!
+        let mut scroll_us = Vec::with_capacity(200);
+        for step in 0..200 {
+            let t0 = Instant::now();
+            match step % 6 {
+                0..=2 => {
+                    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+                }
+                3 => {
+                    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+                }
+                4 => {
+                    app.handle_mouse(MouseEvent {
+                        kind: MouseEventKind::ScrollUp,
+                        column: 30,
+                        row: 15,
+                        modifiers: KeyModifiers::NONE,
+                    });
+                }
+                _ => {
+                    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+                }
+            }
+            term.draw(|f| app.draw(f)).unwrap();
+            scroll_us.push(t0.elapsed().as_micros());
+        }
+        let scroll_p50 = percentile_us(&mut scroll_us, 50);
+        let scroll_p95 = percentile_us(&mut scroll_us, 95);
+
+        // 2. Select zero-disk `App_01` (pid 6001) on Memory tab and rapidly switch across all 5 tabs
+        //    + sort slices (100 frames), verifying selection NEVER drops and p95 stays instantaneous!
+        app.sw_mode = SoftwareMode::Memory;
+        term.draw(|f| app.draw(f)).unwrap();
+        let target_idx = app
+            .row_pids_cache
+            .iter()
+            .position(|&p| p == Some(6001))
+            .expect("App_01 visible on Memory tab");
+        app.cursor = target_idx;
+        app.sync_cursor_key();
+
+        let mut tab_us = Vec::with_capacity(100);
+        for step in 0..100 {
+            let t0 = Instant::now();
+            let ch = match step % 6 {
+                0 => '1',
+                1 => '2',
+                2 => '3',
+                3 => '4',
+                4 => '5',
+                _ => 's',
+            };
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            term.draw(|f| app.draw(f)).unwrap();
+            tab_us.push(t0.elapsed().as_micros());
+            assert_eq!(
+                app.row_pids_cache[app.cursor],
+                Some(6001),
+                "selected process dropped during rapid tab/sort storm at step {step}"
+            );
+        }
+        let tab_p50 = percentile_us(&mut tab_us, 50);
+        let tab_p95 = percentile_us(&mut tab_us, 95);
+
+        // 3. Rapid mouse clicking across different visible rows & disclosure triangles (150 frames)
+        let mut click_us = Vec::with_capacity(150);
+        for step in 0..150 {
+            let row_y = app.tree_data_y + 2 + (step as u16 % 22);
+            let col_x = if step % 7 == 0 { 4 } else { 28 };
+            let t0 = Instant::now();
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col_x,
+                row: row_y,
+                modifiers: KeyModifiers::NONE,
+            });
+            term.draw(|f| app.draw(f)).unwrap();
+            click_us.push(t0.elapsed().as_micros());
+        }
+        let click_p50 = percentile_us(&mut click_us, 50);
+        let click_p95 = percentile_us(&mut click_us, 95);
+
+        // 4. Dedicated Mouse-Wheel Trackpad Scrolling + Real ANSI `CrosstermBackend`
+        //    Escape-Sequence Serialization Benchmark (300 continuous wheel frames):
+        struct BenchAnsiBackend {
+            inner: ratatui::backend::CrosstermBackend<std::io::BufWriter<std::io::Sink>>,
+        }
+        impl ratatui::backend::Backend for BenchAnsiBackend {
+            fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+            where
+                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            {
+                self.inner.draw(content)
+            }
+            fn hide_cursor(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn show_cursor(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+                Ok(ratatui::layout::Position::new(0, 0))
+            }
+            fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+                &mut self,
+                _: P,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clear(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+                Ok(ratatui::layout::Size::new(136, 45))
+            }
+            fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+                Ok(ratatui::backend::WindowSize {
+                    columns_rows: ratatui::layout::Size::new(136, 45),
+                    pixels: ratatui::layout::Size::new(0, 0),
+                })
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                ratatui::backend::Backend::flush(&mut self.inner)
+            }
+        }
+
+        app.sw_mode = SoftwareMode::Memory;
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let mut ansi_term = ratatui::Terminal::new(BenchAnsiBackend {
+            inner: ratatui::backend::CrosstermBackend::new(std::io::BufWriter::with_capacity(
+                256 * 1024,
+                std::io::sink(),
+            )),
+        })
+        .unwrap();
+        ansi_term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.tree_scroll, 0);
+
+        // Verify the very first mouse-wheel tick scrolls `tree_scroll` immediately (0 dead-zone)!
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        });
+        ansi_term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(
+            app.tree_scroll, 3,
+            "first mouse wheel tick must scroll viewport immediately without dead-zone"
+        );
+
+        let mut wheel_ansi_us = Vec::with_capacity(300);
+        let wheel_wall_t0 = Instant::now();
+        for step in 0..300 {
+            let kind = if (step / 25) % 2 == 0 {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            };
+            let t0 = Instant::now();
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: 40,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            });
+            ansi_term.draw(|f| app.draw(f)).unwrap();
+            wheel_ansi_us.push(t0.elapsed().as_micros());
+        }
+        let wheel_wall_s = wheel_wall_t0.elapsed().as_secs_f64().max(1e-6);
+        let wheel_fps = 300.0 / wheel_wall_s;
+        let wheel_p50 = percentile_us(&mut wheel_ansi_us, 50);
+        let wheel_p95 = percentile_us(&mut wheel_ansi_us, 95);
+
+        eprintln!(
+            "[UI perf gate] 550 procs · key-scroll p50={scroll_p50}µs p95={scroll_p95}µs | mouse-wheel+ANSI p50={wheel_p50}µs p95={wheel_p95}µs ({wheel_fps:.0} FPS) | tab-switch p50={tab_p50}µs p95={tab_p95}µs | click p50={click_p50}µs p95={click_p95}µs"
+        );
+
+        // Enforce strict sub-millisecond / low-ms budgets in `--release` (run explicitly
+        // in `.github/workflows/ci.yml`), and generous anti-hang ceilings in unoptimized
+        // parallel debug test runs (`opt-level = 0`).
+        let (scroll_budget, wheel_ansi_budget, click_budget, tab_budget): (u128, u128, u128, u128) =
+            if cfg!(debug_assertions) {
+                (50_000, 80_000, 120_000, 200_000)
+            } else {
+                (2_500, 4_000, 3_500, 8_000)
+            };
+        assert!(
+            scroll_p95 <= scroll_budget,
+            "rapid scroll regression: p95={scroll_p95}µs exceeded {scroll_budget}µs"
+        );
+        assert!(
+            wheel_p95 <= wheel_ansi_budget,
+            "mouse-wheel ANSI render regression: p95={wheel_p95}µs exceeded {wheel_ansi_budget}µs ({wheel_fps:.0} FPS)"
+        );
+        assert!(
+            click_p95 <= click_budget,
+            "rapid row click regression: p95={click_p95}µs exceeded {click_budget}µs"
+        );
+        assert!(
+            tab_p95 <= tab_budget,
+            "rapid tab switch regression: p95={tab_p95}µs exceeded {tab_budget}µs"
+        );
+    }
+
+    #[test]
+    fn expand_all_hardware_and_software_subtrees_epistemic_and_narrow_layout_invariants() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut m = Metrics::default();
+        m.dram_gb = 64;
+        m.mem_used_gb = 42.5;
+        m.gpu_cores = 32;
+        m.swap_in_bps = 512.0 * 1024.0;
+        m.swap_out_bps = 128.0 * 1024.0;
+        m.mem_pressure = MemPressure::Warn;
+        m.thermal_pressure = ThermalPressure::Fair;
+        m.cpu_tier_names = vec!["Performance".into(), "Super".into()];
+        m.cpu_usage_pct = vec![40.0, 50.0, 75.0, 85.0];
+        m.cpu_high_tier = vec![false, false, true, true];
+        m.sys_power_w = 40.0;
+        m.adapter.connected = true;
+        m.adapter.watts = 96;
+        m.adapter.voltage_mv = 20_000;
+        m.adapter.current_ma = 4_800;
+        m.adapter_power_w = 45.0;
+        m.battery.present = true;
+        m.battery.external_connected = true;
+        m.battery.max_capacity = 100;
+        m.battery.percent = 85.0;
+        m.battery.drain_w = -5.0;
+        m.battery.health_pct = 94.0;
+        m.battery.cycle_count = 120;
+        m.battery.capacity_wh = 72.4;
+
+        m.soc.ecpu_clusters = vec![CpuCluster {
+            name: "PCluster".into(),
+            total_w: 2.0,
+            cores: vec![
+                CpuCore {
+                    name: "ECPU_0".into(),
+                    watts: 1.1,
+                },
+                CpuCore {
+                    name: "ECPU_1".into(),
+                    watts: 0.9,
+                },
+            ],
+        }];
+        m.soc.pcpu_cluster = CpuCluster {
+            name: "SCluster".into(),
+            total_w: 6.0,
+            cores: vec![
+                CpuCore {
+                    name: "PACC_0".into(),
+                    watts: 3.2,
+                },
+                CpuCore {
+                    name: "PACC_1".into(),
+                    watts: 2.8,
+                },
+            ],
+        };
+        m.soc.cores_estimated = true;
+        m.soc.cpu_w = 8.0;
+        m.soc.gpu_w = 5.0;
+        m.soc.gpu_util_device = 62;
+        m.soc.gpu_util_renderer = 58;
+        m.soc.gpu_util_tiler = 21;
+        m.soc.gpu_freq_mhz = 1100;
+        m.soc.ane_w = 0.6;
+        m.soc.ane_parts = vec![("ANE0".into(), 0.4), ("ANE1".into(), 0.2)];
+        m.soc.dram_w = 2.0;
+        m.soc.gpu_sram_w = 0.2;
+        m.soc.media_w = 0.15;
+        m.soc.isp_w = 0.08;
+        m.soc.display_soc_w = 0.3;
+        m.soc.display_ext_w = 0.4;
+        m.soc.pcie_w = 0.25;
+        m.soc.fabric_w = 1.5;
+        m.soc.compute_total();
+
+        m.smc_rails.vrm_input_w = m.soc.total_w + 3.5;
+        m.smc_rails.soc_vrm_w = 10.0;
+        m.smc_rails.mvr_3v8_w = 5.0;
+        m.smc_rails.pmic_master_w = 4.0;
+        m.smc_rails.pmic_slave_w = 2.98;
+        m.smc_rails.ssd_rail_w = 0.9;
+        m.smc_rails.ssd_bank0_w = 0.5;
+        m.smc_rails.ssd_bank1_w = 0.4;
+        m.smc_rails.rail_5v_w = 1.2;
+
+        m.display.available = true;
+        m.display.diagonal_inches = 16.0;
+        m.display.brightness_pct = 70.0;
+        m.display.nits = 500.0;
+        m.display.peak_nits = 1600.0;
+        m.display.refresh_hz = 120.0;
+        m.backlight_power_w = 2.8;
+        m.disk.read_bytes_per_sec = 4.0 * 1024.0 * 1024.0;
+        m.disk.write_bytes_per_sec = 2.0 * 1024.0 * 1024.0;
+
+        m.ethernet.connected = true;
+        m.ethernet.interface_name = "en7".into();
+        m.ethernet.link_speed_mbps = 2500;
+        m.eth_network.bytes_in_per_sec = 128.0 * 1024.0;
+        m.eth_network.bytes_out_per_sec = 64.0 * 1024.0;
+
+        m.wifi.connected = true;
+        m.wifi.interface_name = "en0".into();
+        m.wifi.rssi_dbm = -52;
+        m.wifi.noise_dbm = -92;
+        m.wifi.phy_mode = "802.11ax".into();
+        m.wifi.channel = "149".into();
+        m.wifi.tx_rate_mbps = 1200.0;
+        m.wifi_network.bytes_in_per_sec = 256.0 * 1024.0;
+        m.wifi_network.bytes_out_per_sec = 32.0 * 1024.0;
+
+        m.bluetooth_devices.push(BluetoothDevice {
+            name: "Magic Trackpad".into(),
+            minor_type: "Trackpad".into(),
+            batteries: vec![(String::new(), "91%".into())],
+            connected: true,
+        });
+        m.bluetooth_power_w = 0.02;
+
+        m.usb_devices = vec![
+            UsbDevice {
+                name: "Thunderbolt Hub".into(),
+                speed: 4,
+                power_ma: Some(500),
+                location_id: 0x0110_0000,
+                parent_location_id: 0,
+                ..Default::default()
+            },
+            UsbDevice {
+                name: "NVMe Enclosure".into(),
+                speed: 5,
+                power_ma: Some(900),
+                location_id: 0x0111_0000,
+                parent_location_id: 0x0110_0000,
+                bytes_read: 10 * 1024 * 1024,
+                bytes_written: 4 * 1024 * 1024,
+                ..Default::default()
+            },
+        ];
+        m.usb_power_per_port = vec![UsbPortPower {
+            port_index: 3,
+            power_w: 0.75,
+            sourcing: true,
+            location_id: 0x0990_0000,
+        }];
+        m.cumulative
+            .usb_device_rates
+            .insert(0x0111_0000, (2.0 * 1024.0 * 1024.0, 1024.0 * 1024.0));
+
+        m.fans = vec![
+            FanInfo {
+                id: 0,
+                name: "Left Fan".into(),
+                actual_rpm: 2400.0,
+                min_rpm: 1200.0,
+                max_rpm: 5800.0,
+                estimated_power_w: 0.12,
+                smc_power_w: None,
+            },
+            FanInfo {
+                id: 1,
+                name: "Right Fan".into(),
+                actual_rpm: 2450.0,
+                min_rpm: 1200.0,
+                max_rpm: 5800.0,
+                estimated_power_w: 0.13,
+                smc_power_w: Some(0.14),
+            },
+        ];
+        m.audio.device_active = true;
+        m.audio.playing = true;
+        m.audio.volume_pct = Some(50.0);
+        m.audio.estimated_power_w = 0.30;
+        m.keyboard.brightness_pct = 40.0;
+        m.keyboard.estimated_power_w = 0.08;
+        m.temperatures = vec![
+            TempSensor {
+                key: "Ts0P".into(),
+                category: "Trackpad".into(),
+                value_celsius: 31.0,
+                stale: false,
+            },
+            TempSensor {
+                key: "Ts1P".into(),
+                category: "Trackpad".into(),
+                value_celsius: 32.0,
+                stale: false,
+            },
+            TempSensor {
+                key: "TH0a".into(),
+                category: "SSD".into(),
+                value_celsius: 41.0,
+                stale: false,
+            },
+            TempSensor {
+                key: "TH1a".into(),
+                category: "SSD".into(),
+                value_celsius: 42.0,
+                stale: false,
+            },
+        ];
+
+        m.all_procs_power_w = 4.2;
+        m.all_procs_energy_mj = 12_000.0;
+        m.top_processes = vec![
+            ProcessPower {
+                pid: 900,
+                ppid: 1,
+                group_root_pid: 900,
+                group_root_name: "Studio".into(),
+                name: "Studio".into(),
+                window_count: 2,
+                power_w: 2.5,
+                pcpu_power_w: 1.2,
+                ecpu_power_w: 0.3,
+                gpu_power_w: 0.6,
+                dram_power_w: 0.25,
+                ssd_power_w: 0.15,
+                energy_mj: 8_000.0,
+                pcpu_energy_mj: 4_000.0,
+                ecpu_energy_mj: 1_000.0,
+                gpu_energy_mj: 2_000.0,
+                dram_energy_mj: 600.0,
+                ssd_energy_mj: 400.0,
+                phys_mem_bytes: 2 * 1024 * 1024 * 1024,
+                peak_mem_bytes: 3 * 1024 * 1024 * 1024,
+                session_pageins: 1_450,
+                disk_read_bps: 512.0 * 1024.0,
+                disk_write_bps: 256.0 * 1024.0,
+                session_disk_read_bytes: 8 * 1024 * 1024,
+                session_disk_write_bytes: 4 * 1024 * 1024,
+                net_rx_bps: 128.0 * 1024.0,
+                net_tx_bps: 32.0 * 1024.0,
+                session_net_rx_bytes: 2 * 1024 * 1024,
+                session_net_tx_bytes: 512 * 1024,
+                net_endpoints: vec![NetEndpoint {
+                    host: "api.github.com".into(),
+                    rx_bps: 128.0 * 1024.0,
+                    tx_bps: 32.0 * 1024.0,
+                    session_rx_bytes: 2 * 1024 * 1024,
+                    session_tx_bytes: 512 * 1024,
+                }],
+                wakeups_per_sec: 320.0,
+                session_wakeups: 9_600,
+                alive: true,
+                ..Default::default()
+            },
+            ProcessPower {
+                pid: 901,
+                ppid: 900,
+                group_root_pid: 900,
+                group_root_name: "Studio".into(),
+                name: "Studio Worker".into(),
+                context: "proj-alpha · Renderer".into(),
+                power_w: 1.7,
+                pcpu_power_w: 1.0,
+                gpu_power_w: 0.7,
+                energy_mj: 4_000.0,
+                pcpu_energy_mj: 2_500.0,
+                gpu_energy_mj: 1_500.0,
+                phys_mem_bytes: 512 * 1024 * 1024,
+                session_pageins: 200,
+                net_rx_bps: 64.0 * 1024.0,
+                session_net_rx_bytes: 1024 * 1024,
+                net_endpoints: vec![NetEndpoint {
+                    host: "apple.com".into(),
+                    rx_bps: 64.0 * 1024.0,
+                    tx_bps: 0.0,
+                    session_rx_bytes: 1024 * 1024,
+                    session_tx_bytes: 0,
+                }],
+                wakeups_per_sec: 80.0,
+                session_wakeups: 2_400,
+                alive: true,
+                ..Default::default()
+            },
+        ];
+
+        let mut app = App::new(250);
+        app.update(m.clone());
+        // Advance cumulative counters (`vrm_input_wh` > SoC Wh) and verify Kirchhoff conservation:
+        m.cumulative.sys_wh = 0.400;
+        m.cumulative.cpu_wh = 0.080;
+        m.cumulative.gpu_wh = 0.050;
+        m.cumulative.ane_wh = 0.006;
+        m.cumulative.dram_wh = 0.020;
+        m.cumulative.fabric_wh = 0.015;
+        m.cumulative.vrm_input_wh = 0.215;
+        m.cumulative.backlight_wh = 0.028;
+        m.cumulative.ssd_smc_wh = 0.009;
+        m.all_procs_energy_mj = 24_000.0;
+        m.top_processes[0].energy_mj = 16_000.0;
+        m.top_processes[1].energy_mj = 8_000.0;
+        app.update(m);
+
+        // Expand ALL subtrees (`+`) and render a tall viewport so every Hardware + Software row renders!
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        let lines = render_screen(&mut app, 136, 95);
+        let joined = lines.join("\n");
+
+        assert!(joined.contains("ECPU_0") && joined.contains("≈1.100 W"));
+        assert!(joined.contains("PACC_0") && joined.contains("≈3.200 W"));
+        assert!(joined.contains("ANE0") && joined.contains("GPU SRAM (SLC)"));
+        assert!(joined.contains("Media Engine") && joined.contains("Camera (ISP)"));
+        assert!(joined.contains("Display Engine (SoC)") && joined.contains("External Display"));
+        assert!(joined.contains("SSD Bank 0") && joined.contains("SSD Bank 1"));
+        assert!(joined.contains("Ethernet (en7, 2 Gbps)"));
+        assert!(joined.contains("WiFi (en0, -52 dBm, 802.11ax, ch149)"));
+        assert!(joined.contains("NVMe Enclosure") && joined.contains("Port 3 (unidentified)"));
+        assert!(joined.contains("5V System Rail (IO)") && joined.contains("≈"));
+        assert!(joined.contains("Sensor 0 (Ts0P)") && joined.contains("Sensor 1 (Ts1P)"));
+        assert!(
+            lines.iter().any(|l| l.contains("Rest of System")
+                && l.contains("≈")
+                && !l.contains("≈0.00 mWh")),
+            "Rest of System must show positive ≈mWh from phase-lag-free vrm_input_wh"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("All Processes") && l.contains("≈4.200 W")),
+            "All Processes power must carry ≈ prefix"
+        );
+
+        // Walk all remaining Software tabs while expanded (testing swp non-collision, VM Page-ins,
+        // subfolder Disk/Net/Wakeups, flat PID mode `g`, and sort slices `s`):
+        for key in ['2', '3', '4', '5'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+            let tab_lines = render_screen(&mut app, 136, 115).join("\n");
+            if key == '2' {
+                assert!(
+                    tab_lines.contains("swp 640K/s") && tab_lines.contains("42.5/64 GB"),
+                    "swap rate must never collide into Used RAM column: {tab_lines}"
+                );
+                assert!(tab_lines.contains("VM Page-ins"));
+            }
+            if key == '4' {
+                assert!(
+                    tab_lines.contains("⇄ api.github.com") && tab_lines.contains("⇄ apple.com")
+                );
+            }
+        }
+
+        // Flat PID mode (`g`) + sort cycling (`s`) + narrow terminal (`compact_tab_label`) + report (`y`):
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let narrow = render_screen(&mut app, 68, 30).join("\n");
+        assert!(
+            narrow.contains("Pwr¹"),
+            "narrow terminal uses compact_tab_label"
+        );
+
+        let report = app.format_session_report();
+        assert!(
+            report.contains("Studio (pid 900): ≈2.500 W, ≈"),
+            "session report must carry ≈ provenance on processes: {report}"
+        );
+
+        // Collapse all (`-`) restores compact tree cleanly:
+        app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+        let collapsed_lines = render_screen(&mut app, 136, 35);
+        assert!(collapsed_lines.len() == 35);
     }
 }

@@ -57,6 +57,11 @@ jobs:
       # The library must build without the TUI, that is without the `cli` feature.
       - run: cargo check --locked --no-default-features --lib
       - run: cargo build --release --locked
+      # Release-mode interactive UI latency, slot-recycling, CPU, Memory, Network (0 TCP),
+      # Disk (0 writes), and PTY frame-pacing quality gates + deterministic Criterion benchmarks.
+      - run: cargo test --release --locked --lib interactive_scroll_tab_switch_and_click_latency_quality_gate -- --nocapture
+      - run: cargo test --release --locked --test release_profile -- --nocapture
+      - run: cargo bench --locked --bench ui_and_pipeline -- --warm-up-time 1 --measurement-time 1
       # Packs the crate exactly as `cargo publish` would and builds it from the package,
       # so a file missing from the include list fails here and not at release time.
       - run: cargo package --locked
@@ -88,6 +93,9 @@ jobs:
       # from the tagged sources and the locked dependencies, nothing else.
       - run: cargo build --release --locked
       - run: ./target/release/macpow --version
+      - run: cargo test --release --locked --lib interactive_scroll_tab_switch_and_click_latency_quality_gate -- --nocapture
+      - run: cargo test --release --locked --test release_profile -- --nocapture
+      - run: cargo bench --locked --bench ui_and_pipeline -- --warm-up-time 1 --measurement-time 1
       - name: Package
         run: |
           # File name and layout are what [package.metadata.binstall] in Cargo.toml

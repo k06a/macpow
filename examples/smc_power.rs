@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use macpow::smc::SmcConnection;
 
 fn main() {

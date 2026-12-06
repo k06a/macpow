@@ -177,6 +177,19 @@ pub fn list_power_assertions() -> Vec<PowerAssertion> {
     unsafe { list_assertions_inner().unwrap_or_default() }
 }
 
+pub fn is_playback_assertion_name(name: &str) -> bool {
+    if name.contains("AudioTap") || name.contains(".context.preventuseridlesleep") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("playing")
+        || lower.contains("playback")
+        || lower.contains("webmedia")
+        || lower.contains("nowplaying")
+        || lower.contains("videowakelock")
+        || lower.contains("com.apple.avkit")
+}
+
 /// Single-call IOPM reader for TUI mode: extracts `(audio_active, audio_playing)`
 /// AND returns only active sleep/display-preventing assertions (`PreventUserIdleSystemSleep`,
 /// `PreventUserIdleDisplaySleep`, `PreventSystemSleep`, `NoIdleSleepAssertion`,
@@ -186,7 +199,6 @@ pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
     unsafe {
         use core_foundation::base::TCFType;
         use core_foundation::number::CFNumber;
-        use core_foundation::string::CFString;
 
         let mut dict: CFDictionaryRef = std::ptr::null();
         let kr = IOPMCopyAssertionsByProcess(&mut dict);
@@ -206,11 +218,6 @@ pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
             keys.as_mut_ptr(),
             vals.as_mut_ptr(),
         );
-
-        let speaker_needle = CFString::new("BuiltInSpeakerDevice");
-        let audio_out_needle = CFString::new("audio-out");
-        let tap_needle = CFString::new("AudioTap");
-        let assert_name_key = CFString::new("AssertName");
 
         let mut device_active = false;
         let mut playing = false;
@@ -235,27 +242,18 @@ pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
                 if entry.is_null() {
                     continue;
                 }
-                let raw_name = core_foundation_sys::dictionary::CFDictionaryGetValue(
-                    entry,
-                    assert_name_key.as_concrete_TypeRef() as _,
-                );
-                if !raw_name.is_null()
-                    && core_foundation_sys::base::CFGetTypeID(raw_name)
-                        == core_foundation_sys::string::CFStringGetTypeID()
-                {
-                    let s = raw_name as core_foundation_sys::string::CFStringRef;
-                    let has = |needle: &CFString| {
-                        let r = core_foundation_sys::string::CFStringFind(
-                            s,
-                            needle.as_concrete_TypeRef(),
-                            0,
-                        );
-                        r.length > 0
-                    };
-                    if !device_active && (has(&speaker_needle) || has(&audio_out_needle)) {
+                // Skip deactivated/released assertions (`AssertLevel == 0`).
+                if cf_utils::cfdict_get_i64(entry, "AssertLevel") == Some(0) {
+                    continue;
+                }
+                let aname = cf_utils::cfdict_get_string(entry, "AssertName").unwrap_or_default();
+                if !aname.is_empty() {
+                    if !device_active
+                        && (aname.contains("BuiltInSpeakerDevice") || aname.contains("audio-out"))
+                    {
                         device_active = true;
                     }
-                    if !playing && has(&tap_needle) {
+                    if !playing && is_playback_assertion_name(&aname) {
                         playing = true;
                     }
                 }
@@ -271,8 +269,6 @@ pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
                             | "NoIdleSleepAssertion"
                             | "NoDisplaySleepAssertion"
                     ) {
-                        let aname =
-                            cf_utils::cfdict_get_string(entry, "AssertName").unwrap_or_default();
                         sleep_blockers.push(PowerAssertion {
                             name: aname,
                             assertion_type: atype,
@@ -290,78 +286,8 @@ pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
 
 /// Fast path for callers that only need `(device_active, playing)`.
 pub fn read_audio_assertion_flags() -> (bool, bool) {
-    unsafe {
-        use core_foundation::base::TCFType;
-        use core_foundation::string::CFString;
-
-        let mut dict: CFDictionaryRef = std::ptr::null();
-        let kr = IOPMCopyAssertionsByProcess(&mut dict);
-        if kr != 0 || dict.is_null() {
-            return (false, false);
-        }
-        let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
-        if count == 0 {
-            cf_utils::cf_release(dict as _);
-            return (false, false);
-        }
-
-        let mut vals = vec![std::ptr::null(); count as usize];
-        core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
-            dict,
-            std::ptr::null_mut(),
-            vals.as_mut_ptr(),
-        );
-
-        let speaker_needle = CFString::new("BuiltInSpeakerDevice");
-        let audio_out_needle = CFString::new("audio-out");
-        let tap_needle = CFString::new("AudioTap");
-        let assert_name_key = CFString::new("AssertName");
-
-        let mut device_active = false;
-        let mut playing = false;
-
-        'outer: for val in vals {
-            let arr = val as CFArrayRef;
-            let arr_len = cf_utils::cfarray_len(arr);
-            for j in 0..arr_len {
-                let entry = cf_utils::cfarray_get(arr, j) as CFDictionaryRef;
-                if entry.is_null() {
-                    continue;
-                }
-                let raw_name = core_foundation_sys::dictionary::CFDictionaryGetValue(
-                    entry,
-                    assert_name_key.as_concrete_TypeRef() as _,
-                );
-                if raw_name.is_null()
-                    || core_foundation_sys::base::CFGetTypeID(raw_name)
-                        != core_foundation_sys::string::CFStringGetTypeID()
-                {
-                    continue;
-                }
-                let s = raw_name as core_foundation_sys::string::CFStringRef;
-                let has = |needle: &CFString| {
-                    let r = core_foundation_sys::string::CFStringFind(
-                        s,
-                        needle.as_concrete_TypeRef(),
-                        0,
-                    );
-                    r.length > 0
-                };
-                if !device_active && (has(&speaker_needle) || has(&audio_out_needle)) {
-                    device_active = true;
-                }
-                if !playing && has(&tap_needle) {
-                    playing = true;
-                }
-                if device_active && playing {
-                    break 'outer;
-                }
-            }
-        }
-
-        cf_utils::cf_release(dict as _);
-        (device_active, playing)
-    }
+    let (active, playing, _) = read_audio_and_sleep_assertions();
+    (active, playing)
 }
 
 unsafe fn list_assertions_inner() -> Option<Vec<PowerAssertion>> {
@@ -1003,20 +929,6 @@ mod network_tests {
 /// minutes, and every reading starts a `pmset` process.
 pub const BLUETOOTH_POLL_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Whether a reading is due at `now`; if so, the next one is scheduled a
-/// period later. Kept for unit-tested cadence scheduling.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn bluetooth_poll_due(
-    next_poll: &mut std::time::Instant,
-    now: std::time::Instant,
-) -> bool {
-    if now < *next_poll {
-        return false;
-    }
-    *next_poll = now + BLUETOOTH_POLL_PERIOD;
-    true
-}
-
 pub fn read_bluetooth_devices() -> Vec<BluetoothDevice> {
     let output = match command_output_timeout(
         "/usr/bin/pmset",
@@ -1258,39 +1170,6 @@ mod bluetooth_tests {
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].name, "é Keyboard");
         assert_eq!(devices[0].batteries[0].1, "80%");
-    }
-
-    #[test]
-    fn accessories_are_read_once_per_period_not_once_per_tick() {
-        use super::{bluetooth_poll_due, BLUETOOTH_POLL_PERIOD};
-        use std::time::{Duration, Instant};
-
-        let start = Instant::now();
-        let mut next_poll = start;
-        let tick = Duration::from_millis(250);
-        let read_at: Vec<Duration> = (0..=120)
-            .map(|i| tick * i)
-            .filter(|&t| bluetooth_poll_due(&mut next_poll, start + t))
-            .collect();
-
-        // 30 s of 250 ms ticks: the first tick reads, then one per period.
-        let period = BLUETOOTH_POLL_PERIOD;
-        assert_eq!(read_at, [Duration::ZERO, period, period * 2, period * 3]);
-    }
-
-    #[test]
-    fn a_late_tick_does_not_trigger_a_burst_of_readings() {
-        use super::{bluetooth_poll_due, BLUETOOTH_POLL_PERIOD};
-        use std::time::Instant;
-
-        let start = Instant::now();
-        let mut next_poll = start;
-        assert!(bluetooth_poll_due(&mut next_poll, start));
-        // The thread was held up for five periods (sleep, a stuck pmset).
-        let late = start + BLUETOOTH_POLL_PERIOD * 5;
-        assert!(bluetooth_poll_due(&mut next_poll, late));
-        assert!(!bluetooth_poll_due(&mut next_poll, late));
-        assert_eq!(next_poll, late + BLUETOOTH_POLL_PERIOD);
     }
 
     #[test]

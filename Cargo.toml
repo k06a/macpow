@@ -1,6 +1,6 @@
 [package]
 name = "macpow"
-version = "0.1.22"
+version = "0.2.0"
 edition = "2021"
 # Oldest Rust that builds the locked dependency tree: darling 0.23 and instability 0.3.12
 # (both pulled in by ratatui) declare 1.88. Raise it when a dependency update requires it.
@@ -22,7 +22,9 @@ include = [
     "/Cargo.toml",
     "/Cargo.lock",
     "/README.md",
+    "/ARCHITECTURE.md",
     "/LICENSE",
+    "!**/.DS_Store",
 ]
 
 [lib]
@@ -74,6 +76,11 @@ criterion = { version = "0.5", default-features = false, features = ["cargo_benc
 [[bench]]
 name = "data_sources"
 harness = false
+
+[[bench]]
+name = "ui_and_pipeline"
+harness = false
+required-features = ["cli"]
 
 # Every line here buys download and on-disk size. `strip`, `lto` and `codegen-units` cost
 # no speed: 20 s of `macpow --json` takes the same CPU time with and without them, because

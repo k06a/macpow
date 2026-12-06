@@ -34,8 +34,7 @@ fn cpu_and_memory_are_sampled_without_the_smc() {
     );
 
     let sampler = Sampler::new(100);
-    // SAFETY: sysconf takes no pointers and has no preconditions.
-    let logical_cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as usize;
+    let logical_cpus = std::thread::available_parallelism().unwrap().get();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut m = sampler.snapshot();
     // CPU usage needs two tick readings, one sampling interval apart.

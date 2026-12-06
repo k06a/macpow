@@ -1,21 +1,18 @@
-mod app;
-mod ui;
-
+use macpow::app::App;
 use macpow::metrics::{Sampler, SamplerOptions};
 use macpow::types::Metrics;
 
 use anyhow::Result;
-use app::App;
 use clap::Parser;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell;
 use ratatui::crossterm::cursor::Show;
-use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
-};
+use ratatui::crossterm::event::{self, DisableMouseCapture, Event, KeyEventKind};
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::crossterm::ExecutableCommand;
+use ratatui::layout::{Position, Size};
 use ratatui::Terminal;
 use std::io::{self, stdout, Write};
 use std::mem::ManuallyDrop;
@@ -158,7 +155,15 @@ impl TuiMode {
         // Raw mode is on: from here an early return has to undo it.
         let mode = TuiMode;
         stdout().execute(EnterAlternateScreen)?;
-        stdout().execute(EnableMouseCapture)?;
+        // Enable button clicks + wheel (?1000h), button-held drag for chart
+        // border resizing (?1002h), and SGR extended coordinates (?1006h),
+        // omitting ?1003h (any-event motion) so unpressed mouse hover never
+        // floods stdin with 120–240 events/s.
+        {
+            let mut out = stdout();
+            out.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+            out.flush()?;
+        }
         Ok(mode)
     }
 }
@@ -274,11 +279,17 @@ fn wait_for_terminal(fd: libc::c_int, timeout: Duration) -> io::Result<TerminalI
     if poll_fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         return Ok(TerminalInput::Gone);
     }
-    Ok(if poll_fd.revents & libc::POLLIN != 0 {
-        TerminalInput::Ready
-    } else {
-        TerminalInput::Quiet
-    })
+    if poll_fd.revents & libc::POLLIN != 0 {
+        let mut avail: libc::c_int = 0;
+        // On macOS XNU PTYs, `ptmx_close` can wake `poll(POLLIN)` at EOF a few
+        // microseconds before `POLLHUP` is visible (`POLLIN` set with 0 readable
+        // bytes). Detect EOF via `FIONREAD == 0` so crossterm never spins on `read() == 0`.
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) } == 0 && avail == 0 {
+            return Ok(TerminalInput::Gone);
+        }
+        return Ok(TerminalInput::Ready);
+    }
+    Ok(TerminalInput::Quiet)
 }
 
 /// The descriptor crossterm reads the keyboard from, if the TUI can watch it:
@@ -296,7 +307,13 @@ fn watched_keyboard() -> Option<libc::c_int> {
     }
     match wait_for_terminal(libc::STDIN_FILENO, Duration::ZERO) {
         Ok(TerminalInput::Ready | TerminalInput::Quiet) => Some(libc::STDIN_FILENO),
-        Ok(TerminalInput::Gone) | Err(_) => None,
+        Ok(TerminalInput::Gone) => {
+            // Terminal closed while samplers were starting: mark TERMINATE so
+            // we exit cleanly instead of falling through to crossterm on a dead PTY!
+            TERMINATE.store(true, Ordering::Relaxed);
+            Some(libc::STDIN_FILENO)
+        }
+        Err(_) => None,
     }
 }
 
@@ -307,36 +324,152 @@ fn watched_keyboard() -> Option<libc::c_int> {
 /// `keyboard` is what [`watched_keyboard`] found when the TUI started. Asking
 /// again here would be asking a terminal that may be gone by now, and one that
 /// is gone no longer counts as a terminal.
-fn next_event(deadline: Instant, keyboard: Option<libc::c_int>) -> io::Result<Option<Event>> {
-    // Not waited for the first time round: crossterm may hold events it has
-    // already parsed, and the keyboard is looked at once even when the
-    // deadline has passed, so that slow frames cannot starve it.
+fn next_event(
+    deadline: Instant,
+    keyboard: Option<libc::c_int>,
+    has_buffered: &mut bool,
+) -> io::Result<Option<Event>> {
     let mut wait = Duration::ZERO;
     loop {
-        let crossterm_wait = match keyboard {
+        match keyboard {
             Some(fd) => {
-                if wait_for_terminal(fd, wait)? == TerminalInput::Gone {
-                    // Nobody is left to tell us to stop.
+                let state = wait_for_terminal(fd, wait)?;
+                if state == TerminalInput::Gone {
                     TERMINATE.store(true, Ordering::Relaxed);
                 }
-                // Checked before crossterm is asked, not only after: the
-                // signal that set it may be the SIGHUP of a terminal on its
-                // way out, which crossterm must not be given to read.
                 if TERMINATE.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
-                Duration::ZERO
+                if state == TerminalInput::Ready || *has_buffered {
+                    if event::poll(Duration::ZERO)? {
+                        *has_buffered = true;
+                        return event::read().map(Some);
+                    }
+                    *has_buffered = false;
+                }
             }
-            None => wait,
-        };
-        if event::poll(crossterm_wait)? {
-            return event::read().map(Some);
+            None => {
+                if event::poll(wait)? {
+                    return event::read().map(Some);
+                }
+            }
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || TERMINATE.load(Ordering::Relaxed) {
             return Ok(None);
         }
         wait = left.min(SIGNAL_CHECK);
+    }
+}
+
+/// Drains any additional events already buffered inside crossterm's parser
+/// (or newly queued on `keyboard`) immediately after `next_event` read one
+/// event, checking `wait_for_terminal` before each poll so a sudden hangup
+/// never reaches crossterm.
+fn poll_buffered_or_ready_event(
+    keyboard: Option<libc::c_int>,
+    has_buffered: &mut bool,
+) -> io::Result<Option<Event>> {
+    if let Some(fd) = keyboard {
+        let state = wait_for_terminal(fd, Duration::ZERO)?;
+        if state == TerminalInput::Gone {
+            TERMINATE.store(true, Ordering::Relaxed);
+            *has_buffered = false;
+            return Ok(None);
+        }
+        if TERMINATE.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if state != TerminalInput::Ready && !*has_buffered {
+            return Ok(None);
+        }
+    }
+    if event::poll(Duration::ZERO)? {
+        *has_buffered = true;
+        return event::read().map(Some);
+    }
+    *has_buffered = false;
+    Ok(None)
+}
+
+/// Buffered TTY backend wrapping `CrosstermBackend<BufWriter<Stdout>>`:
+/// 1. Accumulates each full frame inside a 256 KB user-space buffer wrapped in
+///    DEC Mode 2026 synchronized update sequences (`\x1b[?2026h`..`\x1b[?2026l`),
+///    collapsing ~200 per-cell `write(1, ...)` syscalls into a single flush.
+/// 2. Queries window dimensions via `ioctl(STDOUT_FILENO, TIOCGWINSZ)` directly
+///    on fd 1 instead of `crossterm::terminal::size()`, avoiding `open("/dev/tty")`
+///    `devfs` vnode lock stalls on macOS.
+struct FastTtyBackend<W: Write = io::BufWriter<io::Stdout>> {
+    inner: CrosstermBackend<W>,
+}
+
+impl FastTtyBackend<io::BufWriter<io::Stdout>> {
+    fn new() -> Self {
+        Self {
+            inner: CrosstermBackend::new(io::BufWriter::with_capacity(256 * 1024, stdout())),
+        }
+    }
+}
+
+impl<W: Write> Backend for FastTtyBackend<W> {
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        self.inner.write_all(b"\x1b[?2026h")?;
+        self.inner.draw(content)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            Ok(Size::new(ws.ws_col, ws.ws_row))
+        } else {
+            self.inner.size()
+        }
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            Ok(WindowSize {
+                columns_rows: Size::new(ws.ws_col, ws.ws_row),
+                pixels: Size::new(ws.ws_xpixel, ws.ws_ypixel),
+            })
+        } else {
+            self.inner.window_size()
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.write_all(b"\x1b[?2026l")?;
+        Backend::flush(&mut self.inner)
     }
 }
 
@@ -354,10 +487,11 @@ fn run_tui(interval_ms: u64) -> Result<()> {
     // which `restore_terminal` does as well, and it reports a failure with
     // `eprintln!`: that panics when stderr is a terminal that has gone away,
     // and the TUI would end with a panic instead of ending quietly.
-    let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(stdout()))?);
+    let mut terminal = ManuallyDrop::new(Terminal::new(FastTtyBackend::new())?);
     let mut app = App::new(interval_ms);
     // Show the still empty screen before starting the sampler: its start-up
     // reads take several hundred milliseconds.
+    let _ = app.take_dirty();
     terminal.draw(|f| app.draw(f))?;
     let sampler = start_sampler(interval_ms, App::SAMPLER_OPTIONS);
     let keyboard = watched_keyboard();
@@ -365,6 +499,12 @@ fn run_tui(interval_ms: u64) -> Result<()> {
     // Quick initial snapshot shortly after startup so sources that read
     // immediately (Battery, SMC, Display, Keyboard, Memory, WiFi) appear
     // without waiting a full `--interval`.
+    // Cap interactive redraws at 125 FPS (8 ms — ProMotion 120 Hz VSync) with
+    // 0 ms latency on the first input after idle, coalescing 250–500 Hz MacBook
+    // trackpad inertia wheel bursts so terminal emulators never build a backlog.
+    const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+    let mut last_draw_at = Instant::now() - MIN_FRAME_INTERVAL;
+    let mut has_buffered_input = false;
     let mut next_sample = Instant::now() + Duration::from_millis(50).min(sample_period);
     let mut next_draw = next_sample;
 
@@ -378,17 +518,48 @@ fn run_tui(interval_ms: u64) -> Result<()> {
             app.mark_dirty();
             next_draw = now + app.refresh_interval();
         }
-        if app.take_dirty() {
-            terminal.draw(|f| app.draw(f))?;
-        }
-        let deadline = next_sample.min(next_draw);
-        match next_event(deadline, keyboard)? {
-            Some(Event::Key(key)) if key.kind == KeyEventKind::Press && app.handle_key(key) => {
+        let earliest_frame = last_draw_at + MIN_FRAME_INTERVAL;
+        let deadline = if app.peek_dirty() {
+            if now >= earliest_frame {
+                let _ = app.take_dirty();
+                terminal.draw(|f| app.draw(f))?;
+                last_draw_at = Instant::now();
+                next_sample.min(next_draw)
+            } else {
+                earliest_frame.min(next_sample).min(next_draw)
+            }
+        } else {
+            next_sample.min(next_draw)
+        };
+        if let Some(first_ev) = next_event(deadline, keyboard, &mut has_buffered_input)? {
+            let mut should_quit = false;
+            let apply_ev = |ev: Event, app: &mut App| -> bool {
+                match ev {
+                    Event::Key(key) if key.kind == KeyEventKind::Press && app.handle_key(key) => {
+                        return true;
+                    }
+                    Event::Mouse(mouse) => app.handle_mouse(mouse),
+                    Event::Resize(_, _) => app.mark_dirty(),
+                    _ => {}
+                }
+                false
+            };
+            should_quit |= apply_ev(first_ev, &mut app);
+            // Coalesce bursts of queued terminal events (120–300 Hz trackpad scrolls,
+            // mouse chart-border drags, held arrow keys, multi-event reads) into a single redraw!
+            for _ in 0..256 {
+                if should_quit {
+                    break;
+                }
+                let Some(ev) = poll_buffered_or_ready_event(keyboard, &mut has_buffered_input)?
+                else {
+                    break;
+                };
+                should_quit |= apply_ev(ev, &mut app);
+            }
+            if should_quit {
                 break;
             }
-            Some(Event::Mouse(mouse)) => app.handle_mouse(mouse),
-            Some(Event::Resize(_, _)) => app.mark_dirty(),
-            _ => {}
         }
     }
     Ok(())
@@ -528,8 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn l_key_steps_through_multiples_of_the_sampling_interval() {
-        // The default keeps the steps the key always had.
+    fn i_key_steps_through_multiples_of_the_sampling_interval() {
         let mut steps = vec![250];
         for _ in 0..4 {
             steps.push(App::next_refresh_ms(250, steps[steps.len() - 1]));
@@ -562,5 +732,50 @@ mod tests {
     fn json_line_reports_a_closed_pipe_as_broken_pipe() {
         let err = write_json_line(&mut ClosedPipe, &Metrics::default()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn fast_tty_backend_wraps_frames_in_dec_2026_sync_sequences() {
+        use ratatui::style::{Color, Modifier, Style};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct SharedVec(Rc<RefCell<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let mut backend = FastTtyBackend {
+            inner: CrosstermBackend::new(SharedVec(Rc::clone(&captured))),
+        };
+        backend.hide_cursor().unwrap();
+        backend.clear().unwrap();
+        backend.set_cursor_position(Position::new(0, 0)).unwrap();
+
+        let mut cell = Cell::default();
+        cell.set_symbol("≈").set_style(
+            Style::default()
+                .fg(Color::Rgb(80, 220, 120))
+                .add_modifier(Modifier::BOLD),
+        );
+        backend.draw(std::iter::once((0u16, 0u16, &cell))).unwrap();
+        Backend::flush(&mut backend).unwrap();
+        backend.show_cursor().unwrap();
+
+        let raw = captured.borrow();
+        let out = String::from_utf8_lossy(&raw);
+        assert!(out.contains("\x1b[?2026h"), "must open DEC 2026 sync frame");
+        assert!(
+            out.contains("\x1b[?2026l"),
+            "must close DEC 2026 sync frame"
+        );
+        assert!(out.contains('≈'), "must emit UTF-8 glyph payload");
     }
 }

@@ -1,5 +1,5 @@
-use macpow::smc::TEMP_CATEGORY_OTHER;
-use macpow::types::TempSensor;
+use crate::smc::TEMP_CATEGORY_OTHER;
+use crate::types::TempSensor;
 use std::collections::BTreeMap;
 
 pub fn temps_by_category(temps: &[TempSensor]) -> BTreeMap<String, Vec<f32>> {
@@ -65,12 +65,21 @@ pub fn group_sensor_suffixes(
     core_temps
 }
 
+const BASE62_CHARS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
 fn bank_die(bank: char) -> usize {
     match bank {
         '0'..='4' => 0,
         '5'..='9' => 1,
-        _ => 0,
+        'A'..='E' => 2,
+        'F'..='J' => 3,
+        _ => 0, // includes single-die `Tex*` (`bank == 'x'`)
     }
+}
+
+fn die_bank_char(die: usize, offset: usize) -> char {
+    let idx = die * 5 + offset;
+    BASE62_CHARS.get(idx).copied().unwrap_or(b'0') as char
 }
 
 fn bank_is_placeholder(pairs: &[(char, f32)]) -> bool {
@@ -142,14 +151,16 @@ pub fn selected_cpu_core_temps(
     }
 
     let n_dies = {
-        let has_high_bank = te_banks
+        let max_die = te_banks
             .keys()
             .chain(tp_banks.keys())
-            .any(|&c| matches!(c, '5'..='9'));
-        if has_high_bank {
-            2
-        } else {
-            1
+            .map(|&c| bank_die(c))
+            .max()
+            .unwrap_or(0);
+        match max_die {
+            0 => 1,
+            1 => 2,
+            _ => 4,
         }
     };
     let e_per_die = e_count / n_dies.max(1);
@@ -195,10 +206,9 @@ pub fn selected_cpu_core_temps(
         let e_ok = !te_die.is_empty();
         all_e_temps.extend(te_die.iter().take(e_per_die));
 
-        let die_base = (die as u8) * 5;
-        let p_bank_1 = (b'0' + die_base + 1) as char;
-        let p_bank_2 = (b'0' + die_base + 2) as char;
-        let primary_bank = (b'0' + die_base) as char;
+        let p_bank_1 = die_bank_char(die, 1);
+        let p_bank_2 = die_bank_char(die, 2);
+        let primary_bank = die_bank_char(die, 0);
 
         let mut p_groups: Vec<(f32, bool)> = Vec::new();
         for &target_bank in &[p_bank_1, p_bank_2] {

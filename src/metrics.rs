@@ -47,6 +47,12 @@ extern "C" {
     ) -> core_foundation_sys::array::CFArrayRef;
     fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
     fn CGDisplayModeRelease(mode: CGDisplayModeRef);
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
+    fn CGDisplayPixelsWide(display: u32) -> usize;
 }
 
 #[repr(C)]
@@ -193,6 +199,26 @@ fn main_display_is_builtin() -> bool {
     // SAFETY: both functions take and return plain integers and accept any
     // display ID, including one that is no longer online.
     unsafe { CGDisplayIsBuiltin(CGMainDisplayID()) != 0 }
+}
+
+/// Returns the logical pixel width of the widest connected display, or `0` when
+/// headless / no active displays are available.
+pub fn widest_active_display_px() -> usize {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    // SAFETY: `ids` has capacity `ids.len()` and `count` is a valid out-pointer;
+    // `CGDisplayPixelsWide` takes a plain integer display ID.
+    unsafe {
+        if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) == 0 {
+            ids[..(count as usize).min(ids.len())]
+                .iter()
+                .map(|&d| CGDisplayPixelsWide(d))
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
 }
 
 /// Luminance the built-in panel is driven at right now, in nits, as published
@@ -1004,7 +1030,9 @@ fn detect_audio_from_assertions(assertions: &[crate::types::PowerAssertion]) -> 
     let device_active = assertions
         .iter()
         .any(|a| a.name.contains("BuiltInSpeakerDevice") || a.name.contains("audio-out"));
-    let playing = assertions.iter().any(|a| a.name.contains("AudioTap"));
+    let playing = assertions
+        .iter()
+        .any(|a| peripherals::is_playback_assertion_name(&a.name));
     (device_active, playing)
 }
 
@@ -1819,24 +1847,36 @@ impl Sampler {
                 smc.set_uncategorized_temps(options.uncategorized_temps);
                 let mut disc_handle = Some(smc.start_temp_discovery());
                 let mut last_at: Option<Instant> = None;
+                let mut cached_temps = Vec::new();
+                let mut cached_fans = Vec::new();
+                let mut last_thermal_at: Option<Instant> = None;
+                const THERMAL_REFRESH: Duration = Duration::from_secs(1);
+
                 while stop.is_running() {
                     if let Some(ref h) = disc_handle {
                         if h.is_finished() {
                             if let Some(h) = disc_handle.take() {
                                 smc.finish_temp_discovery(h);
+                                last_thermal_at = None;
                             }
                         }
                     }
-                    let temps = smc.read_temperatures();
-                    let fans = smc.read_fans();
+                    let pre_now = Instant::now();
+                    if last_thermal_at.is_none_or(|t| pre_now.duration_since(t) >= THERMAL_REFRESH)
+                    {
+                        cached_temps = smc.read_temperatures();
+                        cached_fans = smc.read_fans();
+                        last_thermal_at = Some(pre_now);
+                    }
                     let sys_power = smc.read_system_power();
                     let backlight_power = smc
-                        .read_f32("PBwo")
-                        .or_else(|_| smc.read_f32("PDBR"))
+                        .read_f32_opt("PBwo")
+                        .or_else(|| smc.read_f32_opt("PDBR"))
                         .unwrap_or(0.0);
-                    let adapter_power = smc.read_f32("PDTR").unwrap_or(0.0);
-                    let wifi_power = smc.read_f32("wiPm").unwrap_or(0.0);
-                    let usb_power_smc = smc.read_f32("PUSB").unwrap_or(0.0);
+                    let adapter_power = smc.read_f32_opt("PDTR").unwrap_or(0.0);
+                    let wifi_power = smc.read_f32_opt("wiPm").unwrap_or(0.0);
+                    let usb_power_smc = smc.read_f32_opt("PUSB").unwrap_or(0.0);
+                    let rails = smc.read_power_rails();
                     let now = Instant::now();
                     let dt_h = last_at
                         .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
@@ -1844,23 +1884,70 @@ impl Sampler {
                     last_at = Some(now);
 
                     if let Ok(mut mg) = m.lock() {
+                        mg.temperatures.clone_from(&cached_temps);
+                        mg.fans.clone_from(&cached_fans);
+                        mg.smc_rails = rails;
                         let eff_sys = sys_power.max(mg.soc.total_w);
+                        let vrm_loss_w = mg.vrm_loss_w();
+                        let rail_5v_io_w = mg.rail_5v_io_w();
+                        let (fans_eff_w, fans_measured) = mg.effective_fans_w();
                         if dt_h > 0.0 {
+                            let sr = mg.smc_rails.clone();
+                            let fan_est_sum: f64 =
+                                mg.fans.iter().map(|f| f.estimated_power_w as f64).sum();
+                            let fan_est_vec: Vec<f64> =
+                                mg.fans.iter().map(|f| f.estimated_power_w as f64).collect();
+                            let fan_smc_vec: Vec<f64> = mg
+                                .fans
+                                .iter()
+                                .map(|f| f.smc_power_w.unwrap_or(f.estimated_power_w) as f64)
+                                .collect();
                             let c = &mut mg.cumulative;
                             c.sys_wh += eff_sys as f64 * dt_h;
                             c.backlight_wh += backlight_power as f64 * dt_h;
                             c.adapter_smc_wh += adapter_power as f64 * dt_h;
                             c.wifi_smc_wh += wifi_power as f64 * dt_h;
                             c.usb_smc_wh += usb_power_smc as f64 * dt_h;
-                            c.fans_wh +=
-                                fans.iter().map(|f| f.estimated_power_w as f64).sum::<f64>() * dt_h;
-                            c.per_fan_wh.resize(fans.len(), 0.0);
-                            for (i, fan) in fans.iter().enumerate() {
-                                c.per_fan_wh[i] += fan.estimated_power_w as f64 * dt_h;
+                            c.fans_wh += fan_est_sum * dt_h;
+                            c.per_fan_wh.resize(fan_est_vec.len(), 0.0);
+                            for (i, w) in fan_est_vec.iter().enumerate() {
+                                c.per_fan_wh[i] += w * dt_h;
+                            }
+                            if fans_measured {
+                                c.fans_smc_wh += fans_eff_w as f64 * dt_h;
+                                c.per_fan_smc_wh.resize(fan_smc_vec.len(), 0.0);
+                                for (i, w) in fan_smc_vec.iter().enumerate() {
+                                    c.per_fan_smc_wh[i] += w * dt_h;
+                                }
+                            }
+                            let soc_ready =
+                                mg.soc.total_w > 0.0 || !mg.soc.ecpu_clusters.is_empty();
+                            let loss_share = if soc_ready && sr.vrm_input_w > 0.0 {
+                                (vrm_loss_w / sr.vrm_input_w) as f64
+                            } else {
+                                0.0
+                            };
+                            if soc_ready && sr.vrm_input_w > 0.0 {
+                                mg.cumulative.vrm_input_wh += sr.vrm_input_w as f64 * dt_h;
+                            }
+                            let c = &mut mg.cumulative;
+                            c.vrm_psvr_wh += sr.soc_vrm_w as f64 * loss_share * dt_h;
+                            c.vrm_3v8_wh += sr.mvr_3v8_w as f64 * loss_share * dt_h;
+                            c.vrm_ppmc_wh += sr.pmic_master_w as f64 * loss_share * dt_h;
+                            c.vrm_ppsc_wh += sr.pmic_slave_w as f64 * loss_share * dt_h;
+                            c.rail_5v_io_wh += rail_5v_io_w as f64 * dt_h;
+                            if sr.ssd_rail_w > 0.0 {
+                                c.ssd_smc_wh += sr.ssd_rail_w as f64 * dt_h;
+                                c.ssd_bank0_wh += sr.ssd_bank0_w as f64 * dt_h;
+                                c.ssd_bank1_wh += sr.ssd_bank1_w as f64 * dt_h;
+                            }
+                            if let Some(kw) = sr.keyboard_rail_w {
+                                c.keyboard_smc_wh += kw as f64 * dt_h;
+                            }
+                            if let Some(aw) = sr.audio_rail_w {
+                                c.audio_smc_wh += aw as f64 * dt_h;
                             }
                         }
-                        mg.temperatures = temps;
-                        mg.fans = fans;
                         mg.sys_power_w = eff_sys;
                         mg.backlight_power_w = backlight_power;
                         mg.adapter_power_w = adapter_power;
@@ -1989,6 +2076,7 @@ impl Sampler {
                 // Cache static physical geometry per display ID so scaled modes
                 // ("More Space") don't enumerate all CGDisplayModes every tick.
                 let mut cached_geom: Option<(u32, (u32, u32), f32)> = None;
+                let mut cached_preset: Option<(Instant, Option<DisplayPreset>)> = None;
                 let mut last_at: Option<Instant> = None;
 
                 while stop.is_running() {
@@ -1997,7 +2085,17 @@ impl Sampler {
                         read_panel_nits().filter(|&nits| panel_nits_plausible(nits, max_nits));
                     let backlight_current = read_backlight_current();
                     let refresh_hz = read_display_refresh_hz();
-                    let preset = read_display_preset();
+                    let p_now = Instant::now();
+                    let preset = match &cached_preset {
+                        Some((ts, val)) if p_now.duration_since(*ts) < Duration::from_secs(2) => {
+                            val.clone()
+                        }
+                        _ => {
+                            let fresh = read_display_preset();
+                            cached_preset = Some((p_now, fresh.clone()));
+                            fresh
+                        }
+                    };
                     let display_id = unsafe { CGMainDisplayID() };
                     let (pixel_size, diag_inches) = match cached_geom {
                         Some((id, px, diag)) if id == display_id && px != (0, 0) => (px, diag),
@@ -2313,7 +2411,8 @@ impl Sampler {
             let mut wifi_reader = peripherals::WifiReader::default();
             let resolve_ssid = options.wifi_ssid;
             let mut last_at: Option<Instant> = None;
-            spawn_periodic(&mut handles, &stop, dt, move || {
+            let wifi_dt = dt.max(Duration::from_secs(1));
+            spawn_periodic(&mut handles, &stop, wifi_dt, move || {
                 let wifi = wifi_reader.read_with_ssid(resolve_ssid);
                 let ethernet = peripherals::read_ethernet_info(&wifi.interface_name);
                 let now = Instant::now();
@@ -2365,29 +2464,109 @@ impl Sampler {
 
         // ── Per-process energy + Disk/Network I/O ────────────────────────
         {
+            use crate::process_power::{
+                read_gpu_clients, read_window_context_by_pid, ProcessHwContext, ProcessScanner,
+                ProcessTracker, WindowContext, NET_COUNTERS_REFRESH,
+            };
+            #[derive(Default, Clone)]
+            struct SlowProcSnapshot {
+                net_snap: io_counters::ProcNetSnapshot,
+                net_read_at: Option<Instant>,
+                win_ctx: std::collections::HashMap<i32, WindowContext>,
+            }
+            let slow_proc_ctx = Arc::new(Mutex::new(SlowProcSnapshot::default()));
+
+            // Run slower `nettop` subprocess + CoreGraphics/SkyLight window scan on
+            // their own 2s helper thread so the 250ms `rusage` process loop never stalls!
+            {
+                let slow_out = slow_proc_ctx.clone();
+                let stop_slow = stop.clone();
+                let slow_period = NET_COUNTERS_REFRESH.max(dt);
+                handles.push(std::thread::spawn(move || {
+                    let mut slow_iter = 0u64;
+                    let mut cached_win = std::collections::HashMap::new();
+                    while stop_slow.is_running() {
+                        let fresh_snap = io_counters::read_proc_net_snapshot();
+                        let fresh_stamp = Instant::now();
+                        if slow_iter.is_multiple_of(2) {
+                            cached_win = read_window_context_by_pid();
+                        }
+                        slow_iter = slow_iter.wrapping_add(1);
+                        if let Ok(mut guard) = slow_out.lock() {
+                            guard.net_snap = fresh_snap;
+                            guard.net_read_at = Some(fresh_stamp);
+                            guard.win_ctx.clone_from(&cached_win);
+                        }
+                        if !stop_slow.wait(slow_period) {
+                            break;
+                        }
+                    }
+                }));
+            }
+
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                use crate::process_power::{
-                    refresh_due, ProcessScanner, ProcessTracker, NET_COUNTERS_REFRESH,
-                };
                 let mut scanner = ProcessScanner::default();
                 let mut tracker = ProcessTracker::default();
-                let mut net = io_counters::ProcNetCounters::new();
-                let mut net_read_at = None;
+                let dns = io_counters::DnsResolver::global();
 
                 while stop.is_running() {
                     let (scan, unreadable) = scanner.scan();
-                    // Stamp the scan before anything slower runs, so the time
-                    // between two stamps is the time the energy deltas cover.
+                    let fast_pids = tracker.fast_socket_candidate_pids(&scan);
+                    let fast_sockets =
+                        io_counters::read_fast_sockets_for_pids(&fast_pids, Some(dns));
+                    let gpu_clients = read_gpu_clients();
                     let now = Instant::now();
-                    if refresh_due(net_read_at, now, NET_COUNTERS_REFRESH) {
-                        net = io_counters::read_proc_net_counters();
-                        net_read_at = Some(now);
-                    }
+                    let SlowProcSnapshot {
+                        net_snap,
+                        net_read_at,
+                        win_ctx,
+                    } = slow_proc_ctx
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
 
-                    let report = tracker.update_with_net(&scan, &net, now);
+                    let (soc_cpu_w, soc_gpu_w, soc_dram_w, ssd_w, total_busy_cores, mem_used_bytes) = m
+                        .lock()
+                        .map(|mg| {
+                            let busy: f64 =
+                                mg.cpu_usage_pct.iter().map(|&p| p as f64 / 100.0).sum();
+                            let mem_b =
+                                (mg.mem_used_gb.max(0.0) as f64 * 1024.0 * 1024.0 * 1024.0) as u64;
+                            (
+                                mg.soc.cpu_w,
+                                mg.soc.gpu_w,
+                                mg.soc.dram_w,
+                                mg.effective_ssd_w().0,
+                                busy,
+                                mem_b,
+                            )
+                        })
+                        .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0));
 
+                    let report = tracker.update_full(
+                        &scan,
+                        &net_snap.totals,
+                        ProcessHwContext {
+                            gpu_clients: Some(&gpu_clients),
+                            windows: Some(&win_ctx),
+                            net_sockets: Some(&net_snap.sockets),
+                            fast_sockets: Some(&fast_sockets),
+                            net_stamp: net_read_at,
+                            dns: Some(dns),
+                            soc_cpu_w,
+                            soc_gpu_w,
+                            soc_dram_w,
+                            ssd_w,
+                            total_busy_cores,
+                            mem_used_bytes,
+                            unreadable_count: unreadable,
+                        },
+                        now,
+                    );
+
+                    let cands_arc = Arc::new(report.candidates);
                     if let Ok(mut mg) = m.lock() {
                         mg.unreadable_process_count = unreadable;
                         mg.all_procs_power_w = report.total_power_w;
@@ -2398,8 +2577,10 @@ impl Sampler {
                         mg.all_procs_net_bytes = report.total_net_bytes;
                         mg.all_procs_wakeups_per_sec = report.total_wakeups_per_sec;
                         mg.all_procs_wakeups = report.total_wakeups;
+                        mg.all_procs_mem_bytes = report.total_mem_bytes;
+                        mg.all_procs_mem_delta_bps = report.total_mem_delta_bps;
                         mg.top_processes = report.processes;
-                        mg.process_candidates = report.candidates;
+                        mg.process_candidates = cands_arc;
                     }
 
                     if !stop.wait(dt) {
@@ -2544,8 +2725,7 @@ mod tests {
     // Needs neither the SMC nor IOReport, so it has to pass in a VM too.
     #[test]
     fn system_stats_reader_covers_every_logical_cpu_and_used_memory() {
-        // SAFETY: sysconf takes no pointers and has no preconditions.
-        let logical_cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+        let logical_cpus = std::thread::available_parallelism().unwrap().get();
         assert!(logical_cpus > 0);
 
         let mut reader = SystemStatsReader::default();
@@ -2558,7 +2738,7 @@ mod tests {
         assert!(first.mem_used_gb > 0.0, "used memory {}", first.mem_used_gb);
 
         let second = reader.read();
-        assert_eq!(second.cpu_usage_pct.len(), logical_cpus as usize);
+        assert_eq!(second.cpu_usage_pct.len(), logical_cpus);
         assert!(second
             .cpu_usage_pct
             .iter()

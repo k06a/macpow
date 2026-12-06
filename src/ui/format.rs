@@ -7,7 +7,9 @@ pub const DIM: Style = Style::new().fg(Color::DarkGray);
 pub const DATA_STYLE: Style = Style::new().fg(Color::Rgb(80, 140, 255));
 pub const WAKEUP_COLOR: Color = Color::Rgb(215, 155, 255);
 pub const WAKEUP_STYLE: Style = Style::new().fg(WAKEUP_COLOR);
-pub const SELF_PROC_COLOR: Color = Color::Rgb(100, 180, 255);
+pub const MEM_COLOR: Color = Color::Rgb(72, 209, 176);
+pub const MEM_STYLE: Style = Style::new().fg(MEM_COLOR);
+pub const SELF_PROC_COLOR: Color = Color::Rgb(255, 255, 255);
 pub const LOW_POWER_GREEN: Color = Color::Rgb(46, 139, 87);
 pub const PENDING: Style = Style::new().fg(Color::Magenta);
 pub const TREE_STYLE: Style = Style::new().fg(Color::Reset);
@@ -18,18 +20,37 @@ pub const HISTORY_LEN: usize = 240;
 pub const CHART_HEIGHT: u16 = 7;
 pub const MIN_TREE_HEIGHT: u16 = 8;
 
+pub const COL_PCT: u16 = 4;
 pub const COL_FREQ: u16 = 10;
-pub const COL_TEMP: u16 = 14;
-pub const COL_MEM: u16 = 11;
+pub const COL_TEMP: u16 = 10;
 pub const COL_CUR: u16 = 13;
 pub const COL_TOT: u16 = 13;
 
 pub const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '▇'];
 pub const BAR_EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PowerPrefix {
+    #[default]
+    Exact,
+    Estimated,
+    MaxBound,
+}
+
+impl PowerPrefix {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Exact => "",
+            Self::Estimated => "≈",
+            Self::MaxBound => "≤",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChartKind {
     Power,
+    MemoryBytes,
     BytesRate,
     WakeupsRate,
 }
@@ -37,6 +58,8 @@ pub enum ChartKind {
 pub fn chart_kind_of(key: &str) -> ChartKind {
     if key == "software_wk" || key.starts_with("pio.wk.") || key.starts_with("grp.wk.") {
         ChartKind::WakeupsRate
+    } else if key == "software_mem" || key.starts_with("pio.mem.") || key.starts_with("grp.mem.") {
+        ChartKind::MemoryBytes
     } else if matches!(
         key,
         "eth_down"
@@ -49,9 +72,15 @@ pub fn chart_kind_of(key: &str) -> ChartKind {
             | "software_net"
     ) || key.starts_with("usb_r.")
         || key.starts_with("usb_w.")
-        || key.starts_with("pio.")
+        || key.starts_with("pio.dr.")
+        || key.starts_with("pio.dw.")
+        || key.starts_with("pio.rx.")
+        || key.starts_with("pio.tx.")
+        || key.starts_with("pio.disk.")
+        || key.starts_with("pio.net.")
         || key.starts_with("grp.disk.")
         || key.starts_with("grp.net.")
+        || key.starts_with("nep.")
     {
         ChartKind::BytesRate
     } else {
@@ -108,12 +137,17 @@ pub fn app_group_name(proc_name: &str) -> &str {
 }
 
 pub fn fmt_wh(wh: f64) -> String {
-    let mwh = wh * 1000.0;
+    let wh = wh + 0.0;
+    let mwh = wh * 1000.0 + 0.0;
     if mwh.abs() >= 1000.0 {
-        format!("{:>10.3} Wh", wh)
+        format!("{:>9.3} Wh", wh)
     } else {
-        format!("{:>10.2} mWh", mwh)
+        format!("{:>8.2} mWh", mwh)
     }
+}
+
+pub fn fmt_wh_est(wh: f64) -> String {
+    format!("≈{}", fmt_wh(wh).trim_start())
 }
 
 pub fn fmt_adaptive_power(watts: f32) -> String {
@@ -125,11 +159,15 @@ pub fn fmt_adaptive_power(watts: f32) -> String {
     }
 }
 
+pub fn fmt_adaptive_power_est(watts: f32) -> String {
+    format!("≈{}", fmt_adaptive_power(watts).trim_start())
+}
+
 pub fn fmt_wakeups_rate(wps: f64) -> String {
     if wps >= 1000.0 {
         format!("{:>6.1}k/s", wps / 1000.0)
     } else {
-        format!("{:>6.1} /s", wps)
+        format!("{:>7.1}/s", wps)
     }
 }
 
@@ -249,6 +287,145 @@ pub fn fmt_axis_wakeups(wps: f64) -> String {
     }
 }
 
+pub fn nice_rate_scale(max_bps: f64) -> f64 {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if max_bps <= 0.0 {
+        return 64.0 * KB;
+    }
+    let steps = [
+        KB,
+        2.0 * KB,
+        4.0 * KB,
+        8.0 * KB,
+        16.0 * KB,
+        32.0 * KB,
+        64.0 * KB,
+        128.0 * KB,
+        256.0 * KB,
+        512.0 * KB,
+        MB,
+        2.0 * MB,
+        4.0 * MB,
+        8.0 * MB,
+        16.0 * MB,
+        32.0 * MB,
+        64.0 * MB,
+        128.0 * MB,
+        256.0 * MB,
+        512.0 * MB,
+        GB,
+        2.0 * GB,
+        4.0 * GB,
+        8.0 * GB,
+        16.0 * GB,
+        32.0 * GB,
+    ];
+    steps
+        .iter()
+        .copied()
+        .find(|&s| s >= max_bps)
+        .unwrap_or(max_bps * 1.1)
+}
+
+pub fn fmt_axis_rate(bps: f64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if bps >= 10.0 * GB {
+        format!("{:.0}G/s", bps / GB)
+    } else if bps >= GB {
+        format!("{:.1}G/s", bps / GB)
+    } else if bps >= 10.0 * MB {
+        format!("{:.0}M/s", bps / MB)
+    } else if bps >= MB {
+        format!("{:.1}M/s", bps / MB)
+    } else if bps >= 10.0 * KB {
+        format!("{:.0}K/s", bps / KB)
+    } else if bps >= KB {
+        format!("{:.1}K/s", bps / KB)
+    } else if bps >= 1.0 {
+        format!("{:.0}B/s", bps)
+    } else {
+        "0B/s".to_string()
+    }
+}
+
+pub fn nice_bytes_scale(max_bytes: f64) -> f64 {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if max_bytes <= 0.0 {
+        return 64.0 * MB;
+    }
+    let steps = [
+        MB,
+        2.0 * MB,
+        4.0 * MB,
+        8.0 * MB,
+        16.0 * MB,
+        32.0 * MB,
+        64.0 * MB,
+        128.0 * MB,
+        256.0 * MB,
+        512.0 * MB,
+        GB,
+        2.0 * GB,
+        4.0 * GB,
+        8.0 * GB,
+        16.0 * GB,
+        32.0 * GB,
+        64.0 * GB,
+        128.0 * GB,
+        256.0 * GB,
+        512.0 * GB,
+        1024.0 * GB,
+    ];
+    steps
+        .iter()
+        .copied()
+        .find(|&s| s >= max_bytes)
+        .unwrap_or(max_bytes * 1.1)
+}
+
+pub fn fmt_axis_bytes(b: f64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if b >= 10.0 * GB {
+        format!("{:.0}GB", b / GB)
+    } else if b >= GB {
+        format!("{:.1}GB", b / GB)
+    } else if b >= 10.0 * MB {
+        format!("{:.0}MB", b / MB)
+    } else if b >= MB {
+        format!("{:.1}MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0}KB", b / KB)
+    } else {
+        "0B".to_string()
+    }
+}
+
+pub fn fmt_signed_rate(bps: f64) -> String {
+    if bps.abs() < 512.0 {
+        "0 B/s".to_string()
+    } else if bps > 0.0 {
+        format!("+{}", human_rate(bps).trim_start())
+    } else {
+        format!("-{}", human_rate(-bps).trim_start())
+    }
+}
+
+pub fn fmt_pct(pct: f32) -> String {
+    if !pct.is_finite() || pct <= 0.0 {
+        String::new()
+    } else {
+        let rounded = (pct.round() as u32).min(100);
+        format!("{:>3}%", rounded)
+    }
+}
+
 pub fn usage_bar(pct: f32) -> &'static str {
     const BARS: [&str; 11] = [
         "░░░░░░░░░░",
@@ -268,8 +445,16 @@ pub fn usage_bar(pct: f32) -> &'static str {
 }
 
 /// Normalizes keyboard characters so shortcuts work regardless of Caps Lock or
-/// active keyboard layout (standard Russian JCUKEN physical positions).
+/// active keyboard layout (live macOS `TISCopyCurrentKeyboardLayoutInputSource`
+/// for ANY non-Latin script — Hebrew, Arabic, Ukrainian, Greek, Georgian, etc. —
+/// with a static Cyrillic fallback for headless tests).
 pub fn normalize_shortcut_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    if let Some(mapped) = crate::process_utils::tis_lookup_physical_ascii(c) {
+        return mapped;
+    }
     match c {
         'й' | 'Й' => 'q',
         'к' | 'К' => 'r',
@@ -286,6 +471,10 @@ pub fn normalize_shortcut_char(c: char) -> char {
         'з' | 'З' => 'p',
         'н' | 'Н' => 'y',
         'ч' | 'Ч' => 'x',
+        'ц' | 'Ц' => 'w',
+        'і' | 'І' => 's',
+        'ї' | 'Ї' => ']',
+        'є' | 'Є' => '\'',
         other => other.to_ascii_lowercase(),
     }
 }
