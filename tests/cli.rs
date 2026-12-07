@@ -351,8 +351,14 @@ fn smc_dump_keeps_the_serial_numbers_to_itself() {
     let has_serial_key = text
         .lines()
         .any(|line| ["BMSN", "bey0"].contains(&line.split_whitespace().next().unwrap_or("")));
-    assert_eq!(!blanked.is_empty(), has_serial_key, "{blanked:?}");
-    assert_eq!(stderr.contains("are left out"), has_serial_key, "{stderr}");
+    // (Other keys are blanked too where they hold an identifier of the
+    // machine, so there may be more than the listed ones.)
+    assert!(!has_serial_key || !blanked.is_empty(), "{blanked:?}");
+    assert_eq!(
+        stderr.contains("are left out"),
+        !blanked.is_empty(),
+        "{stderr}"
+    );
 
     // With --unredacted the bytes are there: it is the redaction that keeps
     // them out, not their absence from the SMC.
@@ -360,11 +366,8 @@ fn smc_dump_keeps_the_serial_numbers_to_itself() {
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert!(!raw.contains("(bytes xx"));
     assert_eq!(raw.lines().count(), text.lines().count());
-    if has_serial_key && identifiers.iter().any(|id| id.what.contains("battery")) {
-        assert_eq!(
-            find_identifier(&raw, &identifiers),
-            Some("the battery's serial number")
-        );
+    if !blanked.is_empty() && !identifiers.is_empty() {
+        assert!(find_identifier(&raw, &identifiers).is_some());
     }
 
     // The flag belongs to --dump-smc.

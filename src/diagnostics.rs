@@ -359,13 +359,10 @@ mod tests {
     }
 
     #[test]
-    fn this_machines_identifiers_are_read_and_its_label_is_a_plain_name() {
+    fn this_machines_label_is_a_plain_name_that_identifies_no_one() {
+        // (Which identifiers there are depends on the machine: a virtual
+        // one may have no serial number, a desktop has no battery.)
         let ids = machine_identifiers();
-        assert!(
-            ids.iter().any(|id| id.what == "the serial number"),
-            "no serial number among {:?}",
-            ids.iter().map(|id| id.what).collect::<Vec<_>>()
-        );
         let label = machine_label();
         assert!(label.contains("-macOS-"), "{label}");
         assert!(!label.contains('/') && !label.contains(' '), "{label}");
