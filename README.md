@@ -134,7 +134,7 @@ Power intensity uses a shared thermal scale across hardware and software rows: *
 
 | Key | Action |
 |-----|--------|
-| `?` / `F1` | Open / close in-app controls & epistemic legend overlay |
+| `?` / `F1` | Explain the selected row: on the left all that is known about it (for a process: power by component, energy, memory, disk, network, wakeups), on the right where each number comes from and how it is calculated. `Up`/`Down` move to another row, `PgUp`/`PgDn` scroll, `Tab` shows the keys & symbols |
 | `Up` / `Down` / `j` / `k` | Move cursor (`PgUp`/`PgDn` by 10 rows, `Home`/`End` to bounds) |
 | `Left` / `h` | Collapse current node / jump to parent (or previous tab on `Software` bar) |
 | `Right` / `l` / `Enter` | Expand current node / jump to first child (or next tab on `Software` bar) |

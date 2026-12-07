@@ -2,10 +2,11 @@
 
 use crate::metrics::SamplerOptions;
 use crate::types::*;
+use crate::ui::explain::{explain, ExplainInput};
 use crate::ui::format::*;
 use crate::ui::render::{
     draw_charts, draw_footer, draw_help_overlay, draw_tree_buf, help_overlay_fits, FooterPrompt,
-    HeaderBadges, TreeRenderView, HELP_MIN_TERMINAL,
+    HeaderBadges, HelpPage, HelpView, TreeRenderView, HELP_MIN_TERMINAL,
 };
 use crate::ui::state::{
     accounted_usb_watts, active_process_slice_source, MetricsSma, ProcessSlice, SessionState,
@@ -74,6 +75,12 @@ pub struct App {
     pub quiet: bool,
     pub paused: bool,
     pub show_help: bool,
+    /// Which page of the help overlay is up.
+    pub help_page: HelpPage,
+    /// Lines of the explain page scrolled off its top, and how far that can
+    /// go (known after a frame has been drawn).
+    help_scroll: u16,
+    help_max_scroll: u16,
     pub filter_editing: bool,
     pub filter_query: String,
     confirm_kill: Option<KillTarget>,
@@ -149,6 +156,9 @@ impl App {
             quiet: false,
             paused: false,
             show_help: false,
+            help_page: HelpPage::Explain,
+            help_scroll: 0,
+            help_max_scroll: 0,
             filter_editing: false,
             filter_query: String::new(),
             confirm_kill: None,
@@ -301,17 +311,7 @@ impl App {
         }
 
         if self.show_help {
-            match key.code {
-                KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter => {
-                    self.show_help = false;
-                    self.dirty = true;
-                }
-                KeyCode::Char(ch) if matches!(normalize_shortcut_char(ch), 'q' | '?') => {
-                    self.show_help = false;
-                    self.dirty = true;
-                }
-                _ => {}
-            }
+            self.handle_help_key(key.code);
             return false;
         }
 
@@ -557,13 +557,54 @@ impl App {
         false
     }
 
-    /// Opens the help overlay, if the terminal has room for it. While the
-    /// overlay is open every key but the ones that close it is ignored, so
-    /// opening one that cannot be drawn would leave a screen that looks as
-    /// before and no longer responds.
+    /// A key while the help overlay is up. The overlay explains the row
+    /// under the cursor, so the keys that move the cursor still do, and the
+    /// overlay follows; the others belong to the overlay or do nothing.
+    fn handle_help_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        // How far a page key scrolls the explain page.
+        const PAGE: u16 = 10;
+        let letter = match code {
+            KeyCode::Char(ch) => Some(normalize_shortcut_char(ch)),
+            _ => None,
+        };
+        let explaining = self.help_page == HelpPage::Explain;
+        match (code, letter) {
+            (KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter, _) | (_, Some('q' | '?')) => {
+                self.show_help = false;
+            }
+            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right, _) => {
+                self.help_page = self.help_page.other();
+                self.help_scroll = 0;
+            }
+            (KeyCode::Up, _) | (_, Some('k')) if explaining => {
+                self.move_cursor(-1);
+                self.help_scroll = 0;
+            }
+            (KeyCode::Down, _) | (_, Some('j')) if explaining => {
+                self.move_cursor(1);
+                self.help_scroll = 0;
+            }
+            (KeyCode::PageUp, _) => self.help_scroll = self.help_scroll.saturating_sub(PAGE),
+            (KeyCode::PageDown, _) | (_, Some(' ')) => {
+                self.help_scroll = (self.help_scroll + PAGE).min(self.help_max_scroll);
+            }
+            (KeyCode::Home, _) => self.help_scroll = 0,
+            (KeyCode::End, _) => self.help_scroll = self.help_max_scroll,
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    /// Opens the help overlay on the page that explains the selected row, if
+    /// the terminal has room for it. While the overlay is open most keys go
+    /// to it, so opening one that cannot be drawn would leave a screen that
+    /// looks as before and no longer responds.
     fn open_help(&mut self) {
         if help_overlay_fits(self.last_area) {
             self.show_help = true;
+            self.help_page = HelpPage::Explain;
+            self.help_scroll = 0;
             self.dirty = true;
         } else {
             let (w, h) = HELP_MIN_TERMINAL;
@@ -909,10 +950,15 @@ impl App {
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
         if self.show_help {
-            if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                self.show_help = false;
-                self.dirty = true;
+            match mouse.kind {
+                MouseEventKind::Down(_) => self.show_help = false,
+                MouseEventKind::ScrollUp => self.help_scroll = self.help_scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => {
+                    self.help_scroll = (self.help_scroll + 3).min(self.help_max_scroll);
+                }
+                _ => return,
             }
+            self.dirty = true;
             return;
         }
         match mouse.kind {
@@ -1526,7 +1572,23 @@ impl App {
             self.show_help = false;
         }
         if self.show_help {
-            draw_help_overlay(f, area);
+            let explanation = explain(&ExplainInput {
+                rows: &self.cached_rows,
+                cursor: self.cursor,
+                metrics: &self.metrics,
+                inspector: &self.session.inspector_by_key,
+            });
+            self.help_max_scroll = draw_help_overlay(
+                f,
+                area,
+                &HelpView {
+                    page: self.help_page,
+                    explanation: &explanation,
+                    scroll: self.help_scroll,
+                },
+            );
+            // (A shorter text after the cursor moved, or a larger terminal.)
+            self.help_scroll = self.help_scroll.min(self.help_max_scroll);
         }
     }
 }
@@ -2510,9 +2572,21 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert!(app.show_help);
         let lines = render_screen(&mut app, 120, 40);
+        assert!(lines.iter().any(|l| l.contains("what these numbers are")));
+        // The keys and symbols are the overlay's second page.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let lines = render_screen(&mut app, 120, 40);
         assert!(lines
             .iter()
             .any(|l| l.contains("Controls & Epistemic Legend")));
+        // From its first line to the last of either list.
+        for text in [
+            "Navigation & Tree",
+            "Cycle SMA",
+            "Keys by their ANSI position",
+        ] {
+            assert!(lines.iter().any(|l| l.contains(text)), "{text}");
+        }
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!app.show_help);
 
@@ -4636,6 +4710,98 @@ mod tests {
         // Shrunk under the open overlay: help is left, not kept invisibly.
         render_screen(&mut app, 30, 10);
         assert!(!app.show_help);
+    }
+
+    #[test]
+    fn question_mark_explains_the_selected_process_next_to_its_documentation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let has = |lines: &[String], text: &str| lines.iter().any(|l| l.contains(text));
+
+        let mut app = app_with_process_selected(4242, 77);
+        press(&mut app, '?');
+        assert!(app.show_help);
+        let lines = render_screen(&mut app, 136, 40);
+        // Left: the process. Right: where its numbers come from.
+        assert!(
+            has(&lines, "sleep (pid 4242) — what these numbers are"),
+            "{lines:#?}"
+        );
+        let pid_line = lines
+            .iter()
+            .find(|l| l.contains("PID"))
+            .expect("a PID line");
+        assert!(pid_line.contains("4242"), "{pid_line}");
+        let split = pid_line.find('│').map(|at| pid_line[at + 3..].find('│'));
+        assert!(matches!(split, Some(Some(_))), "two columns: {pid_line}");
+        for text in [
+            "This row",
+            "Process",
+            "Power now",
+            "How this number is known",
+            "Power of a process",
+            "ri_energy_nj",
+        ] {
+            assert!(has(&lines, text), "{text} is missing: {lines:#?}");
+        }
+
+        // The text is longer than the panel: it scrolls, and says so.
+        assert!(has(&lines, "▼"));
+        assert!(!has(&lines, "Wakeups (ri_interrupt_wkups"));
+        key(&mut app, KeyCode::PageDown);
+        key(&mut app, KeyCode::PageDown);
+        let lines = render_screen(&mut app, 136, 40);
+        assert!(has(&lines, "▲"));
+        assert!(has(&lines, "ri_phys_footprint"), "{lines:#?}");
+        key(&mut app, KeyCode::Home);
+
+        // The cursor still moves, and the panel follows it to another row.
+        let on_process = app.cursor;
+        key(&mut app, KeyCode::Up);
+        assert!(app.show_help);
+        assert_ne!(app.cursor, on_process);
+        let lines = render_screen(&mut app, 136, 40);
+        assert!(!has(&lines, "sleep (pid 4242) — what these numbers are"));
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.cursor, on_process);
+
+        // Keys that act on the selection do nothing behind the panel.
+        press(&mut app, 'x');
+        assert!(app.confirm_kill.is_none());
+        assert!(app.show_help);
+
+        // Too narrow for two columns: one under the other, still all there.
+        let lines = render_screen(&mut app, 70, 30);
+        assert!(has(&lines, "This row") && has(&lines, "PID"));
+        for _ in 0..12 {
+            key(&mut app, KeyCode::PageDown);
+            render_screen(&mut app, 70, 30);
+        }
+        let lines = render_screen(&mut app, 70, 30);
+        assert!(has(&lines, "Signs"), "the end of the text: {lines:#?}");
+        assert!(!has(&lines, "▼"));
+
+        press(&mut app, '?');
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn question_mark_on_a_hardware_row_says_where_its_number_comes_from() {
+        let mut app = App::new(250);
+        app.update(bare_machine());
+        render_screen(&mut app, 136, 44);
+        // The first row is the whole Mac.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Home,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        press(&mut app, '?');
+        let lines = render_screen(&mut app, 136, 44);
+        let text = lines.join("\n");
+        assert!(text.contains("The whole Mac"), "{text}");
+        assert!(text.contains("PSTR"), "{text}");
+        assert!(text.contains("Kind"), "{text}");
+        assert!(!text.contains("Power of a process"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::types::ThermalPressure;
+use crate::ui::explain::{Doc, Explanation, Fact};
 use crate::ui::format::*;
 use crate::ui::state::{ProcessSlice, SessionState, SoftwareMode};
 use crate::ui::tree::{SectionKind, TreeRow};
@@ -955,11 +956,46 @@ const HELP_MIN_SIZE: (u16, u16) = (36, 10);
 /// The smallest terminal (columns, rows) the help overlay is drawn in: its
 /// smallest size and a margin of one cell on every side.
 pub const HELP_MIN_TERMINAL: (u16, u16) = (HELP_MIN_SIZE.0 + 2, HELP_MIN_SIZE.1 + 2);
+/// The largest the overlay gets: lines of text longer than this are tiring
+/// to read, and the tree should stay visible around it on a large terminal.
+const HELP_MAX_SIZE: (u16, u16) = (124, 48);
+/// Narrower than this (inside the frame), the two columns of the explain
+/// page are drawn one under the other.
+const HELP_TWO_COLUMNS_FROM: u16 = 72;
+
+const HELP_BG: Color = Color::Rgb(22, 24, 30);
+
+/// The two pages of the `?` overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HelpPage {
+    /// The selected row and the documentation of its numbers.
+    #[default]
+    Explain,
+    /// The keys and the symbols.
+    Keys,
+}
+
+impl HelpPage {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Explain => Self::Keys,
+            Self::Keys => Self::Explain,
+        }
+    }
+}
+
+/// What [`draw_help_overlay`] shows.
+pub struct HelpView<'a> {
+    pub page: HelpPage,
+    pub explanation: &'a Explanation,
+    /// Lines of the explain page scrolled off its top.
+    pub scroll: u16,
+}
 
 /// The size of the help overlay in `area`, if `area` has room for one.
 fn help_overlay_size(area: Rect) -> Option<(u16, u16)> {
-    let w = 88u16.min(area.width.saturating_sub(2));
-    let h = 23u16.min(area.height.saturating_sub(2));
+    let w = HELP_MAX_SIZE.0.min(area.width.saturating_sub(2));
+    let h = HELP_MAX_SIZE.1.min(area.height.saturating_sub(2));
     (w >= HELP_MIN_SIZE.0 && h >= HELP_MIN_SIZE.1).then_some((w, h))
 }
 
@@ -968,10 +1004,22 @@ pub fn help_overlay_fits(area: Rect) -> bool {
     help_overlay_size(area).is_some()
 }
 
-pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
-    let Some((w, h)) = help_overlay_size(area) else {
-        return;
+/// Draws the `?` overlay and returns the largest `scroll` that still brings
+/// a new line into view (0 when everything fits, and for the keys page).
+pub fn draw_help_overlay(f: &mut Frame, area: Rect, view: &HelpView<'_>) -> u16 {
+    let Some((w, max_h)) = help_overlay_size(area) else {
+        return 0;
     };
+    // No taller than its text: what it does not cover stays readable.
+    // (Inside the frame the text has a margin of one column on either side.)
+    let layout = ExplainLayout::of(view.explanation, w.saturating_sub(4));
+    let wanted = match view.page {
+        HelpPage::Explain => layout.longest(),
+        HelpPage::Keys => KEYS_PAGE_ROWS,
+    };
+    let h = u16::try_from(wanted + 2)
+        .unwrap_or(max_h)
+        .clamp(HELP_MIN_SIZE.1, max_h);
     let ox = area.x + (area.width - w) / 2;
     let oy = area.y + (area.height - h) / 2;
     let popup = Rect::new(ox, oy, w, h);
@@ -980,27 +1028,245 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
     for y in popup.y..popup.bottom() {
         for x in popup.x..popup.right() {
             if let Some(c) = buf.cell_mut(Position::new(x, y)) {
-                c.set_char(' ')
-                    .set_style(Style::default().bg(Color::Rgb(22, 24, 30)));
+                c.set_char(' ').set_style(Style::default().bg(HELP_BG));
             }
         }
     }
 
+    let (title, hint) = match view.page {
+        HelpPage::Explain => (
+            format!(" {} — what these numbers are ", view.explanation.title),
+            "? Esc close · Tab keys · ↑↓ other row · PgUp PgDn scroll",
+        ),
+        HelpPage::Keys => (
+            " macpow — Controls & Epistemic Legend ".to_string(),
+            "? Esc close · Tab explain the selected row",
+        ),
+    };
     let inner = draw_bordered_box(
         buf,
         popup,
-        Style::default().fg(Color::Cyan).bg(Color::Rgb(22, 24, 30)),
-        " macpow — Controls & Epistemic Legend ",
-        BOLD.fg(Color::Cyan).bg(Color::Rgb(22, 24, 30)),
-        Some("Press ? or Esc to close"),
+        Style::default().fg(Color::Cyan).bg(HELP_BG),
+        &title,
+        BOLD.fg(Color::Cyan).bg(HELP_BG),
+        Some(hint),
     );
+    match view.page {
+        HelpPage::Explain => draw_explain_page(buf, inner, &layout, view.scroll),
+        HelpPage::Keys => {
+            draw_keys_page(buf, inner);
+            0
+        }
+    }
+}
 
-    let bg = Style::default().bg(Color::Rgb(22, 24, 30));
-    let kst = Style::default()
-        .fg(Color::Yellow)
-        .bg(Color::Rgb(22, 24, 30));
-    let hst = BOLD.bg(Color::Rgb(22, 24, 30));
-    let dst = Style::default().fg(Color::Gray).bg(Color::Rgb(22, 24, 30));
+/// One line of the explain page: pieces of text, each with its style.
+type HelpLine = Vec<(String, Style)>;
+
+/// `text` broken into lines of at most `width` columns, at spaces. A word
+/// longer than a line is cut.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word.to_string();
+        while word.width() > width {
+            // Cut what fits off the front of an overlong word.
+            let mut head = String::new();
+            for ch in word.chars() {
+                if (head.width() + ch.to_string().width()) > width {
+                    break;
+                }
+                head.push(ch);
+            }
+            if head.is_empty() {
+                break;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            word = word[head.len()..].to_string();
+            lines.push(head);
+        }
+        if line.is_empty() {
+            line = word;
+        } else if line.width() + 1 + word.width() <= width {
+            line.push(' ');
+            line.push_str(&word);
+        } else {
+            lines.push(std::mem::replace(&mut line, word));
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The left column: the facts about the selected row.
+fn fact_lines(facts: &[Fact], width: usize) -> Vec<HelpLine> {
+    /// Where values begin, so that they line up under each other.
+    const NAME_WIDTH: usize = 15;
+    let heading = BOLD.fg(Color::White).bg(HELP_BG);
+    let name_style = Style::default().fg(Color::Gray).bg(HELP_BG);
+    let value_style = Style::default().fg(Color::White).bg(HELP_BG);
+    let text_style = Style::default().fg(Color::Cyan).bg(HELP_BG);
+    let mut lines = Vec::new();
+    for fact in facts {
+        match fact {
+            Fact::Heading(text) => lines.push(vec![(truncate_str(text, width), heading)]),
+            Fact::Pair(name, value) => {
+                // A long name (a host) pushes its value to the right, and
+                // gives way before the value does.
+                let room_for_name = width.saturating_sub(value.width() + 2).max(NAME_WIDTH);
+                let name = truncate_str(name, room_for_name.min(width));
+                let pad = NAME_WIDTH.max(name.width() + 2) - name.width();
+                let room = width.saturating_sub(name.width() + pad);
+                lines.push(vec![
+                    (format!("{name}{}", " ".repeat(pad)), name_style),
+                    (truncate_str(value, room), value_style),
+                ]);
+            }
+            Fact::Text(text) => lines.extend(
+                wrap_text(text, width)
+                    .into_iter()
+                    .map(|l| vec![(l, text_style)]),
+            ),
+            Fact::Blank => lines.push(Vec::new()),
+        }
+    }
+    lines
+}
+
+/// The right column: the documentation.
+fn doc_lines(docs: &[Doc], width: usize) -> Vec<HelpLine> {
+    let heading = BOLD.fg(Color::Yellow).bg(HELP_BG);
+    let body = Style::default().fg(Color::Gray).bg(HELP_BG);
+    let mut lines = Vec::new();
+    for (i, doc) in docs.iter().enumerate() {
+        if i > 0 {
+            lines.push(Vec::new());
+        }
+        lines.push(vec![(truncate_str(&doc.heading, width), heading)]);
+        lines.extend(
+            wrap_text(&doc.body, width)
+                .into_iter()
+                .map(|l| vec![(l, body)]),
+        );
+    }
+    lines
+}
+
+fn draw_help_lines(buf: &mut Buffer, area: Rect, lines: &[HelpLine], scroll: u16) {
+    for (line, y) in lines
+        .iter()
+        .skip(scroll as usize)
+        .zip(area.y..area.bottom())
+    {
+        let mut x = area.x;
+        for (text, style) in line {
+            if x >= area.right() {
+                break;
+            }
+            let text = truncate_str(text, (area.right() - x) as usize);
+            buf.set_string(x, y, &text, *style);
+            x += text.width() as u16;
+        }
+    }
+}
+
+/// The explain page laid out for a text width: its lines, in one column or
+/// in two.
+enum ExplainLayout {
+    Two {
+        facts: Vec<HelpLine>,
+        docs: Vec<HelpLine>,
+        left_w: u16,
+    },
+    /// One under the other: the row first, then what its numbers mean.
+    One(Vec<HelpLine>),
+}
+
+impl ExplainLayout {
+    fn of(e: &Explanation, text_w: u16) -> Self {
+        if text_w >= HELP_TWO_COLUMNS_FROM {
+            let left_w = (text_w * 2 / 5).clamp(32, 46);
+            // (Three columns between the two: a space, the rule, a space.)
+            let right_w = text_w - left_w - 3;
+            Self::Two {
+                facts: fact_lines(&e.facts, left_w as usize),
+                docs: doc_lines(&e.docs, right_w as usize),
+                left_w,
+            }
+        } else {
+            let mut lines = fact_lines(&e.facts, text_w as usize);
+            lines.push(Vec::new());
+            lines.extend(doc_lines(&e.docs, text_w as usize));
+            Self::One(lines)
+        }
+    }
+
+    /// The number of lines of its longer column.
+    fn longest(&self) -> usize {
+        match self {
+            Self::Two { facts, docs, .. } => facts.len().max(docs.len()),
+            Self::One(lines) => lines.len(),
+        }
+    }
+}
+
+/// The explain page in `inner`; returns the largest useful scroll.
+fn draw_explain_page(buf: &mut Buffer, inner: Rect, layout: &ExplainLayout, scroll: u16) -> u16 {
+    if inner.width < 4 || inner.height == 0 {
+        return 0;
+    }
+    let text = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height);
+    let max_scroll = layout.longest().saturating_sub(text.height as usize) as u16;
+    let scroll = scroll.min(max_scroll);
+    match layout {
+        ExplainLayout::Two {
+            facts,
+            docs,
+            left_w,
+        } => {
+            let left = Rect::new(text.x, text.y, *left_w, text.height);
+            let right_x = text.x + left_w + 3;
+            let right = Rect::new(
+                right_x,
+                text.y,
+                text.right().saturating_sub(right_x),
+                text.height,
+            );
+            for y in text.y..text.bottom() {
+                if let Some(c) = buf.cell_mut(Position::new(text.x + left_w + 1, y)) {
+                    c.set_char('│').set_style(DIM.bg(HELP_BG));
+                }
+            }
+            draw_help_lines(buf, left, facts, scroll);
+            draw_help_lines(buf, right, docs, scroll);
+        }
+        ExplainLayout::One(lines) => draw_help_lines(buf, text, lines, scroll),
+    }
+    // Signs in the margin that there is more above or below.
+    let mark = Style::default().fg(Color::Cyan).bg(HELP_BG);
+    if scroll > 0 {
+        buf.set_string(inner.right() - 1, inner.y, "▲", mark);
+    }
+    if scroll < max_scroll {
+        buf.set_string(inner.right() - 1, inner.bottom() - 1, "▼", mark);
+    }
+    max_scroll
+}
+
+/// Rows of the keys page: its longer list.
+const KEYS_PAGE_ROWS: usize = 19;
+
+fn draw_keys_page(buf: &mut Buffer, inner: Rect) {
+    let bg = Style::default().bg(HELP_BG);
+    let kst = Style::default().fg(Color::Yellow).bg(HELP_BG);
+    let hst = BOLD.bg(HELP_BG);
+    let dst = Style::default().fg(Color::Gray).bg(HELP_BG);
 
     let left_rows: &[(&str, &str)] = &[
         ("Navigation & Tree", ""),
@@ -1008,6 +1274,7 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
         ("←/→  h/l/Enter", "Fold/unfold or jump parent/child"),
         ("+ / -", "Expand all / Collapse all"),
         ("Space / u", "Pin chart / unpin newest"),
+        ("?", "Explain the selected row"),
         ("", ""),
         ("Slices & Filters", ""),
         ("Tab / m / 1-5", "Tabs: Power·Mem·Disk·Net·Wake"),

@@ -21,7 +21,7 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
    - `src/diagnostics.rs` (what `--dump-smc` and `--report` may publish: redaction of the SMC keys that identify the machine, and the search of a finished dump for its identifiers)
    - `src/run.rs` (`macpow run`: adding up the attribution over a command's process tree, and its summary)
    - `src/app.rs` (interactive state machine, navigation, selection persistence, session reports)
-   - `src/ui/*` (`mod.rs`, `format.rs`, `state.rs`, `temp_map.rs`, `tree.rs`, `render.rs` — the entire 9,500+ line UI, history buffer, tree builder, and frame renderer)
+   - `src/ui/*` (`mod.rs`, `explain.rs`, `format.rs`, `state.rs`, `temp_map.rs`, `tree.rs`, `render.rs` — the entire 9,500+ line UI, history buffer, tree builder, and frame renderer)
    - `benches/ui_and_pipeline.rs` (deterministic benchmark suite)
 2. **Quarantined FFI Boundary Rules**:
    - Never use `unsafe` for slice indexing (`get_unchecked`), UTF-8 conversion (`from_utf8_unchecked`), pointer-to-slice casts replaceable by safe iteration, or redundant `unsafe impl Send`/`Sync` when fields are already auto-`Send`.
