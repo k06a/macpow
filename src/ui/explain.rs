@@ -34,19 +34,23 @@ pub enum Fact {
     Blank,
 }
 
-/// One block of the right column.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Doc {
+/// One block of the right column: a heading, an optional sentence or two,
+/// and a list of terms with what each means.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Section {
     pub heading: String,
-    pub body: String,
+    pub intro: String,
+    pub entries: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Explanation {
     /// What the panel is about: the label of the row.
     pub title: String,
+    /// Left: the selected row.
     pub facts: Vec<Fact>,
-    pub docs: Vec<Doc>,
+    /// Right: how its numbers are made, then the legend and the keys.
+    pub sections: Vec<Section>,
 }
 
 /// What [`explain`] reads.
@@ -66,17 +70,23 @@ pub fn explain(input: &ExplainInput<'_>) -> Explanation {
         return Explanation {
             title: "nothing selected".into(),
             facts: Vec::new(),
-            docs: general_docs(),
+            sections: reference_sections(),
         };
     };
     let chain = ancestry(input.rows, row);
-    let mut facts = row_facts(row, input.inspector);
-    let mut docs = Vec::new();
-    if let Some(doc) = provenance_doc(row) {
-        docs.push(doc);
-    }
-
     let in_software = row.root_pid.is_some() || chain.iter().any(|r| is_software_key(r.key));
+    let mut facts = row_facts(row);
+    let details = row.key.and_then(|k| input.inspector.get(k));
+    facts.extend(detail_facts(
+        details.map_or("", String::as_str),
+        in_software,
+    ));
+
+    let mut made = Section {
+        heading: "How these numbers are made".into(),
+        intro: kind_of(row).map_or("", Kind::meaning).into(),
+        entries: Vec::new(),
+    };
     if in_software {
         // (The full list where the sampler filled it in, else the top one.)
         let m = input.metrics;
@@ -89,23 +99,19 @@ pub fn explain(input: &ExplainInput<'_>) -> Explanation {
         // host rows).
         let pid = chain.iter().find_map(|r| r.pid);
         let process = pid.and_then(|pid| processes.iter().find(|p| p.pid == pid));
+        facts.push(Fact::Blank);
         if let Some(p) = process {
-            facts.push(Fact::Blank);
             facts.extend(process_facts(p, input.metrics));
         } else if let Some(root) = row.root_pid.filter(|_| !is_software_key(row.key)) {
             let members: Vec<&ProcessPower> = processes
                 .iter()
                 .filter(|p| p.group_root_pid == root)
                 .collect();
-            if !members.is_empty() {
-                facts.push(Fact::Blank);
-                facts.extend(group_facts(&members));
-            }
+            facts.extend(group_facts(&members, input.metrics));
         } else {
-            facts.push(Fact::Blank);
-            facts.extend(all_processes_facts(input.metrics));
+            facts.extend(all_processes_facts(processes, input.metrics));
         }
-        docs.extend(process_docs());
+        made.entries = process_entries();
     } else {
         // The row's own topic first, then those of what it is a part of.
         let mut seen: Vec<&'static str> = Vec::new();
@@ -114,13 +120,17 @@ pub fn explain(input: &ExplainInput<'_>) -> Explanation {
                 seen.push(topic);
             }
         }
-        docs.extend(seen.into_iter().take(3).flat_map(topic_docs));
+        made.entries = seen.into_iter().take(3).flat_map(topic_entries).collect();
     }
-    docs.extend(general_docs());
+    let mut sections = Vec::new();
+    if !made.intro.is_empty() || !made.entries.is_empty() {
+        sections.push(made);
+    }
+    sections.extend(reference_sections());
     Explanation {
         title: row.label.trim().to_string(),
         facts,
-        docs,
+        sections,
     }
 }
 
@@ -151,7 +161,7 @@ fn pair(name: &str, value: impl Into<String>) -> Fact {
 }
 
 /// What the row shows on screen, column by column.
-fn row_facts(row: &TreeRow, inspector: &HashMap<&'static str, String>) -> Vec<Fact> {
+fn row_facts(row: &TreeRow) -> Vec<Fact> {
     let mut facts = vec![Fact::Heading("This row".into())];
     let mut add = |name: &str, value: &str| {
         let value = value.trim();
@@ -168,11 +178,69 @@ fn row_facts(row: &TreeRow, inspector: &HashMap<&'static str, String>) -> Vec<Fa
     if let Some(kind) = kind_of(row) {
         facts.push(pair("Kind", kind.short()));
     }
-    if let Some(text) = row.key.and_then(|k| inspector.get(k)) {
-        facts.push(Fact::Blank);
-        facts.push(Fact::Text(text.clone()));
+    facts
+}
+
+/// The row's one-line summary (what the chart's border shows for it), taken
+/// apart into one line per item. For a process row the items that the
+/// sections below show in full are left out.
+fn detail_facts(summary: &str, in_software: bool) -> Vec<Fact> {
+    const SHOWN_BELOW: [&str; 5] = ["Mem", "Pwr", "Disk", "Net", "Wake"];
+    let parts: Vec<&str> = summary
+        .split(" · ")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let list = parts.len() > 1;
+    let mut facts = Vec::new();
+    for part in parts {
+        let fact = match detail_pair(part).filter(|_| list) {
+            Some((name, _)) if in_software && SHOWN_BELOW.contains(&name) => continue,
+            Some((name, value)) => pair(name, value),
+            None => Fact::Text(part.to_string()),
+        };
+        facts.push(fact);
+    }
+    if !facts.is_empty() {
+        facts.splice(0..0, [Fact::Blank, Fact::Heading("Details".into())]);
     }
     facts
+}
+
+/// One item of a summary as a name and a value: `Lock: Sleep`,
+/// `Mem 19.66 GB (+14.0 MB/s)`, `5V Rail 0.30W`. `None` for an item that is
+/// a formula or begins with its number (`258 cycles`).
+fn detail_pair(part: &str) -> Option<(&str, &str)> {
+    if part.contains(" = ") {
+        return None;
+    }
+    if let Some((name, value)) = part.split_once(": ") {
+        return Some((name, value));
+    }
+    let numeric = |token: &str| {
+        token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || "≈≤+-−(".contains(c))
+    };
+    let tokens: Vec<&str> = part.split(' ').collect();
+    // A name may begin with a number if a capitalised word follows it.
+    let named = match tokens.as_slice() {
+        [first, second, ..] if numeric(first) => {
+            second.chars().next().is_some_and(char::is_uppercase)
+        }
+        [_, _, ..] => true,
+        _ => false,
+    };
+    if !named {
+        return None;
+    }
+    let value_at = tokens.iter().skip(1).position(|t| numeric(t))? + 1;
+    let split = tokens[..value_at]
+        .iter()
+        .map(|t| t.len() + 1)
+        .sum::<usize>();
+    Some((part[..split - 1].trim(), part[split..].trim()))
 }
 
 fn watts(w: f32) -> String {
@@ -195,9 +263,140 @@ fn tier_names(m: &Metrics) -> (String, String) {
     (name(0, "Efficiency"), name(1, "Performance"))
 }
 
+/// What one process, or several together, use.
+#[derive(Default)]
+struct Usage {
+    power_w: f32,
+    cpu_w: f32,
+    high_w: f32,
+    low_w: f32,
+    gpu_w: f32,
+    dram_w: f32,
+    ssd_w: f32,
+    energy_mj: f64,
+    cpu_mj: f64,
+    high_mj: f64,
+    low_mj: f64,
+    gpu_mj: f64,
+    dram_mj: f64,
+    ssd_mj: f64,
+    cpu_ns: u64,
+    mem_bytes: u64,
+    mem_delta_bps: f64,
+    pageins: u64,
+    disk_read_bps: f64,
+    disk_write_bps: f64,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
+    net_rx_bps: f64,
+    net_tx_bps: f64,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    wakeups_per_sec: f64,
+    wakeups: u64,
+    pkg_wakeups_per_sec: f64,
+    pkg_wakeups: u64,
+}
+
+impl Usage {
+    fn of<'a>(processes: impl IntoIterator<Item = &'a ProcessPower>) -> Self {
+        let mut u = Self::default();
+        for p in processes {
+            u.power_w += p.power_w;
+            u.cpu_w += p.cpu_power_w;
+            u.high_w += p.pcpu_power_w;
+            u.low_w += p.ecpu_power_w;
+            u.gpu_w += p.gpu_power_w;
+            u.dram_w += p.dram_power_w;
+            u.ssd_w += p.ssd_power_w;
+            u.energy_mj += p.energy_mj;
+            u.cpu_mj += p.cpu_energy_mj;
+            u.high_mj += p.pcpu_energy_mj;
+            u.low_mj += p.ecpu_energy_mj;
+            u.gpu_mj += p.gpu_energy_mj;
+            u.dram_mj += p.dram_energy_mj;
+            u.ssd_mj += p.ssd_energy_mj;
+            u.cpu_ns += p.session_cpu_ns;
+            // (What an exited process held is no longer held.)
+            if p.alive {
+                u.mem_bytes += p.phys_mem_bytes;
+            }
+            u.mem_delta_bps += p.mem_delta_bps;
+            u.pageins += p.session_pageins;
+            u.disk_read_bps += p.disk_read_bps;
+            u.disk_write_bps += p.disk_write_bps;
+            u.disk_read_bytes += p.session_disk_read_bytes;
+            u.disk_write_bytes += p.session_disk_write_bytes;
+            u.net_rx_bps += p.net_rx_bps;
+            u.net_tx_bps += p.net_tx_bps;
+            u.net_rx_bytes += p.session_net_rx_bytes;
+            u.net_tx_bytes += p.session_net_tx_bytes;
+            u.wakeups_per_sec += p.wakeups_per_sec;
+            u.wakeups += p.session_wakeups;
+            u.pkg_wakeups_per_sec += p.pkg_wakeups_per_sec;
+            u.pkg_wakeups += p.session_pkg_wakeups;
+        }
+        u
+    }
+
+    /// The same sections for a process and for a group, so that the right
+    /// column's list reads against either. `extra_memory` and `hosts` are
+    /// what only a single process has.
+    fn facts(&self, m: &Metrics, extra_memory: Vec<Fact>, hosts: Vec<Fact>) -> Vec<Fact> {
+        let (low, high) = tier_names(m);
+        let rate_and_total =
+            |rate: String, total: String| format!("{} · {} in all", rate.trim(), total.trim());
+        let io = |bps: f64, bytes: u64| rate_and_total(human_rate(bps), human_bytes(bytes as f64));
+        let woke = |rate: f64, count: u64| rate_and_total(fmt_wakeups_rate(rate), fmt_count(count));
+        let mut facts = vec![
+            Fact::Heading("Power now".into()),
+            pair("Total", watts(self.power_w)),
+            pair("CPU", watts(self.cpu_w)),
+            pair(&format!("  {high}"), watts(self.high_w)),
+            pair(&format!("  {low}"), watts(self.low_w)),
+            pair("GPU", watts(self.gpu_w)),
+            pair("DRAM", watts(self.dram_w)),
+            pair("SSD", watts(self.ssd_w)),
+            Fact::Blank,
+            Fact::Heading("Energy this session".into()),
+            pair("Total", energy(self.energy_mj)),
+            pair("CPU", energy(self.cpu_mj)),
+            pair(&format!("  {high}"), energy(self.high_mj)),
+            pair(&format!("  {low}"), energy(self.low_mj)),
+            pair("GPU", energy(self.gpu_mj)),
+            pair("DRAM", energy(self.dram_mj)),
+            pair("SSD", energy(self.ssd_mj)),
+            pair("CPU time", format!("{:.2} s", self.cpu_ns as f64 / 1e9)),
+            Fact::Blank,
+            Fact::Heading("Memory".into()),
+            pair("Footprint", human_bytes(self.mem_bytes as f64)),
+        ];
+        facts.extend(extra_memory);
+        facts.extend([
+            pair("Change", fmt_signed_rate(self.mem_delta_bps)),
+            pair("Page-ins", fmt_count(self.pageins)),
+            Fact::Blank,
+            Fact::Heading("Disk".into()),
+            pair("Read", io(self.disk_read_bps, self.disk_read_bytes)),
+            pair("Written", io(self.disk_write_bps, self.disk_write_bytes)),
+            Fact::Blank,
+            Fact::Heading("Network".into()),
+            pair("Down", io(self.net_rx_bps, self.net_rx_bytes)),
+            pair("Up", io(self.net_tx_bps, self.net_tx_bytes)),
+        ]);
+        facts.extend(hosts);
+        facts.extend([
+            Fact::Blank,
+            Fact::Heading("Wakeups".into()),
+            pair("CPU", woke(self.wakeups_per_sec, self.wakeups)),
+            pair("Package", woke(self.pkg_wakeups_per_sec, self.pkg_wakeups)),
+        ]);
+        facts
+    }
+}
+
 /// Everything known about one process.
 fn process_facts(p: &ProcessPower, m: &Metrics) -> Vec<Fact> {
-    let (low, high) = tier_names(m);
     let mut facts = vec![Fact::Heading("Process".into())];
     facts.push(pair("Name", p.name.as_str()));
     facts.push(pair(
@@ -225,129 +424,39 @@ fn process_facts(p: &ProcessPower, m: &Metrics) -> Vec<Fact> {
         };
         facts.push(pair("Windows", format!("{} · {title}", p.window_count)));
     }
-
     facts.push(Fact::Blank);
-    facts.push(Fact::Heading(format!("Power now  {}", watts(p.power_w))));
-    facts.push(pair("CPU", watts(p.cpu_power_w)));
-    facts.push(pair(&format!("  {high}"), watts(p.pcpu_power_w)));
-    facts.push(pair(&format!("  {low}"), watts(p.ecpu_power_w)));
-    facts.push(pair("GPU", watts(p.gpu_power_w)));
-    facts.push(pair("DRAM", watts(p.dram_power_w)));
-    facts.push(pair("SSD", watts(p.ssd_power_w)));
-
-    facts.push(Fact::Blank);
-    facts.push(Fact::Heading(format!(
-        "Energy this session  {}",
-        energy(p.energy_mj)
-    )));
-    facts.push(pair("CPU", energy(p.cpu_energy_mj)));
-    facts.push(pair(&format!("  {high}"), energy(p.pcpu_energy_mj)));
-    facts.push(pair(&format!("  {low}"), energy(p.ecpu_energy_mj)));
-    facts.push(pair("GPU", energy(p.gpu_energy_mj)));
-    facts.push(pair("DRAM", energy(p.dram_energy_mj)));
-    facts.push(pair("SSD", energy(p.ssd_energy_mj)));
-    facts.push(pair(
-        "CPU time",
-        format!("{:.2} s", p.session_cpu_ns as f64 / 1e9),
-    ));
-
-    facts.push(Fact::Blank);
-    facts.push(Fact::Heading("Memory".into()));
-    facts.push(pair("Footprint", human_bytes(p.phys_mem_bytes as f64)));
-    facts.push(pair("Peak", human_bytes(p.peak_mem_bytes as f64)));
-    facts.push(pair("Change", fmt_signed_rate(p.mem_delta_bps)));
-    facts.push(pair("Page-ins", fmt_count(p.session_pageins)));
-
-    facts.push(Fact::Blank);
-    facts.push(Fact::Heading("Disk".into()));
-    let io = |rate: f64, total: u64| {
-        format!(
-            "{} · {} in all",
-            human_rate(rate).trim(),
-            human_bytes(total as f64).trim()
-        )
-    };
-    facts.push(pair("Read", io(p.disk_read_bps, p.session_disk_read_bytes)));
-    facts.push(pair(
-        "Written",
-        io(p.disk_write_bps, p.session_disk_write_bytes),
-    ));
-
-    facts.push(Fact::Blank);
-    facts.push(Fact::Heading("Network".into()));
-    facts.push(pair("Down", io(p.net_rx_bps, p.session_net_rx_bytes)));
-    facts.push(pair("Up", io(p.net_tx_bps, p.session_net_tx_bytes)));
-    for endpoint in p.net_endpoints.iter().take(4) {
-        let bytes = endpoint.session_rx_bytes + endpoint.session_tx_bytes;
-        facts.push(pair(
-            &format!("  ⇄ {}", endpoint.host),
-            human_bytes(bytes as f64),
-        ));
-    }
-
-    facts.push(Fact::Blank);
-    facts.push(Fact::Heading("Wakeups".into()));
-    let wakeups = |rate: f64, total: u64| {
-        format!(
-            "{} · {} in all",
-            fmt_wakeups_rate(rate).trim(),
-            fmt_count(total).trim()
-        )
-    };
-    facts.push(pair("CPU", wakeups(p.wakeups_per_sec, p.session_wakeups)));
-    facts.push(pair(
-        "Package",
-        wakeups(p.pkg_wakeups_per_sec, p.session_pkg_wakeups),
-    ));
+    let peak = vec![pair("Peak", human_bytes(p.peak_mem_bytes as f64))];
+    let hosts = p
+        .net_endpoints
+        .iter()
+        .take(4)
+        .map(|e| {
+            let bytes = e.session_rx_bytes + e.session_tx_bytes;
+            pair(&format!("  ⇄ {}", e.host), human_bytes(bytes as f64))
+        })
+        .collect();
+    facts.extend(Usage::of([p]).facts(m, peak, hosts));
     facts
 }
 
 /// The sums over the processes of one application.
-fn group_facts(members: &[&ProcessPower]) -> Vec<Fact> {
+fn group_facts(members: &[&ProcessPower], m: &Metrics) -> Vec<Fact> {
     let alive = members.iter().filter(|p| p.alive).count();
-    let sum_w: f32 = members.iter().map(|p| p.power_w).sum();
-    let sum_mj: f64 = members.iter().map(|p| p.energy_mj).sum();
-    let live_bytes = |f: fn(&ProcessPower) -> u64| -> f64 {
-        members
-            .iter()
-            .filter(|p| p.alive)
-            .map(|p| f(p) as f64)
-            .sum()
-    };
-    let total = |f: fn(&ProcessPower) -> u64| -> f64 { members.iter().map(|p| f(p) as f64).sum() };
-    vec![
+    let mut facts = vec![
         Fact::Heading("Group of processes".into()),
         pair("Processes", format!("{} ({alive} running)", members.len())),
-        pair("Power now", watts(sum_w)),
-        pair("Energy", energy(sum_mj)),
-        pair("Memory", human_bytes(live_bytes(|p| p.phys_mem_bytes))),
-        pair(
-            "Disk",
-            human_bytes(total(|p| {
-                p.session_disk_read_bytes + p.session_disk_write_bytes
-            })),
-        ),
-        pair(
-            "Network",
-            human_bytes(total(|p| p.session_net_rx_bytes + p.session_net_tx_bytes)),
-        ),
+        pair("One process", "open the group: →"),
         Fact::Blank,
-        Fact::Text(
-            "A group is an application with its helper processes. Open it (→) and select \
-             one process to see that process in full."
-                .into(),
-        ),
-    ]
+    ];
+    facts.extend(Usage::of(members.iter().copied()).facts(m, Vec::new(), Vec::new()));
+    facts
 }
 
 /// The Software header row: all processes together.
-fn all_processes_facts(m: &Metrics) -> Vec<Fact> {
+fn all_processes_facts(processes: &[ProcessPower], m: &Metrics) -> Vec<Fact> {
     let mut facts = vec![
         Fact::Heading("All processes".into()),
-        pair("Tracked", m.process_candidates.len().to_string()),
-        pair("Power now", watts(m.all_procs_power_w)),
-        pair("Energy", energy(m.all_procs_energy_mj)),
-        pair("Memory", human_bytes(m.all_procs_mem_bytes as f64)),
+        pair("Tracked", processes.len().to_string()),
     ];
     if m.unreadable_process_count > 0 {
         facts.push(pair(
@@ -355,6 +464,8 @@ fn all_processes_facts(m: &Metrics) -> Vec<Fact> {
             format!("{} (other users'; needs sudo)", m.unreadable_process_count),
         ));
     }
+    facts.push(Fact::Blank);
+    facts.extend(Usage::of(processes).facts(m, Vec::new(), Vec::new()));
     facts
 }
 
@@ -377,6 +488,27 @@ impl Kind {
             Kind::Unavailable => "n/a: no source",
         }
     }
+
+    fn meaning(self) -> &'static str {
+        match self {
+            Kind::Measured => {
+                "This row is measured: a sensor or a hardware counter reports it, and macpow \
+                 only converts the unit."
+            }
+            Kind::Estimated => {
+                "This row is an estimate (≈): a model, or a share of something measured, \
+                 divided by a rule."
+            }
+            Kind::Bound => {
+                "This row is an upper bound (≤): the most it may draw by its own declaration. \
+                 It is never subtracted from anything."
+            }
+            Kind::Unavailable => {
+                "This Mac or this macOS gives no source for the value. It is unknown, not \
+                 zero, and nothing stands in for it."
+            }
+        }
+    }
 }
 
 /// How the power figure of a row is known. `None` for a row that shows no
@@ -392,110 +524,92 @@ fn kind_of(row: &TreeRow) -> Option<Kind> {
     })
 }
 
-fn doc(heading: &str, body: impl Into<String>) -> Doc {
-    Doc {
-        heading: heading.into(),
-        body: body.into(),
-    }
-}
-
-fn provenance_doc(row: &TreeRow) -> Option<Doc> {
-    let body = match kind_of(row)? {
-        Kind::Measured => {
-            "A number without a sign in front is a reading: a sensor or a hardware counter \
-             reported it, and macpow only converted the unit (an energy counter into watts: \
-             the energy since the last sample, divided by the time between the two)."
-        }
-        Kind::Estimated => {
-            "≈ marks an estimate. Either nothing measures this directly and the value comes \
-             from a model (a brightness, a fan speed, a throughput turned into watts), or \
-             it is a share of something measured, divided among several by a rule. The \
-             sections below say which, and give the formula."
-        }
-        Kind::Bound => {
-            "≤ marks an upper bound: the most this could be drawing by its own declaration. \
-             What it really draws is not known, so it is never subtracted from anything."
-        }
-        Kind::Unavailable => {
-            "n/a: this Mac, or this version of macOS, gives macpow no source for the value. \
-             It is not zero; it is unknown. Nothing stands in for it."
-        }
-    };
-    Some(doc("How this number is known", body))
+fn entries(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|&(term, text)| (term.into(), text.into()))
+        .collect()
 }
 
 // ── Processes ────────────────────────────────────────────────────────────────
 
-fn process_docs() -> Vec<Doc> {
-    vec![
-        doc(
-            "Power of a process",
-            "No sensor measures one process. macpow divides what is measured for the whole \
-             chip among the processes, part by part: CPU, GPU, memory, storage. Every part \
-             is therefore an estimate (≈). \"Power now\" is the energy charged to the \
-             process over the last 5 seconds, divided by that time; the a key adds further \
-             smoothing.",
+/// How each number of a process (the names of the left column) is made.
+fn process_entries() -> Vec<(String, String)> {
+    entries(&[
+        (
+            "Power now",
+            "energy charged in the last 5 s ÷ 5 s (the a key smooths further). No sensor \
+             measures one process: every part is a share of what is measured for the chip",
         ),
-        doc(
+        (
             "CPU",
-            "The kernel keeps an energy counter for every process (ri_energy_nj, read with \
-             proc_pid_rusage). macpow does not print that counter. At every sample it takes \
-             the CPU power the chip measured and divides it among the processes in \
-             proportion to what the kernel counted for each (by CPU time where the kernel \
-             counted nothing). So the processes together add up to the measured CPU power. \
-             The split between the two kinds of cores follows the kernel's counter for the \
-             fast ones (ri_penergy_nj).",
+            "measured CPU power × the process's share of the kernel's per-process energy \
+             counters (ri_energy_nj; CPU time where they stand still). All processes add up \
+             to the measured CPU power",
         ),
-        doc(
-            "Kernel & root daemons",
-            "Processes of other users cannot be read without sudo. Their part of the CPU \
-             power, by their share of the busy CPU time, and the memory power of what no \
-             readable process holds go to this one row.",
+        (
+            "Core tiers",
+            "the CPU share split by the kernel's counter for the fast cores (ri_penergy_nj)",
         ),
-        doc(
+        (
             "GPU",
-            "The measured GPU power, divided by the GPU time each process used since the \
-             last sample (accumulatedGPUTime of its Metal clients in the IORegistry). \
-             WindowServer draws the desktop for everyone and gets its own share.",
+            "measured GPU power × share of the GPU time used since the last sample \
+             (accumulatedGPUTime of the process's Metal clients)",
         ),
-        doc(
+        (
             "DRAM",
-            "The measured memory power, divided by each process's share of the memory in \
-             use (its physical footprint).",
+            "measured memory power × share of the memory in use (physical footprint)",
         ),
-        doc(
+        (
             "SSD",
-            "The storage power, divided by the bytes each process read and wrote since the \
-             last sample. A sample without disk activity charges nobody: the drive's idle \
-             power belongs to no process.",
+            "storage power × share of the bytes read and written since the last sample; \
+             while the disk is idle nobody is charged",
         ),
-        doc(
-            "Energy this session",
-            "Everything charged to the process since macpow started, since the last reset \
-             (r), or since the process started if that was later. A process that has \
-             exited keeps its energy and stays listed for 30 seconds.",
+        (
+            "Energy",
+            "everything charged since macpow started, since the last reset (r), or since \
+             the process started if that was later",
         ),
-        doc(
-            "Memory",
-            "Footprint is the physical footprint the kernel reports (ri_phys_footprint), \
-             the number Activity Monitor shows as Memory. Peak is its highest value in the \
-             life of the process. Change is its rate over the last 3 seconds.",
+        (
+            "CPU time",
+            "user + system time of the process itself, same period",
         ),
-        doc(
-            "Disk and network",
-            "Disk: bytes the process itself read and wrote (ri_diskio_bytesread and \
-             ri_diskio_byteswritten). Network: byte counters from nettop, refreshed every \
-             2 seconds; the hosts are those of the sockets the process holds open, named \
-             through DNS unless macpow runs with --no-dns.",
+        (
+            "Footprint",
+            "physical footprint (ri_phys_footprint): Activity Monitor's Memory column",
         ),
-        doc(
-            "Wakeups",
-            "How often the process made a sleeping CPU core wake up (ri_interrupt_wkups, \
-             Activity Monitor's Idle Wake Ups), and how often that woke the whole chip from \
-             its deepest idle state (ri_pkg_idle_wkups, \"Package\"). A process that wakes \
-             the chip often costs energy without using much CPU time.",
+        ("Peak", "highest footprint in the life of the process"),
+        ("Change", "rate of the footprint over the last 3 s"),
+        ("Page-ins", "pages read back in from disk (ri_pageins)"),
+        (
+            "Disk",
+            "bytes the process itself read and wrote (ri_diskio_bytesread, \
+             ri_diskio_byteswritten)",
         ),
-    ]
+        ("Network", "byte counters from nettop, refreshed every 2 s"),
+        (
+            "⇄ hosts",
+            "remote ends of the sockets the process holds open; named through DNS unless \
+             macpow runs with --no-dns",
+        ),
+        (
+            "Wakeups CPU",
+            "times the process woke a sleeping core (ri_interrupt_wkups: Activity \
+             Monitor's Idle Wake Ups)",
+        ),
+        (
+            "Package",
+            "times that woke the whole chip from its deepest idle (ri_pkg_idle_wkups)",
+        ),
+        (
+            "Kernel & root",
+            "the row for what cannot be read without sudo: other users' processes get \
+             their CPU share by busy CPU time, plus the memory no readable process holds",
+        ),
+        (
+            "[dead]",
+            "exited less than 30 s ago: draws nothing, keeps its session totals",
+        ),
+    ])
 }
 
 // ── Hardware ─────────────────────────────────────────────────────────────────
@@ -547,184 +661,320 @@ fn topic_of(key: &'static str) -> Option<&'static str> {
         .map(|&(_, topic)| topic)
 }
 
-fn topic_docs(topic: &'static str) -> Vec<Doc> {
+/// How the numbers of one hardware topic are made: the source first, then
+/// the model that stands in where the source is missing.
+fn topic_entries(topic: &'static str) -> Vec<(String, String)> {
+    let model = |text: String| ("Else (≈)".to_string(), text);
     match topic {
-        "system" => vec![doc(
-            "The whole Mac",
-            "The power going into the system board, from the SMC sensor PSTR: a \
-             measurement. Everything listed under it is a breakdown of this number, and \
-             \"Rest of System\" is what the breakdown leaves over. On a Mac without that \
-             sensor the row shows the sum of the chip's own counters instead.",
-        )],
-        "battery" => vec![doc(
-            "Battery",
-            "Voltage times current, as the battery's own gauge reports them. Power leaving \
-             the battery is shown as a drain, power entering it as charge; the direction \
-             comes from the current, not from whether a charger is plugged in. The gauge \
-             publishes a new reading only every 15 to 60 seconds, so on battery the live \
-             figure follows the system power (≈): with no charger the battery supplies all \
-             of it. The session energy is always summed from the gauge's readings.",
-        )],
-        "adapter" => vec![doc(
-            "Power adapter",
-            "The power the charger delivers, from the SMC sensor PDTR. The lines under it \
-             are the USB Power Delivery profiles the charger offers, and the one in use.",
-        )],
-        "soc" => vec![doc(
-            "The chip (SoC)",
-            "The sum of the chip's parts below. Each part comes from an energy counter \
-             that the chip keeps and macOS publishes through IOReport: macpow reads the \
-             counters twice and divides the difference by the time between. On macOS 27 \
-             the usual counters (\"Energy Model\") stand still for ordinary programs; \
-             macpow then reads the same energies from the AppleCLPC driver, and the rows \
-             say where a value had to be estimated instead.",
-        )],
-        "cpu" => vec![doc(
-            "CPU, clusters and cores",
-            "The CPU total and the cluster totals are energy counters. Per-core power is \
-             a counter too where macOS publishes it; where it does not (marked ≈), a \
-             core's power is the cluster's power divided by how long each core ran at \
-             each speed, weighted by voltage squared times frequency. The cores add up to \
-             less than their cluster: the cluster also powers shared cache and logic. \
-             The frequency shown is the average of the speeds the cores ran at, weighted \
-             by time.",
-        )],
-        "gpu" => vec![doc(
-            "GPU",
-            "Power from the GPU's energy counter. The utilisation figures (device, \
-             renderer, tiler) are the driver's own, read from the IORegistry; the \
-             frequency is the time-weighted average of the GPU's performance states.",
-        )],
-        "rails" => vec![doc(
-            "Other parts of the chip",
-            "Neural engine (ANE), memory (DRAM), camera processor (ISP), media engine, \
-             display engine, PCIe and the rest (\"fabric\") each have an energy counter of \
-             their own. Where macOS gives no live counter for some of them, they are \
-             shown as n/a, or together in one row: the chip's total minus everything that \
-             is counted separately.",
-        )],
-        "vrm" => vec![doc(
-            "Voltage regulators (VRM / PMIC)",
-            "The chip runs at about one volt; regulators on the board make that from the \
-             higher voltages they are fed, and lose some power as heat. The row is that \
-             loss: the measured input of the regulators (SMC sensors PSVR, the 3.8 V \
-             rail, PPMC, PPSC) minus what the chip's own counters say it used. The rows \
-             under it divide the loss among the regulators in proportion to the energy \
-             each took in: an estimate (≈). When not every part of the chip is counted \
-             the loss cannot be told and is not shown.",
-        )],
-        "display" => vec![doc(
-            "Display",
-            format!(
-                "The backlight. Measured where the SMC has a sensor for it (PBwo or PDBR). \
-                 Otherwise a model (≈): the backlight's present current as a fraction of \
-                 its maximum, times the panel's calibrated maximum current, times an \
-                 assumed 6 V; or, without those, the brightness setting times \
-                 {MAX_DISPLAY_W} W. Brightness in nits is the setting times the peak of \
-                 the active display preset."
+        "system" => entries(&[
+            (
+                "Whole Mac",
+                "SMC sensor PSTR: the power going into the system board. Measured",
             ),
-        )],
-        "keyboard" => vec![doc(
-            "Keyboard backlight",
-            format!(
-                "Measured where the SMC has the rail. Otherwise a model (≈): the backlight \
-                 level, recovered from the duty cycle of its driver, times \
-                 {MAX_KEYBOARD_W} W."
+            (
+                "Rows under it",
+                "a breakdown of that number; Rest of System is what the breakdown leaves",
             ),
-        )],
-        "audio" => vec![doc(
-            "Speakers",
-            format!(
-                "Measured where the SMC has the amplifier rails. Otherwise a model (≈): \
-                 {AUDIO_IDLE_W} W while the output device is open, plus the volume \
-                 squared times {MAX_SPEAKER_W} W while something plays. Whether something \
-                 plays is taken from the power assertions audio apps hold."
+            ("Without PSTR", "the sum of the chip's own counters instead"),
+        ]),
+        "battery" => entries(&[
+            (
+                "Battery",
+                "voltage × current from the battery's gauge; the direction (drain or \
+                 charge) is the sign of the current, not whether a charger is plugged in",
             ),
-        )],
-        "ssd" => vec![doc(
-            "Storage (SSD)",
-            format!(
-                "Measured on the flash memory's own supply rails where the SMC has them \
-                 (two banks, listed separately). Otherwise a model (≈): {SSD_IDLE_W} W \
-                 idle, rising with the bytes read and written per second to \
-                 {SSD_MAX_ACTIVE_W} W at 3 GB/s. Read and Write are the block driver's \
-                 byte counters, as rates."
+            (
+                "On battery (≈)",
+                "the gauge publishes only every 15–60 s, so the live figure follows the \
+                 system power: without a charger the battery supplies all of it",
             ),
-        )],
-        "network" => vec![doc(
-            "Wi-Fi and Ethernet",
-            "Wi-Fi power is measured where the SMC has the sensor (wiPm); otherwise a \
-             model (≈) from signal strength, 0.1 W at a strong signal up to 0.8 W at a \
-             weak one. Download and Upload are the interface's byte counters as rates. \
-             Ethernet shows the link speed the interface reports; it has no power figure.",
-        )],
-        "bluetooth" => vec![doc(
-            "Bluetooth",
-            format!(
-                "No sensor. A placeholder model (≈): {BT_PERIPHERAL_W} W for each \
-                 connected device. The battery levels are the accessories' own reports, \
-                 read every 10 seconds."
+            ("Session", "always summed from the gauge's own readings"),
+        ]),
+        "adapter" => entries(&[
+            ("Adapter", "SMC sensor PDTR: the power the charger delivers"),
+            (
+                "PD modes",
+                "the USB Power Delivery profiles the charger offers, and the one in use",
             ),
-        )],
-        "usb" => vec![doc(
-            "USB",
-            "A device row with ≤ shows the most current the device told the Mac it may \
-             draw (its USB descriptor), as watts. What it draws at the moment is not \
-             known, so this is a ceiling and is not subtracted from the system's power. \
-             Where the SMC measures the ports' output, that total is a measurement.",
-        )],
-        "fans" => vec![doc(
-            "Fans",
-            format!(
-                "Measured (voltage times current per fan) where the SMC has those \
-                 sensors. Otherwise a model (≈): {MAX_FAN_W} W times the cube of the \
-                 fan's speed as a fraction of its maximum. A Mac without fans has no \
-                 such row."
+        ]),
+        "soc" => entries(&[
+            (
+                "SoC",
+                "the sum of the chip's parts below; each is an energy counter the chip \
+                 keeps (IOReport), read twice: energy difference ÷ time",
             ),
-        )],
-        "rail_5v" => vec![doc(
-            "5 V rail",
-            "The SMC's reading of the 5 V supply that feeds fans, keyboard backlight and \
-             port electronics. The part shown as other I/O is that reading minus fans \
-             and keyboard.",
-        )],
-        "temperature" => vec![doc(
-            "Temperatures",
-            "SMC temperature sensors, read once a second. A value macpow could not read \
-             in this cycle keeps its last reading for up to 10 seconds.",
-        )],
-        "rest" => vec![doc(
-            "Rest of System",
-            "The system's measured power minus everything listed above it. No sensor \
-             stands behind this row: it collects what has no sensor of its own (the loss \
-             of the main converter, parts that are always on) together with the error of \
-             every estimate above. That is why it is marked ≈ and why it moves when an \
-             estimate elsewhere is off.",
-        )],
-        "groups" => vec![doc(
-            "A group of rows",
-            "This row is a heading: its number is the sum of the rows under it, and it is \
-             only as exact as they are.",
-        )],
+            (
+                "macOS 27+",
+                "the usual counters (Energy Model) stand still for ordinary programs; the \
+                 same energies are read from the AppleCLPC driver instead",
+            ),
+        ]),
+        "cpu" => entries(&[
+            ("CPU, clusters", "energy counters: difference ÷ time"),
+            (
+                "Cores",
+                "a counter where macOS publishes one; else (≈) the cluster's power split by \
+                 the time each core ran at each speed, weighted by voltage² × frequency",
+            ),
+            (
+                "Cluster rest",
+                "the cores add up to less than their cluster: it also powers shared cache \
+                 and logic",
+            ),
+            (
+                "Frequency",
+                "average of the speeds the cores ran at, weighted by time",
+            ),
+        ]),
+        "gpu" => entries(&[
+            ("GPU", "its energy counter: difference ÷ time"),
+            (
+                "Utilisation",
+                "the driver's own figures (device, renderer, tiler) from the IORegistry",
+            ),
+            (
+                "Frequency",
+                "time-weighted average of its performance states",
+            ),
+        ]),
+        "rails" => entries(&[
+            (
+                "Chip parts",
+                "ANE, DRAM, ISP, media engine, display engine, PCIe and fabric each have \
+                 an energy counter of their own",
+            ),
+            (
+                "n/a or merged",
+                "where macOS gives no live counter the part shows n/a, or several are one \
+                 row: the chip's total minus all that is counted separately",
+            ),
+        ]),
+        "vrm" => entries(&[
+            (
+                "VRM / PMIC",
+                "the loss of the regulators that make the chip's ~1 V: their measured input \
+                 (SMC: PSVR, 3.8 V rail, PPMC, PPSC) − what the chip's counters say it used",
+            ),
+            (
+                "Stages (≈)",
+                "that loss divided among the regulators by the energy each took in",
+            ),
+            (
+                "Not shown",
+                "when not every part of the chip is counted: the loss cannot be told",
+            ),
+        ]),
+        "display" => vec![
+            (
+                "Backlight".into(),
+                "SMC sensor PBwo or PDBR where this Mac has one. Measured".into(),
+            ),
+            model(format!(
+                "backlight current as a fraction of its maximum × the panel's calibrated \
+                 maximum current × an assumed 6 V; without those, brightness × \
+                 {MAX_DISPLAY_W} W"
+            )),
+            (
+                "Nits".into(),
+                "the brightness setting × the peak of the active display preset".into(),
+            ),
+        ],
+        "keyboard" => vec![
+            (
+                "Key backlight".into(),
+                "its SMC rail where this Mac has one. Measured".into(),
+            ),
+            model(format!(
+                "the backlight level (from the duty cycle of its driver) × {MAX_KEYBOARD_W} W"
+            )),
+        ],
+        "audio" => vec![
+            (
+                "Speakers".into(),
+                "the SMC amplifier rails where this Mac has them. Measured".into(),
+            ),
+            model(format!(
+                "{AUDIO_IDLE_W} W while the output is open + volume² × {MAX_SPEAKER_W} W \
+                 while something plays (known from the power assertions of audio apps)"
+            )),
+        ],
+        "ssd" => vec![
+            (
+                "SSD".into(),
+                "the flash memory's own supply rails (SMC; two banks, listed separately) \
+                 where this Mac has them. Measured"
+                    .into(),
+            ),
+            model(format!(
+                "{SSD_IDLE_W} W idle, rising with the bytes read and written per second to \
+                 {SSD_MAX_ACTIVE_W} W at 3 GB/s"
+            )),
+            (
+                "Read, Write".into(),
+                "the block driver's byte counters, as rates".into(),
+            ),
+        ],
+        "network" => entries(&[
+            ("Wi-Fi", "SMC sensor wiPm where this Mac has it. Measured"),
+            (
+                "Else (≈)",
+                "from signal strength: 0.1 W at a strong signal up to 0.8 W at a weak one",
+            ),
+            ("Down, Up", "the interface's byte counters, as rates"),
+            (
+                "Ethernet",
+                "the link speed the interface reports; it has no power figure",
+            ),
+        ]),
+        "bluetooth" => vec![
+            (
+                "Bluetooth (≈)".into(),
+                format!("no sensor: a placeholder of {BT_PERIPHERAL_W} W per connected device"),
+            ),
+            (
+                "Battery %".into(),
+                "the accessories' own reports, read every 10 s".into(),
+            ),
+        ],
+        "usb" => entries(&[
+            (
+                "Device (≤)",
+                "the most current the device told the Mac it may draw (its USB \
+                 descriptor), as watts: a ceiling, not what it draws now",
+            ),
+            (
+                "Ports total",
+                "where the SMC measures the ports' output, that is a measurement",
+            ),
+        ]),
+        "fans" => vec![
+            (
+                "Fans".into(),
+                "voltage × current per fan where the SMC has those sensors. Measured".into(),
+            ),
+            model(format!(
+                "{MAX_FAN_W} W × (speed ÷ maximum speed)³ for each fan"
+            )),
+        ],
+        "rail_5v" => entries(&[
+            (
+                "5 V rail",
+                "the SMC's reading of the supply for fans, keyboard backlight and port \
+                 electronics",
+            ),
+            ("Other I/O", "that reading − fans − keyboard"),
+        ]),
+        "temperature" => entries(&[(
+            "Temperature",
+            "SMC sensors, read once a second; one that fails to read keeps its last value \
+             for up to 10 s",
+        )]),
+        "rest" => entries(&[
+            (
+                "Rest (≈)",
+                "the system's measured power − everything listed above it. No sensor",
+            ),
+            (
+                "What it holds",
+                "what has no sensor of its own (main converter loss, always-on parts) and \
+                 the error of every estimate above; it moves when one of them is off",
+            ),
+        ]),
+        "groups" => entries(&[(
+            "Heading row",
+            "the sum of the rows under it, and only as exact as they are",
+        )]),
         _ => Vec::new(),
     }
 }
 
-/// What holds for every row.
-fn general_docs() -> Vec<Doc> {
+// ── The legend and the keys ──────────────────────────────────────────────────
+
+/// What holds whatever row is selected: the signs, the columns, the keys.
+fn reference_sections() -> Vec<Section> {
+    let section = |heading: &str, list: &[(&str, &str)]| Section {
+        heading: heading.into(),
+        intro: String::new(),
+        entries: entries(list),
+    };
     vec![
-        doc(
-            "The two number columns",
-            "The first is now: watts, or a rate, averaged over the window the a key \
-             selects. The second is the session: energy in watt-hours (or bytes, or a \
-             count) since macpow started or since the last reset (r). The percentage is \
-             the row's share of the session total of its section.",
-        ),
-        doc(
+        section(
             "Signs",
-            "0.123 W: measured.  ≈0.123 W: estimated or a share.  ≤0.123 W: an upper \
-             bound.  n/a: no source.  ❐: owns a window (w brings it forward).  [dead]: \
-             exited less than 30 seconds ago.",
+            &[
+                ("0.123 W", "measured: a sensor or a hardware counter"),
+                (
+                    "≈0.123 W",
+                    "estimated: a model, or a share of something measured",
+                ),
+                ("≤0.123 W", "upper bound a USB device declares"),
+                ("n/a", "no source on this Mac or macOS; unknown, not zero"),
+                ("❐", "owns a desktop window (w brings it forward)"),
+                (
+                    "[no-sleep]",
+                    "holds a lock that keeps the Mac or its display awake",
+                ),
+                ("[dead]", "exited less than 30 s ago; its totals are kept"),
+            ],
+        ),
+        section(
+            "Columns",
+            &[
+                (
+                    "Power, rate",
+                    "now, averaged over the window the a key selects",
+                ),
+                (
+                    "Energy, total",
+                    "since macpow started or the last reset (r)",
+                ),
+                ("%", "share of its section's session total (Wh, RAM, I/O)"),
+                ("swap / Warn", "swap rate / memory pressure"),
+                ("Thermal: …", "the system's thermal throttling pressure"),
+                ("MIE %", "the panel's backlight energy throttle"),
+            ],
+        ),
+        section(
+            "Keys: moving around",
+            &[
+                (
+                    "↑ ↓  j k",
+                    "move the cursor (also while this panel is open)",
+                ),
+                ("PgUp PgDn", "by 10 rows; in this panel: scroll it"),
+                ("Home End", "first / last row"),
+                ("← →  h l", "fold / unfold, or jump to parent / first child"),
+                ("+  -", "expand all / collapse all"),
+                ("Space  u", "pin the row's chart / unpin the newest"),
+            ],
+        ),
+        section(
+            "Keys: what is shown",
+            &[
+                ("Tab m 1-5", "tabs: Power · Memory · Disk · Net · Wakeups"),
+                ("s", "sort: total → rate → name"),
+                ("g", "applications as trees, or single processes"),
+                ("z", "quiet: hide rows under 10 mW"),
+                ("/", "filter Software by name, tag or PID"),
+                ("a  i", "averaging 0 / 5 / 10 s; redraw rate"),
+            ],
+        ),
+        section(
+            "Keys: session and actions",
+            &[
+                ("p  r", "pause; reset totals and timer"),
+                ("y", "copy a session report"),
+                ("w", "bring the window of a ❐ row forward"),
+                ("x", "ask the selected process to quit (SIGTERM)"),
+                ("?  F1", "this panel"),
+                ("q  Esc", "quit (Esc first clears a filter)"),
+            ],
+        ),
+        section(
+            "Keyboard layouts",
+            &[
+                ("Latin", "keys by the letter they type"),
+                ("Other", "keys by their position on an ANSI keyboard"),
+            ],
         ),
     ]
 }
@@ -738,17 +988,39 @@ mod tests {
         TreeRow::pw(key, parent, "", label, 1.5, 0.25, Default::default())
     }
 
-    fn explain_at(rows: &[TreeRow], cursor: usize, m: &Metrics) -> Explanation {
+    fn explain_with(
+        rows: &[TreeRow],
+        cursor: usize,
+        m: &Metrics,
+        summaries: &[(&'static str, &str)],
+    ) -> Explanation {
+        let inspector = summaries
+            .iter()
+            .map(|&(key, text)| (key, text.to_string()))
+            .collect();
         explain(&ExplainInput {
             rows,
             cursor,
             metrics: m,
-            inspector: &HashMap::new(),
+            inspector: &inspector,
         })
     }
 
+    fn explain_at(rows: &[TreeRow], cursor: usize, m: &Metrics) -> Explanation {
+        explain_with(rows, cursor, m, &[])
+    }
+
     fn headings(e: &Explanation) -> Vec<&str> {
-        e.docs.iter().map(|d| d.heading.as_str()).collect()
+        e.sections.iter().map(|s| s.heading.as_str()).collect()
+    }
+
+    /// The terms of the first section: how the numbers of the row are made.
+    fn terms(e: &Explanation) -> Vec<&str> {
+        e.sections[0]
+            .entries
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect()
     }
 
     fn value_of<'a>(e: &'a Explanation, name: &str) -> Option<&'a str> {
@@ -757,6 +1029,29 @@ mod tests {
             _ => None,
         })
     }
+
+    /// The pairs under one heading of the left column.
+    fn under<'a>(e: &'a Explanation, heading: &str) -> Vec<(&'a str, &'a str)> {
+        e.facts
+            .iter()
+            .skip_while(|f| **f != Fact::Heading(heading.into()))
+            .skip(1)
+            .take_while(|f| !matches!(f, Fact::Heading(_)))
+            .filter_map(|f| match f {
+                Fact::Pair(n, v) => Some((n.as_str(), v.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const REFERENCE: [&str; 6] = [
+        "Signs",
+        "Columns",
+        "Keys: moving around",
+        "Keys: what is shown",
+        "Keys: session and actions",
+        "Keyboard layouts",
+    ];
 
     #[test]
     fn a_hardware_row_is_explained_with_what_it_is_a_part_of() {
@@ -770,17 +1065,25 @@ mod tests {
         assert_eq!(e.title, "Core 3");
         assert_eq!(value_of(&e, "Shows"), Some("Core 3"));
         assert_eq!(value_of(&e, "Kind"), Some("measured"));
-        // Its own topic, then the chip's, then the whole Mac's; the general
-        // ones last. The core and its cluster share one topic.
+        // First how this row's numbers are made, then the legend and the
+        // keys, the same for every row.
+        assert_eq!(headings(&e)[0], "How these numbers are made");
+        assert_eq!(headings(&e)[1..], REFERENCE);
+        assert!(e.sections[0].intro.starts_with("This row is measured"));
+        // Its own topic, then the chip's, then the whole Mac's. The core
+        // and its cluster share one topic.
         assert_eq!(
-            headings(&e),
+            terms(&e),
             [
-                "How this number is known",
-                "CPU, clusters and cores",
-                "The chip (SoC)",
-                "The whole Mac",
-                "The two number columns",
-                "Signs",
+                "CPU, clusters",
+                "Cores",
+                "Cluster rest",
+                "Frequency",
+                "SoC",
+                "macOS 27+",
+                "Whole Mac",
+                "Rows under it",
+                "Without PSTR",
             ]
         );
     }
@@ -801,18 +1104,20 @@ mod tests {
         let rows = [row("system", None, "Mac"), rest()];
         let e = explain_at(&rows, 1, &Metrics::default());
         assert_eq!(value_of(&e, "Kind"), Some("≈ estimated"));
-        assert!(e.docs[0].body.starts_with("≈ marks an estimate"));
-        assert_eq!(headings(&e)[1], "Rest of System");
+        assert!(e.sections[0]
+            .intro
+            .starts_with("This row is an estimate (≈)"));
+        assert_eq!(terms(&e)[0], "Rest (≈)");
 
         let rows = [row("system", None, "Mac"), rest().power_unavailable()];
         let e = explain_at(&rows, 1, &Metrics::default());
         assert_eq!(value_of(&e, "Kind"), Some("n/a: no source"));
-        assert!(e.docs[0].body.contains("It is not zero"));
+        assert!(e.sections[0].intro.contains("unknown, not zero"));
 
         let bound = TreeRow::pw_max("usb_dev", None, "", "Hub", 2.5, 0.0, Default::default());
         let e = explain_at(&[bound], 0, &Metrics::default());
         assert_eq!(value_of(&e, "Kind"), Some("≤ upper bound"));
-        assert_eq!(headings(&e)[1], "USB");
+        assert_eq!(terms(&e)[0], "Device (≤)");
     }
 
     fn process(pid: i32, name: &str, root: i32) -> ProcessPower {
@@ -833,13 +1138,15 @@ mod tests {
             cpu_energy_mj: 3_600_000.0,
             session_cpu_ns: 12_340_000_000,
             phys_mem_bytes: 512 << 20,
+            peak_mem_bytes: 768 << 20,
             session_net_rx_bytes: 1 << 20,
+            session_wakeups: 1500,
             ..Default::default()
         }
     }
 
     fn software_rows() -> Vec<TreeRow> {
-        let mut header = TreeRow::pw_est(
+        let header = TreeRow::pw_est(
             "software",
             None,
             "",
@@ -848,7 +1155,6 @@ mod tests {
             1.0,
             Default::default(),
         );
-        header.root_pid = None;
         let mut group = TreeRow::pw_est(
             "grp_editor",
             Some("software"),
@@ -891,7 +1197,6 @@ mod tests {
                 process(900, "unrelated", 900),
             ]),
             cpu_tier_names: vec!["Performance".into(), "Super".into()],
-            all_procs_power_w: 9.0,
             unreadable_process_count: 7,
             ..Default::default()
         }
@@ -905,25 +1210,45 @@ mod tests {
         assert_eq!(e.title, "Editor Helper (GPU)");
         assert_eq!(value_of(&e, "PID"), Some("101"));
         assert_eq!(value_of(&e, "Part of"), Some("Editor"));
-        assert_eq!(value_of(&e, "  Super"), Some("≈1.500 W"));
-        assert_eq!(value_of(&e, "CPU time"), Some("12.34 s"));
-        assert!(e
-            .facts
-            .contains(&Fact::Heading("Power now  ≈3.000 W".into())));
-        assert!(e
-            .facts
-            .contains(&Fact::Heading("Energy this session  ≈2.000 Wh".into())));
+        assert_eq!(
+            under(&e, "Power now"),
+            [
+                ("Total", "≈3.000 W"),
+                ("CPU", "≈2.000 W"),
+                ("  Super", "≈1.500 W"),
+                ("  Performance", "≈500.0 mW"),
+                ("GPU", "≈750.0 mW"),
+                ("DRAM", "≈250.0 mW"),
+                ("SSD", "≈0.0 mW"),
+            ]
+        );
+        let energy = under(&e, "Energy this session");
+        assert_eq!(energy[0], ("Total", "≈2.000 Wh"));
+        assert_eq!(energy[7], ("CPU time", "12.34 s"));
+        assert_eq!(
+            under(&e, "Memory")[..2],
+            [("Footprint", "512.0 MB"), ("Peak", "768.0 MB")]
+        );
         // Every tab's numbers are there, whichever tab is open.
-        for heading in ["Memory", "Disk", "Network", "Wakeups"] {
-            assert!(
-                e.facts.contains(&Fact::Heading(heading.into())),
-                "{heading}"
-            );
+        for heading in ["Disk", "Network", "Wakeups"] {
+            assert_eq!(under(&e, heading).len(), 2, "{heading}");
         }
-        let docs = headings(&e);
-        assert_eq!(docs[0], "How this number is known");
-        assert_eq!(docs[1], "Power of a process");
-        assert!(docs.contains(&"CPU") && docs.contains(&"Wakeups"));
+
+        // The right column explains the same names the left one shows.
+        assert_eq!(headings(&e)[0], "How these numbers are made");
+        let terms = terms(&e);
+        for name in [
+            "Power now",
+            "CPU",
+            "GPU",
+            "DRAM",
+            "SSD",
+            "CPU time",
+            "Footprint",
+        ] {
+            assert!(terms.contains(&name), "{name} is not explained");
+        }
+        assert_eq!(headings(&e)[1..], REFERENCE);
 
         // A part of the process (its GPU row) is explained with the process.
         let part = explain_at(&rows, 3, &m);
@@ -932,14 +1257,22 @@ mod tests {
     }
 
     #[test]
-    fn a_group_row_shows_the_sums_of_its_processes() {
+    fn a_group_row_shows_the_sums_of_its_processes_in_the_same_sections() {
         let rows = software_rows();
         let m = metrics_with_processes();
         let e = explain_at(&rows, 1, &m);
         assert_eq!(value_of(&e, "Processes"), Some("2 (2 running)"));
-        assert_eq!(value_of(&e, "Power now"), Some("≈6.000 W"));
         assert_eq!(value_of(&e, "PID"), None);
-        assert_eq!(headings(&e)[1], "Power of a process");
+        assert_eq!(
+            under(&e, "Power now")[..2],
+            [("Total", "≈6.000 W"), ("CPU", "≈4.000 W")]
+        );
+        assert_eq!(under(&e, "Energy this session")[0], ("Total", "≈4.000 Wh"));
+        // The sum of what is held now; a peak is one process's own.
+        assert_eq!(under(&e, "Memory")[0], ("Footprint", "1.00 GB"));
+        assert!(under(&e, "Memory").iter().all(|(name, _)| *name != "Peak"));
+        assert_eq!(under(&e, "Wakeups")[0].1, "0.0/s · 3.0k in all");
+        assert_eq!(terms(&e)[0], "Power now");
 
         // The Software heading: all processes, and those that cannot be read.
         let all = explain_at(&rows, 0, &m);
@@ -948,26 +1281,72 @@ mod tests {
             value_of(&all, "Not readable"),
             Some("7 (other users'; needs sudo)")
         );
+        assert_eq!(under(&all, "Power now")[0], ("Total", "≈9.000 W"));
     }
 
     #[test]
-    fn the_live_derivation_of_a_row_is_shown_with_it() {
+    fn the_summary_of_a_row_is_taken_apart_into_one_line_per_item() {
+        // A hardware row: every item is a line of its own.
+        let rows = [row("ssd", None, "Storage")];
+        let summary =
+            "SMC 0.10W (B0 0.04W + B1 0.05W) · Read 0 B/s (16.0 KB) · Write 1.2 MB/s (5.7 MB)";
+        let e = explain_with(&rows, 0, &Metrics::default(), &[("ssd", summary)]);
+        assert_eq!(
+            under(&e, "Details"),
+            [
+                ("SMC", "0.10W (B0 0.04W + B1 0.05W)"),
+                ("Read", "0 B/s (16.0 KB)"),
+                ("Write", "1.2 MB/s (5.7 MB)"),
+            ]
+        );
+
+        // A formula stays whole, as text.
         let rows = [row("vrm", None, "VRM / PMIC")];
-        let inspector = HashMap::from([("vrm", "12.0W in − SoC 10.5W = 1.5W loss".to_string())]);
-        let e = explain(&ExplainInput {
-            rows: &rows,
-            cursor: 0,
-            metrics: &Metrics::default(),
-            inspector: &inspector,
-        });
-        assert!(e
-            .facts
-            .contains(&Fact::Text("12.0W in − SoC 10.5W = 1.5W loss".into())));
-        assert_eq!(headings(&e)[1], "Voltage regulators (VRM / PMIC)");
+        let formula = "12.0W in − SoC 10.5W = 1.5W loss";
+        let e = explain_with(&rows, 0, &Metrics::default(), &[("vrm", formula)]);
+        assert!(e.facts.contains(&Fact::Text(formula.into())));
+        assert!(under(&e, "Details").is_empty());
+
+        // A process or a group: what the sections below show in full is
+        // not repeated; what they do not show (a lock) is kept.
+        let rows = software_rows();
+        let summary = "Lock: Sleep · Mem 19.66 GB (+14.0 MB/s) · Pwr ≈2.435 W · Disk 4.3 KB/s \
+                       (636.8 MB) · Net 0 B/s (193.1 MB) · Wake 1.6k/s (2.61M)";
+        let m = metrics_with_processes();
+        let e = explain_with(&rows, 1, &m, &[("grp_editor", summary)]);
+        assert_eq!(under(&e, "Details"), [("Lock", "Sleep")]);
+        assert!(!e.facts.iter().any(|f| matches!(f, Fact::Text(_))));
+        let e = explain_with(&rows, 1, &m, &[("grp_editor", "Mem 1 GB · Pwr ≈1 W")]);
+        assert!(!e.facts.contains(&Fact::Heading("Details".into())));
     }
 
     #[test]
-    fn every_topic_has_a_text_and_no_cursor_is_no_panic() {
+    fn summary_items_are_split_into_name_and_value_where_they_have_both() {
+        assert_eq!(detail_pair("Lock: Sleep"), Some(("Lock", "Sleep")));
+        assert_eq!(detail_pair("Device 12%"), Some(("Device", "12%")));
+        assert_eq!(
+            detail_pair("Stage conversion loss ≈0.12W (95% eff)"),
+            Some(("Stage conversion loss", "≈0.12W (95% eff)"))
+        );
+        assert_eq!(
+            detail_pair("Noise -90 dBm (SNR 30 dB)"),
+            Some(("Noise", "-90 dBm (SNR 30 dB)"))
+        );
+        assert_eq!(detail_pair("5V Rail 0.30W"), Some(("5V Rail", "0.30W")));
+        // Items that begin with their number, formulas and plain words.
+        for text in [
+            "258 cycles",
+            "20.0V × 5.00A",
+            "3024×1964",
+            "a − b = c",
+            "Thermal",
+        ] {
+            assert_eq!(detail_pair(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_topic_has_entries_and_no_cursor_is_no_panic() {
         for key in [
             "system",
             "battery",
@@ -1011,17 +1390,34 @@ mod tests {
             "human_io",
         ] {
             let topic = topic_of(key).unwrap_or_else(|| panic!("{key} has no topic"));
-            let docs = topic_docs(topic);
-            assert!(!docs.is_empty(), "{key}: topic {topic} has no text");
-            assert!(docs.iter().all(|d| d.body.len() > 60), "{key}");
+            let entries = topic_entries(topic);
+            assert!(!entries.is_empty(), "{key}: topic {topic} has no text");
+            for (term, text) in &entries {
+                // A term fits its column; a meaning says something.
+                assert!(term.chars().count() <= 14, "{topic}: term {term:?}");
+                assert!(text.len() > 20, "{topic}: {term}");
+            }
         }
         assert_eq!(topic_of("gpu_sram"), Some("rails"));
         assert_eq!(topic_of("gpu_tiler"), Some("gpu"));
         assert_eq!(topic_of("display_ext"), Some("rails"));
         assert_eq!(topic_of("something_else"), None);
+        for section in reference_sections() {
+            for (term, _) in &section.entries {
+                assert!(term.chars().count() <= 14, "{}: {term:?}", section.heading);
+            }
+        }
+        for (term, _) in process_entries() {
+            assert!(term.chars().count() <= 14, "{term:?}");
+        }
 
-        let e = explain_at(&[], 3, &Metrics::default());
-        assert_eq!(e.title, "nothing selected");
-        assert_eq!(headings(&e), ["The two number columns", "Signs"]);
+        let rows = [TreeRow::section(super::super::tree::SectionKind::Hardware)];
+        for e in [
+            explain_at(&[], 3, &Metrics::default()),
+            explain_at(&rows, 0, &Metrics::default()),
+        ] {
+            assert_eq!(e.title, "nothing selected");
+            assert_eq!(headings(&e), REFERENCE);
+        }
     }
 }

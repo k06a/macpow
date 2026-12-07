@@ -1,5 +1,5 @@
 use crate::types::ThermalPressure;
-use crate::ui::explain::{Doc, Explanation, Fact};
+use crate::ui::explain::{Explanation, Fact, Section};
 use crate::ui::format::*;
 use crate::ui::state::{ProcessSlice, SessionState, SoftwareMode};
 use crate::ui::tree::{SectionKind, TreeRow};
@@ -965,30 +965,10 @@ const HELP_TWO_COLUMNS_FROM: u16 = 72;
 
 const HELP_BG: Color = Color::Rgb(22, 24, 30);
 
-/// The two pages of the `?` overlay.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HelpPage {
-    /// The selected row and the documentation of its numbers.
-    #[default]
-    Explain,
-    /// The keys and the symbols.
-    Keys,
-}
-
-impl HelpPage {
-    pub fn other(self) -> Self {
-        match self {
-            Self::Explain => Self::Keys,
-            Self::Keys => Self::Explain,
-        }
-    }
-}
-
 /// What [`draw_help_overlay`] shows.
 pub struct HelpView<'a> {
-    pub page: HelpPage,
     pub explanation: &'a Explanation,
-    /// Lines of the explain page scrolled off its top.
+    /// Lines scrolled off the top.
     pub scroll: u16,
 }
 
@@ -1005,7 +985,7 @@ pub fn help_overlay_fits(area: Rect) -> bool {
 }
 
 /// Draws the `?` overlay and returns the largest `scroll` that still brings
-/// a new line into view (0 when everything fits, and for the keys page).
+/// a new line into view (0 when everything fits).
 pub fn draw_help_overlay(f: &mut Frame, area: Rect, view: &HelpView<'_>) -> u16 {
     let Some((w, max_h)) = help_overlay_size(area) else {
         return 0;
@@ -1013,11 +993,7 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect, view: &HelpView<'_>) -> u16 
     // No taller than its text: what it does not cover stays readable.
     // (Inside the frame the text has a margin of one column on either side.)
     let layout = ExplainLayout::of(view.explanation, w.saturating_sub(4));
-    let wanted = match view.page {
-        HelpPage::Explain => layout.longest(),
-        HelpPage::Keys => KEYS_PAGE_ROWS,
-    };
-    let h = u16::try_from(wanted + 2)
+    let h = u16::try_from(layout.longest() + 2)
         .unwrap_or(max_h)
         .clamp(HELP_MIN_SIZE.1, max_h);
     let ox = area.x + (area.width - w) / 2;
@@ -1028,36 +1004,24 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect, view: &HelpView<'_>) -> u16 
     for y in popup.y..popup.bottom() {
         for x in popup.x..popup.right() {
             if let Some(c) = buf.cell_mut(Position::new(x, y)) {
-                c.set_char(' ').set_style(Style::default().bg(HELP_BG));
+                // Reset first: setting a style keeps what it does not
+                // name, and the bold of the row underneath showed through
+                // in the words drawn over it.
+                c.reset();
+                c.set_style(Style::default().bg(HELP_BG));
             }
         }
     }
 
-    let (title, hint) = match view.page {
-        HelpPage::Explain => (
-            format!(" {} — what these numbers are ", view.explanation.title),
-            "? Esc close · Tab keys · ↑↓ other row · PgUp PgDn scroll",
-        ),
-        HelpPage::Keys => (
-            " macpow — Controls & Epistemic Legend ".to_string(),
-            "? Esc close · Tab explain the selected row",
-        ),
-    };
     let inner = draw_bordered_box(
         buf,
         popup,
         Style::default().fg(Color::Cyan).bg(HELP_BG),
-        &title,
+        &format!(" {} ", view.explanation.title),
         BOLD.fg(Color::Cyan).bg(HELP_BG),
-        Some(hint),
+        Some("? Esc close · ↑↓ other row · PgUp PgDn scroll"),
     );
-    match view.page {
-        HelpPage::Explain => draw_explain_page(buf, inner, &layout, view.scroll),
-        HelpPage::Keys => {
-            draw_keys_page(buf, inner);
-            0
-        }
-    }
+    draw_explain_page(buf, inner, &layout, view.scroll)
 }
 
 /// One line of the explain page: pieces of text, each with its style.
@@ -1139,21 +1103,48 @@ fn fact_lines(facts: &[Fact], width: usize) -> Vec<HelpLine> {
     lines
 }
 
-/// The right column: the documentation.
-fn doc_lines(docs: &[Doc], width: usize) -> Vec<HelpLine> {
+/// The right column: how the numbers are made, the legend, the keys. Every
+/// section is a heading, an optional sentence, and terms with their meaning
+/// set off in a column of their own.
+fn section_lines(sections: &[Section], width: usize) -> Vec<HelpLine> {
+    /// Where the meanings begin.
+    const TERM_WIDTH: usize = 15;
     let heading = BOLD.fg(Color::Yellow).bg(HELP_BG);
+    let term_style = Style::default().fg(Color::Cyan).bg(HELP_BG);
     let body = Style::default().fg(Color::Gray).bg(HELP_BG);
     let mut lines = Vec::new();
-    for (i, doc) in docs.iter().enumerate() {
+    for (i, section) in sections.iter().enumerate() {
         if i > 0 {
             lines.push(Vec::new());
         }
-        lines.push(vec![(truncate_str(&doc.heading, width), heading)]);
+        lines.push(vec![(truncate_str(&section.heading, width), heading)]);
         lines.extend(
-            wrap_text(&doc.body, width)
+            wrap_text(&section.intro, width)
                 .into_iter()
                 .map(|l| vec![(l, body)]),
         );
+        for (term, text) in &section.entries {
+            if width < TERM_WIDTH + 16 {
+                // No room for two columns: the meaning under its term.
+                lines.push(vec![(truncate_str(term, width), term_style)]);
+                lines.extend(
+                    wrap_text(text, width.saturating_sub(2))
+                        .into_iter()
+                        .map(|l| vec![("  ".to_string(), body), (l, body)]),
+                );
+                continue;
+            }
+            let term = truncate_str(term, TERM_WIDTH - 1);
+            let pad = " ".repeat(TERM_WIDTH - term.width());
+            for (n, line) in wrap_text(text, width - TERM_WIDTH).into_iter().enumerate() {
+                let lead = if n == 0 {
+                    (format!("{term}{pad}"), term_style)
+                } else {
+                    (" ".repeat(TERM_WIDTH), body)
+                };
+                lines.push(vec![lead, (line, body)]);
+            }
+        }
     }
     lines
 }
@@ -1196,13 +1187,13 @@ impl ExplainLayout {
             let right_w = text_w - left_w - 3;
             Self::Two {
                 facts: fact_lines(&e.facts, left_w as usize),
-                docs: doc_lines(&e.docs, right_w as usize),
+                docs: section_lines(&e.sections, right_w as usize),
                 left_w,
             }
         } else {
             let mut lines = fact_lines(&e.facts, text_w as usize);
             lines.push(Vec::new());
-            lines.extend(doc_lines(&e.docs, text_w as usize));
+            lines.extend(section_lines(&e.sections, text_w as usize));
             Self::One(lines)
         }
     }
@@ -1257,98 +1248,6 @@ fn draw_explain_page(buf: &mut Buffer, inner: Rect, layout: &ExplainLayout, scro
         buf.set_string(inner.right() - 1, inner.bottom() - 1, "▼", mark);
     }
     max_scroll
-}
-
-/// Rows of the keys page: its longer list.
-const KEYS_PAGE_ROWS: usize = 19;
-
-fn draw_keys_page(buf: &mut Buffer, inner: Rect) {
-    let bg = Style::default().bg(HELP_BG);
-    let kst = Style::default().fg(Color::Yellow).bg(HELP_BG);
-    let hst = BOLD.bg(HELP_BG);
-    let dst = Style::default().fg(Color::Gray).bg(HELP_BG);
-
-    let left_rows: &[(&str, &str)] = &[
-        ("Navigation & Tree", ""),
-        ("↑/↓  j/k", "Move cursor (PgUp/PgDn/Home/End)"),
-        ("←/→  h/l/Enter", "Fold/unfold or jump parent/child"),
-        ("+ / -", "Expand all / Collapse all"),
-        ("Space / u", "Pin chart / unpin newest"),
-        ("?", "Explain the selected row"),
-        ("", ""),
-        ("Slices & Filters", ""),
-        ("Tab / m / 1-5", "Tabs: Power·Mem·Disk·Net·Wake"),
-        ("s", "Sort: total/used → rate/delta → name"),
-        ("g", "Toggle causal process tree vs PIDs"),
-        ("z", "Quiet mode (hide idle <10 mW rows)"),
-        ("/", "Filter Software by name, tag, PID"),
-        ("", ""),
-        ("Session & Actions", ""),
-        ("w", "Focus window of ❐ app/process"),
-        ("p / r", "Pause live / Reset totals & timer"),
-        ("y / x", "Copy report / Send SIGTERM"),
-        ("a  /  i", "Cycle SMA (0/5/10s) / redraw rate"),
-    ];
-
-    let right_rows: &[(&str, &str)] = &[
-        ("Provenance & Symbols", ""),
-        ("0.123 W", "Direct hardware rail / counter"),
-        ("≈0.123 W", "Physical / proportional model"),
-        ("≤0.123 W", "USB descriptor upper bound"),
-        ("n/a", "Gated rail without fallback"),
-        ("❐", "Has desktop window (press w)"),
-        ("[no-sleep]", "Holds macOS sleep/display lock"),
-        ("[dead]", "Exited <30s ago (totals kept)"),
-        ("", ""),
-        ("System Signals", ""),
-        ("% col", "Share of Totals (Wh / RAM / I/O)"),
-        ("swap / Warn", "VM swap rate / memory pressure"),
-        ("Thermal: *", "OS thermal throttling pressure"),
-        ("MIE %", "Panel backlight energy throttle"),
-        ("", ""),
-        ("Layouts", ""),
-        ("Latin", "Keys by the letter they type"),
-        ("Other", "Keys by their ANSI position"),
-    ];
-
-    let mid_w = (inner.width / 2).max(20);
-    for (idx, &(k, desc)) in left_rows.iter().enumerate() {
-        let y = inner.y + idx as u16;
-        if y >= inner.bottom() {
-            break;
-        }
-        if desc.is_empty() && !k.is_empty() {
-            buf.set_string(inner.x + 1, y, truncate_str(k, mid_w as usize - 2), hst);
-        } else if !k.is_empty() {
-            buf.set_string(inner.x + 1, y, k, kst);
-            let dx = inner.x + 16;
-            if dx < inner.x + mid_w {
-                let max_d = (inner.x + mid_w - dx) as usize;
-                buf.set_string(dx, y, truncate_str(desc, max_d), dst);
-            }
-        }
-    }
-
-    let rx = inner.x + mid_w + 1;
-    if rx + 16 < inner.right() {
-        for (idx, &(k, desc)) in right_rows.iter().enumerate() {
-            let y = inner.y + idx as u16;
-            if y >= inner.bottom() {
-                break;
-            }
-            if desc.is_empty() && !k.is_empty() {
-                let max_h = (inner.right() - rx) as usize;
-                buf.set_string(rx, y, truncate_str(k, max_h), hst);
-            } else if !k.is_empty() {
-                buf.set_string(rx, y, k, bg.fg(Color::Cyan));
-                let dx = rx + 13;
-                if dx < inner.right() {
-                    let max_d = (inner.right() - dx) as usize;
-                    buf.set_string(dx, y, truncate_str(desc, max_d), dst);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1406,6 +1305,67 @@ mod tests {
             assert!(shown == 5 || form == TabStrip::ActiveOnly, "{form:?}");
             assert!(form.texts(active)[4].is_some(), "the active tab is shown");
         }
+    }
+
+    #[test]
+    fn the_help_overlay_does_not_inherit_the_style_of_what_it_covers() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let explanation = Explanation {
+            title: "Row".into(),
+            facts: vec![
+                Fact::Heading("This row".into()),
+                Fact::Pair("Now".into(), "1.000 W".into()),
+            ],
+            sections: vec![Section {
+                heading: "Signs".into(),
+                intro: "plain words in the body".into(),
+                entries: vec![("n/a".into(), "no source".into())],
+            }],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|f| {
+                // What the tree leaves under the overlay: bold, coloured.
+                let area = f.area();
+                let under = BOLD.fg(Color::Red);
+                for y in area.y..area.bottom() {
+                    f.buffer_mut()
+                        .set_string(0, y, "X".repeat(area.width as usize), under);
+                }
+                let view = HelpView {
+                    explanation: &explanation,
+                    scroll: 0,
+                };
+                draw_help_overlay(f, area, &view);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row_with = |text: &str| {
+            (0..20u16)
+                .find(|&y| {
+                    let line: String = (0..100u16).map(|x| buf[(x, y)].symbol()).collect();
+                    line.contains(text)
+                })
+                .unwrap_or_else(|| panic!("{text} is not on screen"))
+        };
+        let bold_cells = |y: u16| {
+            (0..100u16)
+                .filter(|&x| buf[(x, y)].symbol() != "X")
+                .filter(|&x| buf[(x, y)].modifier.contains(Modifier::BOLD))
+                .count()
+        };
+        // Body text and values are not bold whatever lay beneath; a heading
+        // is, by its own style.
+        assert_eq!(bold_cells(row_with("plain words in the body")), 0);
+        assert_eq!(bold_cells(row_with("no source")), 0);
+        assert!(bold_cells(row_with("This row")) >= "This row".len() + "Signs".len());
+        // And nothing of the red is left inside the frame.
+        let y = row_with("plain words in the body");
+        assert!((0..100u16)
+            .filter(|&x| buf[(x, y)].symbol() != "X")
+            .all(|x| buf[(x, y)].fg != Color::Red));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::ui::explain::{explain, ExplainInput};
 use crate::ui::format::*;
 use crate::ui::render::{
     draw_charts, draw_footer, draw_help_overlay, draw_tree_buf, help_overlay_fits, FooterPrompt,
-    HeaderBadges, HelpPage, HelpView, TreeRenderView, HELP_MIN_TERMINAL,
+    HeaderBadges, HelpView, TreeRenderView, HELP_MIN_TERMINAL,
 };
 use crate::ui::state::{
     accounted_usb_watts, active_process_slice_source, MetricsSma, ProcessSlice, SessionState,
@@ -75,9 +75,7 @@ pub struct App {
     pub quiet: bool,
     pub paused: bool,
     pub show_help: bool,
-    /// Which page of the help overlay is up.
-    pub help_page: HelpPage,
-    /// Lines of the explain page scrolled off its top, and how far that can
+    /// Lines of the help overlay scrolled off its top, and how far that can
     /// go (known after a frame has been drawn).
     help_scroll: u16,
     help_max_scroll: u16,
@@ -156,7 +154,6 @@ impl App {
             quiet: false,
             paused: false,
             show_help: false,
-            help_page: HelpPage::Explain,
             help_scroll: 0,
             help_max_scroll: 0,
             filter_editing: false,
@@ -568,20 +565,15 @@ impl App {
             KeyCode::Char(ch) => Some(normalize_shortcut_char(ch)),
             _ => None,
         };
-        let explaining = self.help_page == HelpPage::Explain;
         match (code, letter) {
             (KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter, _) | (_, Some('q' | '?')) => {
                 self.show_help = false;
             }
-            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right, _) => {
-                self.help_page = self.help_page.other();
-                self.help_scroll = 0;
-            }
-            (KeyCode::Up, _) | (_, Some('k')) if explaining => {
+            (KeyCode::Up, _) | (_, Some('k')) => {
                 self.move_cursor(-1);
                 self.help_scroll = 0;
             }
-            (KeyCode::Down, _) | (_, Some('j')) if explaining => {
+            (KeyCode::Down, _) | (_, Some('j')) => {
                 self.move_cursor(1);
                 self.help_scroll = 0;
             }
@@ -603,7 +595,6 @@ impl App {
     fn open_help(&mut self) {
         if help_overlay_fits(self.last_area) {
             self.show_help = true;
-            self.help_page = HelpPage::Explain;
             self.help_scroll = 0;
             self.dirty = true;
         } else {
@@ -1582,7 +1573,6 @@ impl App {
                 f,
                 area,
                 &HelpView {
-                    page: self.help_page,
                     explanation: &explanation,
                     scroll: self.help_scroll,
                 },
@@ -2572,20 +2562,19 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert!(app.show_help);
         let lines = render_screen(&mut app, 120, 40);
-        assert!(lines.iter().any(|l| l.contains("what these numbers are")));
-        // The keys and symbols are the overlay's second page.
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        // The selected row on the left; on the right how its numbers are
+        // made, then the legend and the keys.
+        for text in ["This row", "How these numbers are made"] {
+            assert!(lines.iter().any(|l| l.contains(text)), "{text}: {lines:#?}");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         let lines = render_screen(&mut app, 120, 40);
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("Controls & Epistemic Legend")));
-        // From its first line to the last of either list.
         for text in [
-            "Navigation & Tree",
-            "Cycle SMA",
-            "Keys by their ANSI position",
+            "Keys: session and actions",
+            "Keyboard layouts",
+            "ANSI keyboard",
         ] {
-            assert!(lines.iter().any(|l| l.contains(text)), "{text}");
+            assert!(lines.iter().any(|l| l.contains(text)), "{text}: {lines:#?}");
         }
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!app.show_help);
@@ -4723,10 +4712,7 @@ mod tests {
         assert!(app.show_help);
         let lines = render_screen(&mut app, 136, 40);
         // Left: the process. Right: where its numbers come from.
-        assert!(
-            has(&lines, "sleep (pid 4242) — what these numbers are"),
-            "{lines:#?}"
-        );
+        assert!(has(&lines, "┌ sleep (pid 4242) ─"), "{lines:#?}");
         let pid_line = lines
             .iter()
             .find(|l| l.contains("PID"))
@@ -4738,8 +4724,8 @@ mod tests {
             "This row",
             "Process",
             "Power now",
-            "How this number is known",
-            "Power of a process",
+            "How these numbers are made",
+            "This row is an estimate",
             "ri_energy_nj",
         ] {
             assert!(has(&lines, text), "{text} is missing: {lines:#?}");
@@ -4747,12 +4733,13 @@ mod tests {
 
         // The text is longer than the panel: it scrolls, and says so.
         assert!(has(&lines, "▼"));
-        assert!(!has(&lines, "Wakeups (ri_interrupt_wkups"));
-        key(&mut app, KeyCode::PageDown);
-        key(&mut app, KeyCode::PageDown);
+        assert!(!has(&lines, "Keys: moving around"));
+        for _ in 0..4 {
+            key(&mut app, KeyCode::PageDown);
+        }
         let lines = render_screen(&mut app, 136, 40);
         assert!(has(&lines, "▲"));
-        assert!(has(&lines, "ri_phys_footprint"), "{lines:#?}");
+        assert!(has(&lines, "Keys: moving around"), "{lines:#?}");
         key(&mut app, KeyCode::Home);
 
         // The cursor still moves, and the panel follows it to another row.
@@ -4761,7 +4748,7 @@ mod tests {
         assert!(app.show_help);
         assert_ne!(app.cursor, on_process);
         let lines = render_screen(&mut app, 136, 40);
-        assert!(!has(&lines, "sleep (pid 4242) — what these numbers are"));
+        assert!(!has(&lines, "┌ sleep (pid 4242) ─"));
         key(&mut app, KeyCode::Down);
         assert_eq!(app.cursor, on_process);
 
@@ -4773,12 +4760,15 @@ mod tests {
         // Too narrow for two columns: one under the other, still all there.
         let lines = render_screen(&mut app, 70, 30);
         assert!(has(&lines, "This row") && has(&lines, "PID"));
-        for _ in 0..12 {
+        for _ in 0..20 {
             key(&mut app, KeyCode::PageDown);
             render_screen(&mut app, 70, 30);
         }
         let lines = render_screen(&mut app, 70, 30);
-        assert!(has(&lines, "Signs"), "the end of the text: {lines:#?}");
+        assert!(
+            has(&lines, "Keyboard layouts"),
+            "the end of the text: {lines:#?}"
+        );
         assert!(!has(&lines, "▼"));
 
         press(&mut app, '?');
@@ -4798,10 +4788,13 @@ mod tests {
         press(&mut app, '?');
         let lines = render_screen(&mut app, 136, 44);
         let text = lines.join("\n");
-        assert!(text.contains("The whole Mac"), "{text}");
-        assert!(text.contains("PSTR"), "{text}");
+        assert!(text.contains("This row is measured"), "{text}");
+        assert!(
+            text.contains("Whole Mac") && text.contains("PSTR"),
+            "{text}"
+        );
         assert!(text.contains("Kind"), "{text}");
-        assert!(!text.contains("Power of a process"));
+        assert!(!text.contains("ri_energy_nj"));
     }
 
     #[test]
