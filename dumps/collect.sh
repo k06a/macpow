@@ -1,26 +1,18 @@
 #!/usr/bin/env bash
-# Writes the dumps of this Mac to dumps/<model>-<chip>-macOS-<version>/:
+# Writes the dumps of this Mac to dumps/<model>-<chip>-macOS-<version>/ with
+# `macpow --report`:
 #
-#   ioreport.txt   macpow --dump       IOReport channels, DVFS tables, topology
-#   smc.txt        macpow --dump-smc   SMC keys, with the keys below blanked
+#   ioreport.txt   what `macpow --dump` prints: IOReport channels, DVFS tables, topology
+#   smc.txt        what `macpow --dump-smc` prints: SMC keys, serial numbers blanked
 #
-# and then looks for this Mac's own identifiers in what it wrote. It exits
-# with 1, naming the places, if one is still there: do not publish the
-# directory then.
+# and then looks for this Mac's own identifiers in what was written, a second
+# time and by other means than macpow itself: with `ioreg` and `grep`, and
+# for the MAC addresses too, which macpow does not look for. It exits with 1,
+# naming the places, if one is there: do not publish the directory then.
 #
 # Usage: dumps/collect.sh [path/to/macpow]
 #        (default: target/release/macpow of this checkout, else `macpow` in PATH)
 set -euo pipefail
-
-# SMC keys whose bytes are replaced with `xx` (the key, its type and the
-# number of bytes stay). Both hold the battery's serial number as text.
-# The same keys are named in the README ("Reporting New Hardware").
-#
-# Everything else is written as the SMC returned it, including payloads
-# nobody has decoded. The check below is what stands between those and a
-# serial number in a key not listed here; it knows only the identifiers
-# that it reads from this Mac (see `check_text` and `check_bytes` calls).
-BLANKED_KEYS="BMSN bey0"
 
 here="$(cd "$(dirname "$0")" && pwd)"
 macpow="${1:-}"
@@ -36,23 +28,9 @@ if [[ -z "$macpow" || ! -x "$macpow" ]]; then
   exit 2
 fi
 
-model="$(sysctl -n hw.model)"
-chip="$(sysctl -n machdep.cpu.brand_string | sed -e 's/^Apple //' -e 's/ /-/g')"
-os="$(sw_vers -productVersion)"
-out="$here/$model-$chip-macOS-$os"
-mkdir -p "$out"
-
-"$macpow" --dump > "$out/ioreport.txt"
-# Only the bytes are touched: what follows "(bytes " on the line of a listed key.
-"$macpow" --dump-smc | awk -v keys="$BLANKED_KEYS" '
-  BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) blank[k[i]] = 1 }
-  ($1 in blank) && (at = index($0, "(bytes ")) {
-    bytes = substr($0, at + 7)
-    gsub(/[0-9a-f][0-9a-f]/, "xx", bytes)
-    $0 = substr($0, 1, at + 6) bytes
-  }
-  { print }
-' > "$out/smc.txt"
+# macpow names the directory, blanks the keys that hold a serial number and
+# prints the path of the directory, alone, on stdout.
+out="$("$macpow" --report "$here")"
 
 # ── Is anything that identifies this Mac still in there? ─────────────────────
 
@@ -120,13 +98,11 @@ while IFS= read -r mac; do
   fi
 done < <(networksetup -listallhardwareports 2>/dev/null | awk '/Ethernet Address/ { print $3 }' | grep -E '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | sort -u || true)
 
-blanked="$(grep -E '\(bytes xx' "$out/smc.txt" | awk '{ printf "%s ", $1 }' || true)"
-echo "Wrote $out/ioreport.txt ($(wc -l < "$out/ioreport.txt" | tr -d ' ') lines)"
-echo "Wrote $out/smc.txt ($(wc -l < "$out/smc.txt" | tr -d ' ') keys; blanked: ${blanked:-none of the listed keys exist here})"
 if [[ "$found" -ne 0 ]]; then
-  echo "An identifier of this Mac is in the files above. Do not publish them:" >&2
-  echo "add the key to BLANKED_KEYS in $0 and run it again." >&2
+  echo "An identifier of this Mac is in the files of $out." >&2
+  echo "Do not publish them. macpow should have blanked the key: please report" >&2
+  echo "its name (not its value) at https://github.com/k06a/macpow/issues" >&2
   exit 1
 fi
-echo "Looked for $checked identifiers of this Mac in both files: none found."
-echo "The other payloads of smc.txt are published as they are, decoded or not."
+echo "Looked again for $checked identifiers of this Mac in both files: none found."
+echo "Ready to commit: $out"

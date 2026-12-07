@@ -258,6 +258,197 @@ fn smc_dump_lists_every_key_once() {
     assert_eq!(unique.len(), keys.len(), "a key is listed twice");
 }
 
+/// Runs macpow to its end and returns its exit status, stdout and stderr.
+fn run_to_end(args: &[&str]) -> (ExitStatus, String, String) {
+    let mut child = spawn(args);
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout is piped")
+        .read_to_string(&mut stdout)
+        .expect("stdout is UTF-8");
+    let status = wait(&mut child);
+    let stderr = stderr_of(&mut child);
+    assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    (status, stdout, stderr)
+}
+
+/// `--json --count N`: a script gets N lines and an exit, with no need to
+/// interrupt macpow. Every line says which of its values are readings.
+#[test]
+fn json_count_ends_after_that_many_lines() {
+    let (status, stdout, stderr) = run_to_end(&["--json", "--interval", "100", "--count", "3"]);
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    for line in lines {
+        let value: serde_json::Value = serde_json::from_str(line).expect("one JSON value");
+        let sources = value["sources"].as_object().expect("a `sources` object");
+        for field in [
+            "soc",
+            "sys_power_w",
+            "backlight_power_w",
+            "adapter_power_w",
+            "wifi_power_w",
+            "usb_power_smc_w",
+            "fans",
+            "temperatures",
+            "display",
+            "keyboard",
+            "audio",
+        ] {
+            let state = sources[field].as_str().unwrap_or_default();
+            assert!(
+                ["pending", "ok", "absent"].contains(&state),
+                "sources.{field} = {:?}",
+                sources[field]
+            );
+            // The power sensors of the SMC: one that is not there, or not
+            // read yet, reads zero and never a number.
+            if field.ends_with("_w") && state != "ok" {
+                assert_eq!(value[field].as_f64(), Some(0.0), "{field} is {state}");
+            }
+        }
+    }
+
+    // Only with --json, and at least one line.
+    for args in [&["--count", "3"][..], &["--json", "--count", "0"][..]] {
+        let (status, stdout, stderr) = run_to_end(args);
+        assert_eq!(status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+    }
+}
+
+/// What `--dump-smc` prints is made to be published: nothing that this test
+/// can read from the machine as its own identifier is in it.
+#[test]
+fn smc_dump_keeps_the_serial_numbers_to_itself() {
+    use macpow::diagnostics::{find_identifier, machine_identifiers};
+
+    let (status, text, stderr) = run_to_end(&["--dump-smc"]);
+    if status.code() == Some(1) && text.is_empty() {
+        eprintln!("skipped: {}", stderr.trim());
+        return;
+    }
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let identifiers = machine_identifiers();
+    assert_eq!(find_identifier(&text, &identifiers), None);
+
+    // The keys known to hold a serial number are listed with their size and
+    // without their bytes, and macpow says that it left something out.
+    let blanked: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("(bytes xx"))
+        .collect();
+    for line in &blanked {
+        let bytes = line.split("(bytes ").nth(1).unwrap_or_default();
+        assert!(
+            bytes.trim_end_matches(')').split(' ').all(|b| b == "xx"),
+            "{line}"
+        );
+    }
+    let has_serial_key = text
+        .lines()
+        .any(|line| ["BMSN", "bey0"].contains(&line.split_whitespace().next().unwrap_or("")));
+    assert_eq!(!blanked.is_empty(), has_serial_key, "{blanked:?}");
+    assert_eq!(stderr.contains("are left out"), has_serial_key, "{stderr}");
+
+    // With --unredacted the bytes are there: it is the redaction that keeps
+    // them out, not their absence from the SMC.
+    let (status, raw, stderr) = run_to_end(&["--dump-smc", "--unredacted"]);
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(!raw.contains("(bytes xx"));
+    assert_eq!(raw.lines().count(), text.lines().count());
+    if has_serial_key && identifiers.iter().any(|id| id.what.contains("battery")) {
+        assert_eq!(
+            find_identifier(&raw, &identifiers),
+            Some("the battery's serial number")
+        );
+    }
+
+    // The flag belongs to --dump-smc.
+    let (status, _, stderr) = run_to_end(&["--unredacted"]);
+    assert_eq!(status.code(), Some(2), "{stderr}");
+}
+
+/// `--report DIR` writes the two dumps into the directory of this Mac and
+/// prints where that is.
+#[test]
+fn report_writes_both_dumps_into_this_macs_directory() {
+    use macpow::diagnostics::{find_identifier, machine_identifiers, machine_label};
+
+    let parent = std::env::temp_dir().join(format!("macpow-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    let (status, stdout, stderr) = run_to_end(&["--report", parent.to_str().unwrap()]);
+    if status.code() == Some(1) {
+        // No IOReport or no SMC (a virtual machine): nothing is written.
+        assert!(!parent.join(machine_label()).exists(), "{stderr}");
+        eprintln!("skipped: {}", stderr.trim());
+        return;
+    }
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let dir = parent.join(machine_label());
+    assert_eq!(stdout.trim_end(), dir.to_str().unwrap(), "{stderr}");
+
+    let ioreport = std::fs::read_to_string(dir.join("ioreport.txt")).unwrap();
+    let smc = std::fs::read_to_string(dir.join("smc.txt")).unwrap();
+    assert!(
+        ioreport.contains("--- DVFS frequency tables ---"),
+        "{ioreport}"
+    );
+    assert!(smc
+        .lines()
+        .any(|line| line.trim_start().starts_with("#KEY")));
+    let identifiers = machine_identifiers();
+    assert_eq!(find_identifier(&ioreport, &identifiers), None);
+    assert_eq!(find_identifier(&smc, &identifiers), None);
+    assert!(stderr.contains("none found"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+/// `macpow run -- <command>`: the command runs with macpow's own stdout,
+/// macpow reports to stderr and ends with the command's exit status.
+#[test]
+fn run_reports_on_a_command_and_passes_its_exit_status_on() {
+    // About a second of work in the shell itself.
+    const BUSY: &str = "i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done; echo done; exit 7";
+    let (status, stdout, stderr) = run_to_end(&["run", "--", "/bin/sh", "-c", BUSY]);
+    assert_eq!(status.code(), Some(7), "{stderr}");
+    assert_eq!(stdout, "done\n");
+    let mut lines = stderr.lines();
+    let first = lines.next().unwrap_or_default();
+    assert!(
+        first.starts_with("macpow: /bin/sh -c i=0; while"),
+        "{stderr}"
+    );
+    assert!(first.ends_with(", exit status 7"), "{stderr}");
+    assert!(stderr.contains("\n  energy  ≈ "), "{stderr}");
+    assert!(stderr.contains("\n    CPU   ≈ "), "{stderr}");
+    assert!(stderr.contains("\n  seen    1 process and "), "{stderr}");
+
+    // A command that is over before a scan sees it: no number is made up.
+    let (status, _, stderr) = run_to_end(&["run", "--", "/usr/bin/true"]);
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("exit status 0"), "{stderr}");
+    assert!(
+        stderr.contains("energy  not measured") || stderr.contains("energy  ≈ "),
+        "{stderr}"
+    );
+
+    // Ended by a signal: the status a shell would report.
+    let (status, _, stderr) = run_to_end(&["run", "--", "/bin/sh", "-c", "kill -TERM $$"]);
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{stderr}");
+    assert!(stderr.contains("killed by signal 15"), "{stderr}");
+
+    // A command that cannot be started, and no command at all.
+    let (status, _, stderr) = run_to_end(&["run", "--", "/nonexistent/macpow-test-command"]);
+    assert_eq!(status.code(), Some(127), "{stderr}");
+    assert!(stderr.contains("cannot run"), "{stderr}");
+    let (status, _, stderr) = run_to_end(&["run"]);
+    assert_eq!(status.code(), Some(2), "{stderr}");
+}
+
 const LEAVE_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049l";
 const MOUSE_REPORTING_OFF: &[u8] = b"\x1b[?1000l";
 

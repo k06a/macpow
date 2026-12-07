@@ -1790,6 +1790,32 @@ pub struct SamplerOptions {
     /// breakdown is not part of its output, so the lookups would be made for
     /// nothing. Per-process byte totals do not depend on it.
     pub process_net_endpoints: bool,
+    /// Name the remote hosts of `process_net_endpoints` with the help of DNS.
+    /// On by default. Off, no lookup is sent: hosts are named from
+    /// `/etc/hosts`, `~/.ssh/config` and the built-in table of well-known
+    /// address ranges, and shown by address otherwise
+    /// ([`crate::io_counters::DnsResolver::offline`]). Without
+    /// `process_net_endpoints` there is nothing to name, and this option
+    /// changes nothing.
+    pub dns_lookups: bool,
+    /// Read the temperature sensors at all (`Metrics::temperatures`). On by
+    /// default. Finding them walks the whole SMC key table once at start;
+    /// a front end that shows no temperatures saves that.
+    pub temperatures: bool,
+    /// Read the network byte counters of each process (`net_rx_bytes`,
+    /// `net_tx_bytes` and what is derived from them). On by default. They
+    /// come from `nettop`, a subprocess started every two seconds. Without
+    /// them there is nothing for `process_net_endpoints` to break down.
+    pub process_net_counters: bool,
+    /// Read which processes own windows, and the window titles
+    /// (`ProcessPower::window_title` and its neighbours). On by default.
+    pub process_windows: bool,
+    /// Read what is around the SoC: battery and adapter, display, keyboard
+    /// backlight, audio, the network interfaces, USB, Bluetooth, Wi-Fi and
+    /// Ethernet. On by default. Off, none of their threads is started and
+    /// their fields keep their default values; what remains is the SoC
+    /// (IOReport), the SMC, system statistics, the disk and the processes.
+    pub peripherals: bool,
 }
 
 impl Default for SamplerOptions {
@@ -1799,6 +1825,11 @@ impl Default for SamplerOptions {
             wifi_ssid: true,
             full_power_assertions: true,
             process_net_endpoints: true,
+            dns_lookups: true,
+            temperatures: true,
+            process_net_counters: true,
+            process_windows: true,
+            peripherals: true,
         }
     }
 }
@@ -1968,7 +1999,9 @@ impl Sampler {
                     return;
                 };
                 smc.set_uncategorized_temps(options.uncategorized_temps);
-                let mut disc_handle = Some(smc.start_temp_discovery());
+                // Without temperatures the key table is never walked, and
+                // `read_temperatures` has no sensors to read.
+                let mut disc_handle = options.temperatures.then(|| smc.start_temp_discovery());
                 let mut last_at: Option<Instant> = None;
                 // SoC energy total at the previous sample, for `vrm_soc_wh`.
                 let mut last_soc_all_wh: Option<f64> = None;
@@ -1999,7 +2032,8 @@ impl Sampler {
                     // first lookup of each key.
                     let sensors = SmcSensors {
                         sampled: true,
-                        temps_discovered: smc.temps_discovered(),
+                        // (Not looked for: there is nothing to wait for.)
+                        temps_discovered: !options.temperatures || smc.temps_discovered(),
                         unavailable: false,
                         system: smc.has_key("PSTR"),
                         backlight: smc.has_key("PBwo") || smc.has_key("PDBR"),
@@ -2156,7 +2190,7 @@ impl Sampler {
         }
 
         // ── Battery + Adapter + USB PowerOut (single AppleSmartBattery read) ──
-        {
+        if options.peripherals {
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
@@ -2252,7 +2286,7 @@ impl Sampler {
         }
 
         // ── Display brightness + class/refresh/ProMotion ─────────────────
-        {
+        if options.peripherals {
             let m = shared.clone();
             let cal_max_ma = read_backlight_max_current_ma();
             let panel_class = classify_panel(max_nits);
@@ -2364,7 +2398,7 @@ impl Sampler {
         }
 
         // ── Keyboard backlight ───────────────────────────────────────────
-        {
+        if options.peripherals {
             let m = shared.clone();
             let mut kbd_reader = KeyboardBrightnessReader::default();
             let mut last_at: Option<Instant> = None;
@@ -2391,7 +2425,7 @@ impl Sampler {
         }
 
         // ── Audio ────────────────────────────────────────────────────────
-        {
+        if options.peripherals {
             let m = shared.clone();
             let full_assertions = options.full_power_assertions;
             let mut last_at: Option<Instant> = None;
@@ -2429,7 +2463,7 @@ impl Sampler {
         }
 
         // ── Network counters ─────────────────────────────────────────────
-        {
+        if options.peripherals {
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
@@ -2487,7 +2521,7 @@ impl Sampler {
         }
 
         // ── USB enumeration (+ optional full power assertions) ───────────
-        {
+        if options.peripherals {
             let m = shared.clone();
             let full_assertions = options.full_power_assertions;
             let mut prev_usb_bytes: std::collections::HashMap<u32, (u64, u64, Instant)> =
@@ -2565,7 +2599,7 @@ impl Sampler {
         }
 
         // ── Bluetooth (sleeps full 10 s; StopSignal wakes immediately on Drop)
-        {
+        if options.peripherals {
             let m = shared.clone();
             spawn_periodic(
                 &mut handles,
@@ -2583,7 +2617,7 @@ impl Sampler {
         }
 
         // ── WiFi + Ethernet (also integrates WiFi & BT estimated Wh every dt)
-        {
+        if options.peripherals {
             let m = shared.clone();
             let mut wifi_reader = peripherals::WifiReader::default();
             let resolve_ssid = options.wifi_ssid;
@@ -2655,7 +2689,9 @@ impl Sampler {
 
             // Run slower `nettop` subprocess + CoreGraphics/SkyLight window scan on
             // their own 2s helper thread so the 250ms `rusage` process loop never stalls!
-            {
+            // (Not started when neither of the two is asked for.)
+            let (net_counters, windows) = (options.process_net_counters, options.process_windows);
+            if net_counters || windows {
                 let slow_out = slow_proc_ctx.clone();
                 let stop_slow = stop.clone();
                 let slow_period = NET_COUNTERS_REFRESH.max(dt);
@@ -2663,9 +2699,11 @@ impl Sampler {
                     let mut slow_iter = 0u64;
                     let mut cached_win = std::collections::HashMap::new();
                     while stop_slow.is_running() {
-                        let fresh_snap = io_counters::read_proc_net_snapshot();
+                        let fresh_snap = net_counters
+                            .then(io_counters::read_proc_net_snapshot)
+                            .flatten();
                         let fresh_stamp = Instant::now();
-                        if slow_iter.is_multiple_of(2) {
+                        if windows && slow_iter.is_multiple_of(2) {
                             cached_win = read_window_context_by_pid();
                         }
                         slow_iter = slow_iter.wrapping_add(1);
@@ -2694,8 +2732,14 @@ impl Sampler {
                 let mut tracker = ProcessTracker::default();
                 // The resolver starts its worker thread, and with it the DNS
                 // lookups, on first use: it is not touched without endpoints.
-                let endpoints = options.process_net_endpoints;
-                let dns = endpoints.then(io_counters::DnsResolver::global);
+                let endpoints = options.process_net_endpoints && options.process_net_counters;
+                let dns = endpoints.then(|| {
+                    if options.dns_lookups {
+                        io_counters::DnsResolver::global()
+                    } else {
+                        io_counters::DnsResolver::offline()
+                    }
+                });
 
                 while stop.is_running() {
                     let (scan, unreadable) = scanner.scan();
@@ -2755,6 +2799,7 @@ impl Sampler {
                             total_busy_cores,
                             mem_used_bytes,
                             unreadable_count: unreadable,
+                            scan_abstime: Some(scanner.scan_began_abstime()),
                             ..Default::default()
                         }
                         .with_net_snapshot(&net_snap, net_read_at, endpoints),
@@ -2793,6 +2838,17 @@ impl Sampler {
         }
     }
 
+    /// The list of all tracked processes as last published
+    /// (`Metrics::process_candidates`), without copying the rest of a
+    /// snapshot. The same `Arc` until the process thread publishes again.
+    pub fn processes(&self) -> Arc<Vec<crate::types::ProcessPower>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_candidates
+            .clone()
+    }
+
     /// Return a snapshot of the current metrics (non-blocking).
     pub fn snapshot(&self) -> Metrics {
         let mut m = self
@@ -2805,6 +2861,7 @@ impl Sampler {
         m.ssd_model = self.static_snapshot.ssd_model.clone();
         m.cpu_tier_names = self.static_snapshot.cpu_tier_names.clone();
         m.cpu_high_tier = self.static_snapshot.cpu_high_tier.clone();
+        m.sources = m.source_states();
         m
     }
 }

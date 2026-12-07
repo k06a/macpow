@@ -1,4 +1,5 @@
 use macpow::app::App;
+use macpow::diagnostics::{self, write_smc_entries};
 use macpow::metrics::{Sampler, SamplerOptions};
 use macpow::types::Metrics;
 
@@ -14,8 +15,10 @@ use ratatui::crossterm::terminal::{
 use ratatui::crossterm::ExecutableCommand;
 use ratatui::layout::{Position, Size};
 use ratatui::Terminal;
+use std::ffi::OsString;
 use std::io::{self, stdout, Write};
 use std::mem::ManuallyDrop;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,7 +30,15 @@ use std::time::{Duration, Instant};
 const INTERVAL_MS: std::ops::RangeInclusive<u64> = macpow::metrics::MIN_INTERVAL_MS..=60_000;
 
 #[derive(Parser, Debug)]
-#[command(name = env!("CARGO_PKG_NAME"), version, about = "Apple Silicon Power Monitor TUI")]
+#[command(
+    name = env!("CARGO_PKG_NAME"),
+    version,
+    about = "Apple Silicon Power Monitor TUI",
+    // Written out: clap is built without its `usage` feature, and left
+    // the line empty.
+    override_usage = "macpow [OPTIONS]\n       macpow run -- <COMMAND>...",
+    args_conflicts_with_subcommands = true
+)]
 struct CliArgs {
     /// Sampling interval in milliseconds (100 to 60000)
     #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(INTERVAL_MS))]
@@ -38,19 +49,62 @@ struct CliArgs {
     #[arg(long)]
     json: bool,
 
+    /// With --json: stop after this many lines (default: until interrupted)
+    #[arg(long, value_name = "N", requires = "json", value_parser = clap::value_parser!(u64).range(1..))]
+    count: Option<u64>,
+
+    /// Send no DNS queries. The Net tab then names remote hosts only from
+    /// /etc/hosts, ~/.ssh/config and a built-in table of well-known networks,
+    /// and shows the others by address
+    #[arg(long)]
+    no_dns: bool,
+
     /// Dump all IOReport channel names and exit (for diagnostics)
     #[arg(long)]
     dump: bool,
 
     /// Dump every SMC key (name, type, decoded value, raw bytes) and exit.
-    /// Output mirrors `iSMC raw` format for cross-reference. Useful for triaging
-    /// power readings on new hardware (see GitHub issue #12).
+    /// Output mirrors `iSMC raw` format for cross-reference. The bytes of
+    /// keys that identify this Mac (serial numbers) are printed as `xx`.
     #[arg(long)]
     dump_smc: bool,
+
+    /// With --dump-smc: print the bytes of the keys that identify this Mac
+    /// too. Not for publishing
+    #[arg(long, requires = "dump_smc")]
+    unredacted: bool,
+
+    /// Write this Mac's diagnostics to DIR/<model>-<chip>-macOS-<version>/
+    /// (what --dump and --dump-smc print) and exit
+    #[arg(long, value_name = "DIR")]
+    report: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Subcommand>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Subcommand {
+    /// Run a command and report the energy it and its child processes used
+    #[command(override_usage = "macpow run -- <COMMAND>...")]
+    Run {
+        /// The command and its arguments
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<OsString>,
+    },
 }
 
 fn main() -> Result<()> {
     let args = CliArgs::parse();
+
+    if let Some(Subcommand::Run { command }) = args.command {
+        return run_command(command);
+    }
 
     if args.dump {
         // An error, not just a message: a script that collects diagnostics
@@ -69,13 +123,17 @@ fn main() -> Result<()> {
     }
 
     if args.dump_smc {
-        return run_dump_smc();
+        return run_dump_smc(args.unredacted);
+    }
+
+    if let Some(dir) = args.report {
+        return run_report(&dir);
     }
 
     if args.json {
-        run_json(args.interval)
+        run_json(args.interval, args.count)
     } else {
-        run_tui(args.interval)
+        run_tui(args.interval, !args.no_dns)
     }
 }
 
@@ -104,7 +162,7 @@ fn start_sampler(interval_ms: u64, options: SamplerOptions) -> ManuallyDrop<Samp
     ManuallyDrop::new(Sampler::with_options(interval_ms, options))
 }
 
-fn run_json(interval_ms: u64) -> Result<()> {
+fn run_json(interval_ms: u64, count: Option<u64>) -> Result<()> {
     // No SIGINT handler on purpose: JSON mode has nothing to clean up, so the
     // default disposition (die at once, even while blocked on a slow reader)
     // is what we want. A handler that calls `process::exit` is not
@@ -121,7 +179,9 @@ fn run_json(interval_ms: u64) -> Result<()> {
         },
     );
     let mut out = stdout().lock();
-    loop {
+    let mut left = count;
+    // (`Some(0)` cannot be asked for: `--count` starts at 1.)
+    while left != Some(0) {
         std::thread::sleep(Duration::from_millis(interval_ms));
         if let Err(e) = write_json_line(&mut out, &sampler.snapshot()) {
             // A reader that has seen enough and closed the pipe
@@ -131,7 +191,9 @@ fn run_json(interval_ms: u64) -> Result<()> {
                 _ => Err(e.into()),
             };
         }
+        left = left.map(|n| n - 1);
     }
+    Ok(())
 }
 
 /// Writes one snapshot as a single line of compact JSON (JSON Lines) and
@@ -486,7 +548,7 @@ fn stdout_winsize() -> Option<libc::winsize> {
     (ok && ws.ws_col > 0 && ws.ws_row > 0).then_some(ws)
 }
 
-fn run_tui(interval_ms: u64) -> Result<()> {
+fn run_tui(interval_ms: u64, dns_lookups: bool) -> Result<()> {
     // SAFETY: `isatty` only looks at the descriptor number it is given.
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 0 {
         anyhow::bail!("TUI requires a real terminal. Use --json for piped output.");
@@ -507,7 +569,13 @@ fn run_tui(interval_ms: u64) -> Result<()> {
     // reads take several hundred milliseconds.
     let _ = app.take_dirty();
     terminal.draw(|f| app.draw(f))?;
-    let sampler = start_sampler(interval_ms, App::SAMPLER_OPTIONS);
+    let sampler = start_sampler(
+        interval_ms,
+        SamplerOptions {
+            dns_lookups,
+            ..App::SAMPLER_OPTIONS
+        },
+    );
     let keyboard = watched_keyboard();
     let sample_period = Duration::from_millis(interval_ms);
     // Quick initial snapshot shortly after startup so sources that read
@@ -581,37 +649,190 @@ fn run_tui(interval_ms: u64) -> Result<()> {
 
 /// Dump every SMC key in the same format as `iSMC raw`, so the output can be
 /// diffed against existing dumps in `dkorunic/iSMC/reports/`.
-fn run_dump_smc() -> Result<()> {
+///
+/// The output is made to be published, so the keys that identify this Mac
+/// are printed without their bytes (`macpow::diagnostics`), unless
+/// `unredacted` asks for all of it.
+fn run_dump_smc(unredacted: bool) -> Result<()> {
     let mut smc =
         macpow::smc::SmcConnection::open().map_err(|e| anyhow::anyhow!("SMC open failed: {e}"))?;
-    let entries = smc.dump_all();
+    let mut entries = smc.dump_all();
+    let blanked = if unredacted {
+        Vec::new()
+    } else {
+        diagnostics::redact(&mut entries, &diagnostics::machine_identifiers())
+    };
     let mut out = io::BufWriter::new(stdout().lock());
+    let written = write_smc_entries(&mut out, &entries).map_err(Into::into);
+    drop(out);
+    if !blanked.is_empty() {
+        // (Not `eprintln!`: it panics when stderr is closed.)
+        let _ = writeln!(
+            io::stderr(),
+            "macpow: the bytes of {} are left out: they identify this Mac \
+             (--unredacted prints them)",
+            blanked.join(", ")
+        );
+    }
     dump_result(
-        write_smc_entries(&mut out, &entries).map_err(Into::into),
+        written,
         "SMC: no keys returned (the kernel may have refused the enumeration)",
     )
 }
 
-/// Writes one line per SMC key and returns how many were written.
-fn write_smc_entries(
-    out: &mut impl Write,
-    entries: &[macpow::smc::RawSmcEntry],
-) -> io::Result<usize> {
-    for e in entries {
-        let hex = e.bytes_hex();
-        let decoded = e.decoded();
-        if decoded.is_empty() {
-            writeln!(out, "  {}  [{:<4}]  (bytes {})", e.key, e.data_type, hex)?;
-        } else {
-            writeln!(
-                out,
-                "  {}  [{:<4}]  {} (bytes {})",
-                e.key, e.data_type, decoded, hex
-            )?;
+/// `--report DIR`: writes both dumps into the directory of this Mac inside
+/// `dir`. The path of that directory is all that goes to stdout, so that a
+/// script can take it from there.
+fn run_report(dir: &Path) -> Result<()> {
+    let report = diagnostics::write_report(dir)?;
+    println!("{}", report.dir.display());
+    let blanked = if report.blanked.is_empty() {
+        "no key had to be blanked".to_string()
+    } else {
+        format!("bytes left out of {}", report.blanked.join(", "))
+    };
+    let _ = writeln!(
+        io::stderr(),
+        "macpow: wrote ioreport.txt ({} channels) and smc.txt ({} keys; {blanked}).\n\
+         Searched both for {} identifiers of this Mac (serial numbers, hardware UUID): none found.\n\
+         The other payloads of smc.txt are written as the SMC returned them, decoded or not.",
+        report.channels, report.smc_keys, report.identifiers
+    );
+    Ok(())
+}
+
+/// `macpow run -- <command>`: runs the command with the terminal it was
+/// given, prints what it used to stderr when it ends, and exits with its
+/// exit status (see `macpow::run`).
+fn run_command(command: Vec<OsString>) -> Result<()> {
+    use macpow::process_utils::try_wait_child;
+    use macpow::run::{Exit, RunReport, TreeMeter};
+    use macpow::types::SourceState;
+
+    // The shortest period there is: a process is seen at the scans only.
+    let scan_period = Duration::from_millis(macpow::metrics::MIN_INTERVAL_MS);
+    // What stays after leaving out everything a run has no use for.
+    let sampler = start_sampler(
+        scan_period.as_millis() as u64,
+        SamplerOptions {
+            uncategorized_temps: false,
+            wifi_ssid: false,
+            full_power_assertions: false,
+            process_net_endpoints: false,
+            dns_lookups: false,
+            temperatures: false,
+            process_net_counters: false,
+            process_windows: false,
+            peripherals: false,
+        },
+    );
+    // The command starts once the processes have been scanned for the first
+    // time (a process counts from its birth only if it is born after a
+    // scan) and the power sources that the attribution divides have their
+    // first readings. A source that never answers does not hold it up.
+    let ready_by = Instant::now() + Duration::from_secs(3);
+    loop {
+        let m = sampler.snapshot();
+        let scanned = !m.process_candidates.is_empty();
+        let measured = m.sources.soc != SourceState::Pending
+            && m.sources.sys_power_w != SourceState::Pending
+            && !m.cpu_usage_pct.is_empty();
+        if (scanned && measured) || Instant::now() >= ready_by {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let shown: Vec<String> = command
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut shown = shown.join(" ");
+    if shown.chars().count() > 60 {
+        shown = shown.chars().take(59).chain(['…']).collect();
+    }
+
+    let before = sampler.snapshot();
+    let started = Instant::now();
+    let child = match std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "macpow: cannot run {shown}: {e}");
+            // What a shell exits with for a command it cannot start.
+            std::process::exit(if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
+        }
+    };
+    // Ctrl-C and Ctrl-\ go to the command, which shares the terminal; this
+    // process has to outlive it to report. Set after the spawn: an ignored
+    // signal would stay ignored in the command.
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
+        // SAFETY: `SIG_IGN` is a valid disposition for signal(2).
+        unsafe {
+            libc::signal(signal, libc::SIG_IGN);
         }
     }
-    out.flush()?;
-    Ok(entries.len())
+
+    let pid = child.id();
+    let mut meter = TreeMeter::new(pid as i32);
+    let mut observed = None;
+    let mut observe = |meter: &mut TreeMeter| {
+        let processes = sampler.processes();
+        // Nothing new unless the process thread has published a new list.
+        if !observed
+            .as_ref()
+            .is_some_and(|last| std::sync::Arc::ptr_eq(last, &processes))
+        {
+            meter.observe(&processes);
+            observed = Some(processes);
+        }
+    };
+    let exit = loop {
+        // (Reaped here, and so never through `child`.)
+        if let Some(exit) = try_wait_child(pid)? {
+            break exit;
+        }
+        observe(&mut meter);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let wall = started.elapsed();
+    observe(&mut meter);
+    let after = sampler.snapshot();
+
+    // The SMC thread adds to the system's energy once per scan period, so
+    // the difference is that much off at either end: too much for a run of
+    // a few periods.
+    let machine_mj = (after.sources.sys_power_w == SourceState::Ok && wall >= 10 * scan_period)
+        .then_some((after.cumulative.sys_wh - before.cumulative.sys_wh) * 3_600_000.0);
+    let tier = |index: usize, fallback: &str| {
+        after
+            .cpu_tier_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| fallback.into())
+    };
+    let report = RunReport {
+        command: shown,
+        wall,
+        exit: match (exit.code, exit.signal) {
+            (Some(code), _) => Exit::Code(code),
+            (None, signal) => Exit::Signal(signal.unwrap_or(0)),
+        },
+        seen: meter.usage(),
+        processes: meter.processes(),
+        cpu_time: exit.cpu_time,
+        machine_mj,
+        tier_names: [tier(0, "Efficiency"), tier(1, "Performance")],
+        scan_period,
+    };
+    let _ = io::stderr().write_all(report.render().as_bytes());
+    std::process::exit(report.exit.status());
 }
 
 /// How a `--dump` or `--dump-smc` run ends, given how many entries were
@@ -663,6 +884,7 @@ mod tests {
             data_type: data_type.into(),
             data_size: payload.len() as u32,
             bytes,
+            redacted: false,
         }
     }
 

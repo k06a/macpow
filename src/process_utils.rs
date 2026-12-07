@@ -127,6 +127,60 @@ pub fn feed_command_timeout(
     exited_ok
 }
 
+/// How a child process ended, with the CPU time the kernel accounts to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildExit {
+    /// Its exit code, or `None` if a signal ended it.
+    pub code: Option<i32>,
+    /// The signal that ended it, if one did.
+    pub signal: Option<i32>,
+    /// User and system CPU time of the child and of every descendant that
+    /// was waited for, all the way down (`ru_utime + ru_stime` of `wait4`).
+    pub cpu_time: Duration,
+}
+
+/// Reaps the child `pid` of this process if it has ended, without waiting.
+/// `Ok(None)` while it runs.
+///
+/// A child can be reaped once: after `Some`, a `std::process::Child` for the
+/// same pid must not be waited for (it would wait for whatever process has
+/// the pid by then).
+pub fn try_wait_child(pid: u32) -> std::io::Result<Option<ChildExit>> {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let mut status: libc::c_int = 0;
+    // SAFETY: `rusage` is a plain C struct of integers; all zeros is a valid
+    // value of it.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `status` and `usage` are valid for `wait4` to write to.
+        let reaped = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+        if reaped == 0 {
+            return Ok(None);
+        }
+        if reaped == pid {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    let seconds = |t: libc::timeval| {
+        Duration::new(
+            u64::try_from(t.tv_sec).unwrap_or(0),
+            u32::try_from(t.tv_usec).unwrap_or(0).saturating_mul(1000),
+        )
+    };
+    let exited = libc::WIFEXITED(status);
+    Ok(Some(ChildExit {
+        code: exited.then(|| libc::WEXITSTATUS(status)),
+        signal: (!exited && libc::WIFSIGNALED(status)).then(|| libc::WTERMSIG(status)),
+        cpu_time: seconds(usage.ru_utime) + seconds(usage.ru_stime),
+    }))
+}
+
 /// Why [`send_sigterm`] sent nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalError {

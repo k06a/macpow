@@ -1417,6 +1417,10 @@ struct DnsShared {
 pub struct DnsResolver {
     shared: Arc<DnsShared>,
     spawn_worker: bool,
+    /// Label an address that has no name by the address itself instead of
+    /// folding it into [`OTHER_HOSTS_LABEL`]: for a resolver that will never
+    /// learn the name ([`DnsResolver::offline`]).
+    name_by_address: bool,
 }
 
 impl DnsState {
@@ -1452,6 +1456,25 @@ impl DnsResolver {
         })
     }
 
+    /// Process-wide resolver that asks nobody: no reverse and no forward
+    /// lookup is ever queued, and there is no worker thread to send one.
+    ///
+    /// Names still come from what is on this machine: `/etc/hosts`, the
+    /// addresses in `~/.ssh/config` (read once, here), and the built-in
+    /// table of well-known address ranges. An address none of them names is
+    /// shown as the address. Host names on command lines and SSH aliases
+    /// that point at a name are not used: matching them to an address takes
+    /// the forward lookup this resolver does not make.
+    pub fn offline() -> &'static Self {
+        static OFFLINE: OnceLock<DnsResolver> = OnceLock::new();
+        OFFLINE.get_or_init(|| {
+            let mut resolver = Self::with_entries([]);
+            resolver.name_by_address = true;
+            seed_local_host_configs(&resolver.shared);
+            resolver
+        })
+    }
+
     /// A resolver that queues lookups like the global one; whether anything
     /// takes them from the queue is up to the caller.
     fn with_queue(tasks: impl IntoIterator<Item = DnsTask>) -> Self {
@@ -1462,6 +1485,7 @@ impl DnsResolver {
                 cv: Condvar::new(),
             }),
             spawn_worker: true,
+            name_by_address: false,
         }
     }
 
@@ -1527,6 +1551,7 @@ impl DnsResolver {
                 cv: Condvar::new(),
             }),
             spawn_worker: false,
+            name_by_address: false,
         }
     }
 
@@ -1657,8 +1682,25 @@ impl DnsResolver {
 
         match resolved.as_deref().filter(|h| !h.is_empty()) {
             Some(host) => format_endpoint_host(Some(host), ip, port),
-            None => lan_or_vpn_fallback_label(ip, port).unwrap_or_else(|| OTHER_HOSTS_LABEL.into()),
+            None => lan_or_vpn_fallback_label(ip, port).unwrap_or_else(|| {
+                if self.name_by_address {
+                    address_label(ip, port)
+                } else {
+                    OTHER_HOSTS_LABEL.into()
+                }
+            }),
         }
+    }
+}
+
+/// A remote address shown as itself, with its port under the rules host
+/// names follow ([`format_endpoint_host`]): `93.184.216.34`,
+/// `93.184.216.34:22`, `[2606:2800:220:1::1]:22`.
+fn address_label(ip: IpAddr, port: u16) -> String {
+    let keeps_port = !(port == 0 || port == 443 || port >= 49_152);
+    match ip {
+        IpAddr::V6(v6) if keeps_port => format!("[{v6}]:{port}"),
+        _ => format_endpoint_host(Some(&ip.to_string()), ip, port),
     }
 }
 
@@ -2782,6 +2824,83 @@ udp6 [2606:4700::2]:51201<->[2001:4860:4860::8888]:53,512,256,
             let label = resolver.resolve_label(ip, "", 22);
             assert!(label.contains("(LAN)") || label.contains("VPN"), "{label}");
         }
+        assert_eq!(resolver.shared.queue.lock().unwrap().len(), 0);
+    }
+
+    /// A resolver like [`DnsResolver::offline`], without what that one
+    /// reads from this machine's `/etc/hosts` and `~/.ssh/config`.
+    fn offline_resolver(local: &[(IpAddr, &str)]) -> DnsResolver {
+        let mut resolver = DnsResolver::with_entries_and_hints(
+            [],
+            local.iter().map(|&(ip, name)| (ip, name.to_string())),
+            [],
+        );
+        resolver.name_by_address = true;
+        resolver
+    }
+
+    #[test]
+    fn the_offline_resolver_asks_nothing_and_shows_addresses() {
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let public6: IpAddr = "2606:2800:220:1::1".parse().unwrap();
+        let named: IpAddr = "203.0.113.7".parse().unwrap();
+        let resolver = offline_resolver(&[(named, "build-box")]);
+        let queue_len = || resolver.shared.queue.lock().unwrap().len();
+
+        // Everything a sampler does with a resolver.
+        resolver.warm_ip(public);
+        resolver.hint_domains(&["api.example.org".to_string()]);
+        let hints = ["api.example.org".to_string()];
+        assert_eq!(
+            resolver.resolve_label_for_domains(public, "", 443, &hints),
+            "93.184.216.34"
+        );
+        assert_eq!(resolver.resolve_label(public, "", 22), "93.184.216.34:22");
+        assert_eq!(
+            resolver.resolve_label(public6, "", 443),
+            "2606:2800:220:1::1"
+        );
+        assert_eq!(
+            resolver.resolve_label(public6, "", 22),
+            "[2606:2800:220:1::1]:22"
+        );
+        // Nothing was queued for a lookup, and nothing is marked as asked.
+        assert_eq!(queue_len(), 0);
+        let st = resolver.shared.state.lock().unwrap();
+        assert!(!st.cache.contains_key(&public));
+        assert!(!st
+            .forward_by_key
+            .contains_key(&"api.example.org".to_string()));
+        drop(st);
+
+        // What needs no lookup is named as before: the local files, the
+        // built-in table, the special and the private ranges.
+        assert_eq!(resolver.resolve_label(named, "", 443), "build-box");
+        assert_eq!(
+            resolver.resolve_label("1.1.1.1".parse().unwrap(), "", 443),
+            "cloudflare.com"
+        );
+        assert_eq!(
+            resolver.resolve_label("127.0.0.1".parse().unwrap(), "", 8080),
+            "localhost:8080"
+        );
+        assert_eq!(
+            resolver.resolve_label("192.168.1.20".parse().unwrap(), "", 443),
+            "192.168.1.20 (LAN)"
+        );
+
+        // The resolver that may ask folds an address without a name into
+        // one row until the answer is there; this one never gets an answer.
+        let asking = DnsResolver::with_entries([]);
+        assert_eq!(asking.resolve_label(public, "", 443), OTHER_HOSTS_LABEL);
+    }
+
+    #[test]
+    fn the_process_wide_offline_resolver_has_no_worker_to_send_a_lookup() {
+        let resolver = DnsResolver::offline();
+        assert!(!resolver.spawn_worker);
+        assert!(resolver.name_by_address);
+        resolver.warm_ip("93.184.216.34".parse().unwrap());
         assert_eq!(resolver.shared.queue.lock().unwrap().len(), 0);
     }
 

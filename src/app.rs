@@ -121,6 +121,12 @@ impl App {
         full_power_assertions: false,
         // The Net tab shows each process's traffic by remote host.
         process_net_endpoints: true,
+        // `--no-dns` turns this off.
+        dns_lookups: true,
+        temperatures: true,
+        process_net_counters: true,
+        process_windows: true,
+        peripherals: true,
     };
 
     pub fn new(interval_ms: u64) -> Self {

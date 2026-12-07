@@ -65,11 +65,38 @@ macpow                    # Interactive TUI (default 250 ms sampling)
 macpow --interval 500     # Base sampling period in ms (100..=60000)
 macpow --json             # Compact JSON Lines stream: one snapshot per line
 macpow --json | jq .      # Pretty-printed live stream
+macpow --json --count 20  # Twenty snapshots, then exit 0 (for scripts)
+macpow --no-dns           # TUI without DNS queries: remote hosts by address
+macpow run -- make test   # Run a command and report the energy it used
+macpow --report .         # Diagnostics: write both dumps below into ./<model>-<chip>-macOS-<version>/
 macpow --dump             # Diagnostics: dump subscribed IOReport channels, DVFS tables, topology
 macpow --dump-smc         # Diagnostics: dump all SMC keys, types, decoded values, and raw bytes
 ```
 
-`--json` flushes each record as a single line as soon as it is sampled, exits cleanly with status `0` on `SIGPIPE` (`macpow --json | head -1`), and terminates immediately on `SIGINT`.
+`--json` flushes each record as a single line as soon as it is sampled, exits cleanly with status `0` on `SIGPIPE` (`macpow --json | head -1`), and terminates immediately on `SIGINT`. With `--count N` it ends by itself after `N` lines.
+
+### Energy of One Command
+
+`macpow run -- <command>` runs the command with your terminal, and when it ends prints to stderr what it and its child processes used. Its exit status is the command's.
+
+```text
+$ macpow run -- python3 burn.py
+macpow: python3 burn.py: 4.08 s, exit status 0
+  energy  ≈ 7.19 J  (≈ 1.76 W average)
+    CPU   ≈ 7.19 J  (Super 5.21 J, Performance 1.98 J)
+    GPU   ≈ 0 mJ
+    DRAM  ≈ 1 mJ
+    SSD   ≈ 0 mJ
+  seen    1 process and all of the command's 3.52 s of CPU time
+  whole Mac in that time: 111.7 J  (27.36 W average)
+```
+
+The numbers are the per-process attribution of the `Power¹` tab, added up over the command's process tree, so they are estimates (`≈`): measured CPU, GPU, DRAM and SSD power divided among processes by the kernel's per-process counters. What limits them:
+
+- **Processes are seen every 100 ms.** What a process used after the last scan that saw it is not seen, and a process that starts and ends between two scans is not seen at all. The kernel knows the exact CPU time of the command and the children it waited for, so the `seen` line says how much of it was caught, and the CPU energy is scaled up for the rest at the same joules per CPU second. A build that starts hundreds of short compiler processes can be seen to a fifth only; the scaled figure is then a rough one.
+- **A command that ends within a scan period is not measured**, and macpow says so instead of printing a number.
+- **Start-up.** The command starts once the sensors have their first readings: about a second after `macpow run` itself, longer on a busy machine.
+- **macpow's own work** (about a fifth of one core on an M5 Max with 1,450 processes) is in the `whole Mac` figure, not in the command's.
 
 ---
 
@@ -156,6 +183,8 @@ In TUI mode, data ingestion (`--interval`) is decoupled from screen redraws (`i`
 
 The DNS resolver your system is configured with therefore sees those addresses and names. Private, link-local and loopback addresses are never looked up; they are named from `/etc/hosts`, `~/.ssh/config` and command-line hints, or shown by address. `--json` makes no lookups at all: its output has no per-host breakdown.
 
+`macpow --no-dns` sends none of these queries. Hosts are then named only from what is on the machine (`/etc/hosts`, the addresses in `~/.ssh/config`, and a built-in table of well-known networks such as Apple, GitHub and the public DNS services); every other public address is shown as the address.
+
 ### Subsystem Sources
 
 | Domain | macOS Interface | Method & Provenance |
@@ -190,6 +219,8 @@ Validated on M5 Max (macOS 27.0.1) against entitled reference traces over 5–9 
 
 `--json` preserves all field names and emits boolean provenance flags when active: `energy_model_gated`, `cores_estimated`, `clusters_estimated`, `cpu_estimated`, `cpu_unavailable`, `rails_merged`, `rails_unavailable`.
 
+A sensor that reads zero, a sensor this Mac does not have and a sensor not read yet all appear as `0.0` (or an empty list). The object `sources` tells them apart for the fields where that matters: `soc`, `sys_power_w`, `backlight_power_w`, `adapter_power_w`, `wifi_power_w`, `usb_power_smc_w`, `fans`, `temperatures`, `display`, `keyboard`, `audio`. Each is `"ok"` (a reading, also when it is zero or empty), `"pending"` (not read yet; the first lines of a stream are written while the sources start) or `"absent"` (no such source on this Mac, or it cannot be opened).
+
 ### Silicon Topology & Multi-Die Normalization
 
 - **CPU tiers** — labeled from `hw.perflevelN.name` (`E-Cores` / `P-Cores` on M1–M4 and base M5; `P-Cores` / `S-Cores` for Performance / Super on M5 Pro/Max) and matched to Mach logical CPUs via `IODeviceTree:/cpus`, independent of chip-specific core ordering.
@@ -204,21 +235,13 @@ Validated on M5 Max (macOS 27.0.1) against entitled reference traces over 5–9 
 If temperatures, rails, or clusters look incomplete on a new Mac variant, attach the following diagnostics to an issue:
 
 ```bash
-macpow --dump > dump.txt                       # IOReport channels, DVFS tables, topology
-macpow --dump-smc > smc.txt                    # SMC keys, types, decoded values
-macpow --json > metrics.json                   # ~15 s of snapshots (Ctrl+C to stop)
-system_profiler SPHardwareDataType | head -10  # Chip & model identifier
+macpow --report .                              # ./<model>-<chip>-macOS-<version>/ioreport.txt and smc.txt
+macpow --json --count 60 > metrics.json        # 15 s of snapshots
 ```
 
-`smc.txt` holds the battery's serial number (keys `BMSN` and `bey0`, in the raw bytes) and other payloads nobody has decoded. Blank the two keys before you post it:
+`--report` writes what `--dump` and `--dump-smc` print. The SMC holds the battery's serial number (keys `BMSN` and `bey0`), so `--dump-smc` and `--report` print those keys without their bytes, and likewise any other key in which they find this Mac's serial number, hardware UUID or battery serial number; `--dump-smc --unredacted` prints everything. Payloads nobody has decoded are printed as the SMC returned them. `metrics.json` names the processes that were running; `ioreport.txt` holds only channel names, counters and frequency tables.
 
-```bash
-macpow --dump-smc | sed -E '/^ *(BMSN|bey0) /s/[0-9a-f]{2}( |\))/xx\1/g' > smc.txt
-```
-
-`metrics.json` names the processes that were running. `dump.txt` holds only channel names, counters and frequency tables.
-
-[`dumps/`](./dumps) keeps the dumps of each machine macpow was checked on, one directory per machine. `./dumps/collect.sh` writes that directory for the Mac it runs on, blanks the two keys, and checks the result for the machine's own identifiers; see [`dumps/README.md`](./dumps/README.md). Dumps of a chip that is not there yet are welcome as a pull request.
+[`dumps/`](./dumps) keeps the dumps of each machine macpow was checked on, one directory per machine. `./dumps/collect.sh` runs `macpow --report dumps` and then checks the result a second time, by other means; see [`dumps/README.md`](./dumps/README.md). Dumps of a chip that is not there yet are welcome as a pull request.
 
 ### Verification & Toolchain Invariants
 

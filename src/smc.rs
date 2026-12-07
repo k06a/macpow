@@ -137,10 +137,27 @@ pub struct RawSmcEntry {
     pub data_size: u32,
     /// Raw 32-byte SMC payload buffer (only the first `data_size` bytes are valid).
     pub bytes: [u8; 32],
+    /// The payload was taken out ([`Self::redact`]): `bytes` is all zeros
+    /// and stands for nothing.
+    pub redacted: bool,
 }
 
 impl RawSmcEntry {
-    /// Format the payload as space-separated lowercase hex pairs.
+    /// The valid part of the payload.
+    pub fn payload(&self) -> &[u8] {
+        &self.bytes[..(self.data_size as usize).min(32)]
+    }
+
+    /// Takes the payload out, for a key that identifies the machine. The
+    /// key, its type and its size stay; the bytes are overwritten, so that
+    /// nothing printed from this entry afterwards can hold them.
+    pub fn redact(&mut self) {
+        self.bytes = [0; 32];
+        self.redacted = true;
+    }
+
+    /// Format the payload as space-separated lowercase hex pairs; `xx` for
+    /// each byte of a redacted one.
     pub fn bytes_hex(&self) -> String {
         let n = (self.data_size as usize).min(32);
         let mut s = String::with_capacity(n * 3);
@@ -148,7 +165,11 @@ impl RawSmcEntry {
             if i > 0 {
                 s.push(' ');
             }
-            s.push_str(&format!("{:02x}", b));
+            if self.redacted {
+                s.push_str("xx");
+            } else {
+                s.push_str(&format!("{:02x}", b));
+            }
         }
         s
     }
@@ -159,6 +180,9 @@ impl RawSmcEntry {
     /// Returns an empty string for types we don't understand — the caller can
     /// still show the raw hex.
     pub fn decoded(&self) -> String {
+        if self.redacted {
+            return String::new();
+        }
         let mut bytes = self.bytes;
         if is_big_endian_key(&self.key) {
             // Reversed, a big-endian integer is the little-endian one that
@@ -680,6 +704,7 @@ impl SmcConnection {
                 data_type: fourcc_to_str(info.data_type),
                 data_size: info.data_size,
                 bytes,
+                redacted: false,
             });
         }
         out
@@ -1033,6 +1058,7 @@ mod tests {
             data_type: data_type.into(),
             data_size: payload.len() as u32,
             bytes,
+            redacted: false,
         }
         .decoded()
     }

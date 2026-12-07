@@ -184,6 +184,43 @@ pub fn os_major_version() -> Option<u32> {
         .ok()
 }
 
+/// A string property of the first IOKit service of class `class`, such as
+/// `IOPlatformSerialNumber` of `IOPlatformExpertDevice`. `None` if there is
+/// no such service or property, or the property is not a string.
+pub fn registry_string(class: &str, key: &str) -> Option<String> {
+    use core_foundation::string::CFString;
+    let class = std::ffi::CString::new(class).ok()?;
+    let key = CFString::new(key);
+    // SAFETY: `class` is NUL-terminated. `IOServiceGetMatchingService`
+    // consumes the matching dictionary; the service it returns is released
+    // once. `key` outlives the call it is passed to. The property is owned
+    // here (Create rule) and released once, after it was copied to a Rust
+    // string; `cfstring_to_string` checks that it is a string at all.
+    unsafe {
+        let matching = IOServiceMatching(class.as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return None;
+        }
+        let value = IORegistryEntryCreateCFProperty(
+            service,
+            key.as_concrete_TypeRef(),
+            std::ptr::null(),
+            0,
+        );
+        IOObjectRelease(service);
+        if value.is_null() {
+            return None;
+        }
+        let text = cf_utils::cfstring_to_string(value as CFStringRef);
+        cf_utils::cf_release(value);
+        text
+    }
+}
+
 /// String sysctl such as `hw.model`, read in-process with `sysctlbyname`.
 /// `None` if the name is unknown or the value is not UTF-8.
 pub fn sysctl_string(name: &str) -> Option<String> {

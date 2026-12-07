@@ -1154,6 +1154,25 @@ pub struct ProcessSample {
     pub start_abstime: u64,
 }
 
+impl ProcessSample {
+    /// This process as it was when it started: the same process with every
+    /// cumulative counter at zero. What a process born since the last scan
+    /// is tracked from, so that all it has used so far counts.
+    fn at_birth(&self) -> Self {
+        Self {
+            energy_nj: 0,
+            penergy_nj: 0,
+            cpu_time_ns: 0,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
+            pageins: 0,
+            interrupt_wkups: 0,
+            pkg_idle_wkups: 0,
+            ..self.clone()
+        }
+    }
+}
+
 /// Counters of every readable process, by pid.
 pub type ProcessScan = HashMap<i32, ProcessSample>;
 
@@ -1224,11 +1243,25 @@ pub struct ProcessScanner {
     /// Buffer for argument areas too large for the stack; kept between
     /// processes and scans so that the rare large one allocates nothing.
     procargs_heap: Vec<u8>,
+    /// `mach_absolute_time` when the last scan began; 0 before the first.
+    scan_began_abstime: u64,
 }
 
 impl ProcessScanner {
+    /// When the last [`scan`](Self::scan) began, on the clock of
+    /// `ProcessSample::start_abstime` (`mach_absolute_time`). Pass it to the
+    /// tracker as `ProcessHwContext::scan_abstime`.
+    pub fn scan_began_abstime(&self) -> u64 {
+        self.scan_began_abstime
+    }
+
     /// Scans all processes, returning `(readable_scan, unreadable_eperm_count)`.
     pub fn scan(&mut self) -> (ProcessScan, u32) {
+        extern "C" {
+            fn mach_absolute_time() -> u64;
+        }
+        // SAFETY: takes no arguments and reads a clock.
+        self.scan_began_abstime = unsafe { mach_absolute_time() };
         let flavor = rusage_flavor();
         let mut pids = std::mem::take(&mut self.pids);
         let stored = list_all_pids(&mut pids);
@@ -1625,6 +1658,7 @@ struct Tracked {
     peak_mem_bytes: u64,
     pageins: u64,
     session_pageins: u64,
+    session_cpu_ns: u64,
     mem_window: SignedGaugeWindow,
 }
 
@@ -1705,6 +1739,7 @@ impl Tracked {
             peak_mem_bytes: sample.peak_mem_bytes.max(sample.phys_mem_bytes),
             pageins: sample.pageins,
             session_pageins: 0,
+            session_cpu_ns: 0,
             mem_window,
         }
     }
@@ -2218,6 +2253,7 @@ impl Tracked {
             },
             peak_mem_bytes: self.peak_mem_bytes,
             session_pageins: self.session_pageins,
+            session_cpu_ns: self.session_cpu_ns,
             net_endpoints: endpoints
                 .map(|dns| self.build_net_endpoints(alive, dns))
                 .unwrap_or_default(),
@@ -2443,6 +2479,18 @@ pub struct ProcessHwContext<'a> {
     pub total_busy_cores: f64,
     pub mem_used_bytes: u64,
     pub unreadable_count: u32,
+    /// When the scan passed along began, on the clock of
+    /// `ProcessSample::start_abstime` (`ProcessScanner::scan_began_abstime`).
+    ///
+    /// With it the tracker can tell a process that started since the scan
+    /// before from one that is merely seen for the first time. All that a
+    /// process of the first kind has used belongs to the session, so it is
+    /// tracked from its birth; without this, like any other newcomer, it
+    /// would be tracked from the counters it is first seen with, and what it
+    /// used before that (all of it, for a process that lives for less than
+    /// two scans) would be nobody's. `None`: every newcomer is tracked from
+    /// first sight.
+    pub scan_abstime: Option<u64>,
 }
 
 impl<'a> ProcessHwContext<'a> {
@@ -2484,6 +2532,8 @@ pub struct ProcessTracker {
     session_net_bytes: u64,
     session_wakeups: u64,
     last_update: Option<Instant>,
+    /// `ProcessHwContext::scan_abstime` of the update before.
+    last_scan_abstime: Option<u64>,
     last_net_stamp: Option<Instant>,
     window: EnergyWindow,
     wakeup_window: EnergyWindow,
@@ -2550,6 +2600,14 @@ impl ProcessTracker {
         let tick_start = self.last_update.unwrap_or(now);
         let tick_dt_s = now.duration_since(tick_start).as_secs_f64();
         self.last_update = Some(now);
+        // A process that started after the scan before began was born in
+        // this tick (see `ProcessHwContext::scan_abstime`). One that started
+        // while that scan ran is either known from it or counts as born now.
+        let prev_scan_abstime = std::mem::replace(&mut self.last_scan_abstime, hw.scan_abstime);
+        let born_this_tick = |sample: &ProcessSample| {
+            hw.scan_abstime.is_some()
+                && prev_scan_abstime.is_some_and(|prev| sample.start_abstime > prev)
+        };
         let prev_net_stamp = self.last_net_stamp;
         let net_fresh = match hw.net_stamp {
             Some(stamp) => {
@@ -2598,12 +2656,20 @@ impl ProcessTracker {
                 None
             };
 
+            let newborn = born_this_tick(sample);
             let tracked = match self.known.entry(pid) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let mut tr = Tracked::new(sample, now);
+                    // A newborn is tracked from its birth, with windows that
+                    // begin with the tick it was born in; the rest of the
+                    // loop body then books all it has used on this tick.
+                    let mut tr = if newborn {
+                        Tracked::new(&sample.at_birth(), tick_start)
+                    } else {
+                        Tracked::new(sample, now)
+                    };
                     if tr.argv_domains.is_empty() {
-                        if let Some(doms) = inherited_domains {
+                        if let Some(doms) = inherited_domains.clone() {
                             tr.argv_domains = doms;
                         }
                     }
@@ -2623,9 +2689,13 @@ impl ProcessTracker {
                     if let Some(gmap) = hw.gpu_clients {
                         tr.gpu_time_ns = gmap.get(&pid).map(|(_, ns)| *ns);
                     }
-                    entry.insert(tr);
-                    tracked_from_now.insert(pid);
-                    continue;
+                    if !newborn {
+                        entry.insert(tr);
+                        tracked_from_now.insert(pid);
+                        continue;
+                    }
+                    tr.gpu_time_ns = tr.gpu_time_ns.map(|_| 0);
+                    entry.insert(tr)
                 }
             };
             let start_changed = sample.start_abstime != 0
@@ -2633,9 +2703,17 @@ impl ProcessTracker {
                 && sample.start_abstime != tracked.start_abstime;
             if start_changed || tracked.name != sample.name || sample.energy_nj < tracked.energy_nj
             {
-                let mut tr = Tracked::new(sample, now);
+                // A pid taken over by a process born in this tick is a
+                // newborn like any other. The same process under a new name
+                // (it called exec) is not: what it used before is counted.
+                let newborn = newborn && start_changed;
+                let mut tr = if newborn {
+                    Tracked::new(&sample.at_birth(), tick_start)
+                } else {
+                    Tracked::new(sample, now)
+                };
                 if tr.argv_domains.is_empty() {
-                    if let Some(doms) = inherited_domains {
+                    if let Some(doms) = inherited_domains.clone() {
                         tr.argv_domains = doms;
                     }
                 }
@@ -2655,9 +2733,13 @@ impl ProcessTracker {
                 if let Some(gmap) = hw.gpu_clients {
                     tr.gpu_time_ns = gmap.get(&pid).map(|(_, ns)| *ns);
                 }
+                if !newborn {
+                    *tracked = tr;
+                    tracked_from_now.insert(pid);
+                    continue;
+                }
+                tr.gpu_time_ns = tr.gpu_time_ns.map(|_| 0);
                 *tracked = tr;
-                tracked_from_now.insert(pid);
-                continue;
             }
             if tracked.context.is_empty() && !sample.context.is_empty() {
                 tracked.context = sample.context.clone();
@@ -2683,6 +2765,7 @@ impl ProcessTracker {
             tracked.energy_nj = sample.energy_nj;
             tracked.penergy_nj = sample.penergy_nj;
             tracked.cpu_time_ns = sample.cpu_time_ns;
+            tracked.session_cpu_ns += delta_cpu_ns;
             if delta_nj > 0 || delta_cpu_ns > 0 {
                 cpu_deltas.push((pid, delta_nj, delta_p_nj, delta_cpu_ns));
             }
@@ -4441,6 +4524,107 @@ mod tests {
         // Not even "Other Hosts": the row for bytes no host accounts for is
         // part of the breakdown that was asked not to be made.
         assert!(p.net_endpoints.is_empty(), "{:?}", p.net_endpoints);
+    }
+
+    // ── Processes born while the tracker runs ────────────────────────────
+
+    #[test]
+    fn a_process_born_between_two_scans_is_counted_from_its_birth() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let sample = |name: &str, start_abstime: u64, joules: f64, cpu_ms: u64| ProcessSample {
+            name: name.into(),
+            start_abstime,
+            energy_nj: (joules * J as f64) as u64,
+            cpu_time_ns: cpu_ms * 1_000_000,
+            disk_write_bytes: cpu_ms * 10,
+            interrupt_wkups: cpu_ms,
+            ..Default::default()
+        };
+        let mut update = |scan: &ProcessScan, scan_abstime: u64, sec: f64| {
+            let hw = ProcessHwContext {
+                scan_abstime: Some(scan_abstime),
+                ..Default::default()
+            };
+            tracker.update_full(scan, &HashMap::new(), hw, at(sec))
+        };
+        let candidate = |report: &ProcessReport, pid: i32| {
+            report.candidates.iter().find(|p| p.pid == pid).cloned()
+        };
+
+        // The first scan begins at 1000 on the kernel's clock. Nothing is
+        // known about the time before it, so nobody counts as born in it.
+        let first = HashMap::from([(1, sample("old", 990, 50.0, 9_000))]);
+        let report = update(&first, 1000, 0.0);
+        assert_eq!(report.total_energy_mj, 0.0);
+
+        // By the second scan (begun at 2000): `new` started at 1500 and has
+        // used 3 J; `late` started before the first scan and is only seen
+        // now (it was unreadable, say): what it used before is not ours.
+        let second = HashMap::from([
+            (1, sample("old", 990, 51.0, 9_100)),
+            (2, sample("new", 1500, 3.0, 400)),
+            (3, sample("late", 900, 7.0, 700)),
+        ]);
+        let report = update(&second, 2000, 1.0);
+        let new = candidate(&report, 2).unwrap();
+        assert_eq!(new.energy_mj, 3000.0);
+        assert_eq!(new.power_w, 3.0, "over the tick it was born in");
+        assert_eq!(new.session_cpu_ns, 400_000_000);
+        assert_eq!(new.session_disk_write_bytes, 4_000);
+        assert_eq!(new.session_wakeups, 400);
+        let late = candidate(&report, 3).unwrap();
+        assert_eq!((late.energy_mj, late.session_cpu_ns), (0.0, 0));
+        assert_eq!(candidate(&report, 1).unwrap().energy_mj, 1000.0);
+        assert_eq!(report.total_energy_mj, 4000.0);
+
+        // From then on it is a process like any other: only what is new.
+        // `gone` lived and died between two scans and is never seen.
+        let third = HashMap::from([
+            (1, sample("old", 990, 51.0, 9_100)),
+            (2, sample("new", 1500, 4.0, 500)),
+            (3, sample("late", 900, 7.5, 750)),
+        ]);
+        let report = update(&third, 3000, 2.0);
+        let new = candidate(&report, 2).unwrap();
+        assert_eq!((new.energy_mj, new.session_cpu_ns), (4000.0, 500_000_000));
+        assert_eq!(candidate(&report, 3).unwrap().energy_mj, 500.0);
+        assert_eq!(report.total_energy_mj, 5500.0);
+
+        // Its pid is taken over by a process born at 3500: a newborn too.
+        // `old` calls exec and comes back under another name with the same
+        // start time: the same process, and nothing of it is counted twice.
+        let fourth = HashMap::from([
+            (1, sample("renamed", 990, 51.5, 9_150)),
+            (2, sample("new", 3500, 0.25, 30)),
+        ]);
+        let report = update(&fourth, 4000, 3.0);
+        let reused = candidate(&report, 2).unwrap();
+        assert_eq!(
+            (reused.energy_mj, reused.session_cpu_ns),
+            (250.0, 30_000_000)
+        );
+        let renamed = candidate(&report, 1).unwrap();
+        assert_eq!((renamed.name.as_str(), renamed.energy_mj), ("renamed", 0.0));
+        assert_eq!(report.total_energy_mj, 5750.0);
+    }
+
+    #[test]
+    fn without_the_time_of_the_scan_every_newcomer_is_tracked_from_first_sight() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let young = ProcessSample {
+            name: "young".into(),
+            start_abstime: 1500,
+            energy_nj: 3 * J,
+            ..Default::default()
+        };
+        tracker.update(&scan(&[(1, "old", 50 * J)]), at(0.0));
+        let mut second = scan(&[(1, "old", 51 * J)]);
+        second.insert(2, young);
+        let report = tracker.update(&second, at(1.0));
+        assert!(row(&report, 2).is_none());
+        assert_eq!(report.total_energy_mj, 1000.0);
     }
 
     // ── Attribution calibrated to the measured rails ─────────────────────

@@ -67,6 +67,10 @@ pub struct Metrics {
     /// Which sources have run at least once (see [`PublishedSources`]).
     #[serde(skip)]
     pub published: PublishedSources,
+    /// For the fields whose zero (or empty list) does not say it: whether
+    /// the value is a reading. Filled in by `Sampler::snapshot`; a `Metrics`
+    /// built by hand gets it from [`Metrics::source_states`].
+    pub sources: SourceStates,
     pub fans: Vec<FanInfo>,
     pub temperatures: Vec<TempSensor>,
     pub sys_power_w: f32,
@@ -631,7 +635,96 @@ pub struct SmcSensors {
     pub ssd: bool,
 }
 
+/// What stands behind a field of [`Metrics`], for a consumer that cannot
+/// tell from the value: `0.0` is what a sensor that reads zero, a sensor
+/// this Mac does not have and a sensor not read yet all look like.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceState {
+    /// Not read yet: the first snapshots are taken while the sources start.
+    #[default]
+    Pending,
+    /// The source exists and has been read: the value is a reading, also
+    /// when it is zero or an empty list.
+    Ok,
+    /// This Mac has no such source, or it cannot be opened (a virtual
+    /// machine, a sandbox): the value is a placeholder and stays one.
+    Absent,
+}
+
+/// [`SourceState`] of the fields of [`Metrics`] that need one, under the
+/// names of those fields. In `--json` this is the object `sources`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SourceStates {
+    /// `soc`: IOReport. The finer flags (`cpu_unavailable`,
+    /// `rails_unavailable`, the `*_estimated` ones) are in `soc` itself.
+    pub soc: SourceState,
+    /// SMC `PSTR`.
+    pub sys_power_w: SourceState,
+    /// SMC `PBwo` / `PDBR`.
+    pub backlight_power_w: SourceState,
+    /// SMC `PDTR`.
+    pub adapter_power_w: SourceState,
+    /// SMC `wiPm`.
+    pub wifi_power_w: SourceState,
+    /// SMC `PUSB`.
+    pub usb_power_smc_w: SourceState,
+    /// `ok` with an empty list: a Mac without fans.
+    pub fans: SourceState,
+    /// `ok` once the search for temperature keys has finished.
+    pub temperatures: SourceState,
+    pub display: SourceState,
+    pub keyboard: SourceState,
+    pub audio: SourceState,
+}
+
 impl Metrics {
+    /// [`SourceStates`] as they follow from the rest of this snapshot.
+    pub fn source_states(&self) -> SourceStates {
+        let smc = self.smc;
+        // Whatever the SMC is asked for: nothing while it cannot be opened,
+        // nothing yet before its first reading.
+        let smc_state = |ready: bool, present: bool| {
+            if smc.unavailable {
+                SourceState::Absent
+            } else if !ready {
+                SourceState::Pending
+            } else if present {
+                SourceState::Ok
+            } else {
+                SourceState::Absent
+            }
+        };
+        let sensor = |present: bool| smc_state(smc.sampled, present);
+        let once = |published: bool| {
+            if published {
+                SourceState::Ok
+            } else {
+                SourceState::Pending
+            }
+        };
+        let soc = if self.soc.total_w > 0.0 || !self.soc.ecpu_clusters.is_empty() {
+            SourceState::Ok
+        } else if self.soc.cpu_unavailable && self.soc.rails_unavailable {
+            SourceState::Absent
+        } else {
+            SourceState::Pending
+        };
+        SourceStates {
+            soc,
+            sys_power_w: sensor(smc.system),
+            backlight_power_w: sensor(smc.backlight),
+            adapter_power_w: sensor(smc.adapter),
+            wifi_power_w: sensor(smc.wifi),
+            usb_power_smc_w: sensor(smc.usb),
+            fans: sensor(true),
+            temperatures: smc_state(smc.temps_discovered, true),
+            display: once(self.published.display),
+            keyboard: once(self.published.keyboard),
+            audio: once(self.published.audio),
+        }
+    }
+
     /// Whether the VRM loss can be told from the readings: the SoC has
     /// published, and `soc.total_w` covers every rail the VRM feeds. With gated
     /// rails (`rails_unavailable` / `cpu_unavailable`, e.g. a brand-new SoC
@@ -879,6 +972,81 @@ pub struct ProcessPower {
     pub peak_mem_bytes: u64,
     #[serde(skip)]
     pub session_pageins: u64,
+    /// CPU time the process itself used while it was tracked, in
+    /// nanoseconds: since it was first seen, or since it started if it
+    /// started while macpow was running.
+    #[serde(skip)]
+    pub session_cpu_ns: u64,
     #[serde(skip)]
     pub net_endpoints: Vec<NetEndpoint>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_states_tell_a_reading_of_zero_from_no_reading() {
+        use SourceState::{Absent, Ok, Pending};
+
+        // Nothing has been read yet.
+        let mut m = Metrics::default();
+        let states = m.source_states();
+        assert_eq!(states, SourceStates::default());
+        assert_eq!(
+            (states.soc, states.sys_power_w, states.fans),
+            (Pending, Pending, Pending)
+        );
+
+        // The SMC has answered: this Mac measures the system and the
+        // backlight (which is off: 0 W, and a reading), has no USB sensor
+        // and no fans, and is still looking for its temperature sensors.
+        m.smc = SmcSensors {
+            sampled: true,
+            system: true,
+            backlight: true,
+            ..SmcSensors::default()
+        };
+        m.sys_power_w = 12.5;
+        m.published.display = true;
+        let states = m.source_states();
+        assert_eq!((states.sys_power_w, states.backlight_power_w), (Ok, Ok));
+        assert_eq!(
+            (states.usb_power_smc_w, states.adapter_power_w),
+            (Absent, Absent)
+        );
+        assert_eq!((states.fans, states.temperatures), (Ok, Pending));
+        assert_eq!(
+            (states.display, states.keyboard, states.soc),
+            (Ok, Pending, Pending)
+        );
+        m.smc.temps_discovered = true;
+        assert_eq!(m.source_states().temperatures, Ok);
+
+        // The SoC counts as read with its first clusters, also at 0 W.
+        m.soc.ecpu_clusters.push(CpuCluster::default());
+        assert_eq!(m.source_states().soc, Ok);
+
+        // No SMC and no IOReport (a virtual machine): nothing will come.
+        let mut vm = Metrics::default();
+        vm.smc = SmcSensors {
+            sampled: true,
+            temps_discovered: true,
+            unavailable: true,
+            ..SmcSensors::default()
+        };
+        vm.soc.cpu_unavailable = true;
+        vm.soc.rails_unavailable = true;
+        let states = vm.source_states();
+        assert_eq!((states.soc, states.sys_power_w), (Absent, Absent));
+        assert_eq!((states.fans, states.temperatures), (Absent, Absent));
+
+        assert_eq!(
+            serde_json::to_string(&states.soc).unwrap() + &serde_json::to_string(&Ok).unwrap(),
+            "\"absent\"\"ok\""
+        );
+        assert!(serde_json::to_string(&vm)
+            .unwrap()
+            .contains("\"sources\":{\"soc\":\"pending\""));
+    }
 }

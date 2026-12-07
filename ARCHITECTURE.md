@@ -18,6 +18,8 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
    - `src/types.rs` (all telemetry data structures and Kirchhoff helpers)
    - `src/sma.rs` (time-weighted sliding window estimator)
    - `src/clpc.rs` (AppleCLPC report ID tables and lookup logic)
+   - `src/diagnostics.rs` (what `--dump-smc` and `--report` may publish: redaction of the SMC keys that identify the machine, and the search of a finished dump for its identifiers)
+   - `src/run.rs` (`macpow run`: adding up the attribution over a command's process tree, and its summary)
    - `src/app.rs` (interactive state machine, navigation, selection persistence, session reports)
    - `src/ui/*` (`mod.rs`, `format.rs`, `state.rs`, `temp_map.rs`, `tree.rs`, `render.rs` — the entire 9,500+ line UI, history buffer, tree builder, and frame renderer)
    - `benches/ui_and_pipeline.rs` (deterministic benchmark suite)
@@ -120,7 +122,7 @@ A budget here is a number a test enforces. The live budgets (1 to 4, and the PTY
    - **What does leave the machine**: host names for the `Net⁴` tab. The TUI asks the system resolver (`mDNSResponder`, so the queries are that daemon's traffic, not a socket of `macpow`) for
      - a reverse (PTR) lookup of each public remote address a scanned process is connected to;
      - a forward lookup of each host name found on a process command line: URL authorities, `--host`-style flags, `user@host`, the host argument of `ssh` / `scp` / `sftp`, and positional arguments of network tools (`curl`, `ping`, …) that do not look like file names.
-   - **What is never looked up**: loopback, multicast, link-local and private addresses (RFC 1918, `100.64.0.0/10`, `fc00::/7`), which are named from `/etc/hosts`, `~/.ssh/config` and command-line hints or shown by address; addresses in the ranges of the built-in owner table; anything at all in `--json` mode, whose output has no per-host breakdown (`SamplerOptions::process_net_endpoints` is off there).
+   - **What is never looked up**: loopback, multicast, link-local and private addresses (RFC 1918, `100.64.0.0/10`, `fc00::/7`), which are named from `/etc/hosts`, `~/.ssh/config` and command-line hints or shown by address; addresses in the ranges of the built-in owner table; anything at all in `--json` mode, whose output has no per-host breakdown (`SamplerOptions::process_net_endpoints` is off there); anything at all with `--no-dns` (`SamplerOptions::dns_lookups` off: `DnsResolver::offline` has no worker thread and queues nothing, names hosts from `/etc/hosts`, the addresses in `~/.ssh/config` and the built-in table, and shows the rest by address).
    - **Bounds** (`DnsResolver`): one worker thread; at most 256 lookups queued (reverse and forward together); 1,024 reverse and 512 forward answers kept, least recently used evicted first.
 4. **Disk Hygiene**:
    - `macpow` writes nothing to disk in TUI mode: no log, no cache, no configuration (`Δri_diskio_byteswritten`, see the table).
