@@ -210,6 +210,16 @@ macpow --json > metrics.json                   # ~15 s of snapshots (Ctrl+C to s
 system_profiler SPHardwareDataType | head -10  # Chip & model identifier
 ```
 
+`smc.txt` holds the battery's serial number (keys `BMSN` and `bey0`, in the raw bytes) and other payloads nobody has decoded. Blank the two keys before you post it:
+
+```bash
+macpow --dump-smc | sed -E '/^ *(BMSN|bey0) /s/[0-9a-f]{2}( |\))/xx\1/g' > smc.txt
+```
+
+`metrics.json` names the processes that were running. `dump.txt` holds only channel names, counters and frequency tables.
+
+[`dumps/`](./dumps) keeps the dumps of each machine macpow was checked on, one directory per machine. `./dumps/collect.sh` writes that directory for the Mac it runs on, blanks the two keys, and checks the result for the machine's own identifiers; see [`dumps/README.md`](./dumps/README.md). Dumps of a chip that is not there yet are welcome as a pull request.
+
 ### Verification & Toolchain Invariants
 
 - **Pinned toolchain & lints** — `rust-toolchain.toml` pins the exact Rust compiler used in CI, and `[lints.clippy]` in `Cargo.toml` defines all FFI/Objective-C lint allowances so `cargo clippy` behaves identically in editors, locally, and in CI.
