@@ -49,7 +49,7 @@ impl CpuTopology {
     /// Read the topology from the device tree. Empty when it can't be read;
     /// callers then fall back to their historical assumptions.
     pub fn read() -> Self {
-        let mut cpus = unsafe { read_cpus() };
+        let mut cpus = read_cpus();
         cpus.sort_by_key(|c| c.logical_cpu);
         cpus.dedup_by_key(|c| c.logical_cpu);
         // Logical CPU ids must be dense (0..n) to be usable as indices.
@@ -189,6 +189,10 @@ pub fn os_major_version() -> Option<u32> {
 pub fn sysctl_string(name: &str) -> Option<String> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut len: libc::size_t = 0;
+    // SAFETY: `cname` is NUL-terminated. The first call passes no buffer and
+    // only asks for the size; the second passes a buffer of exactly the
+    // `len` bytes it is told about, and the kernel stores how many it wrote
+    // back into `len`. No new value is set in either.
     unsafe {
         if libc::sysctlbyname(
             cname.as_ptr(),
@@ -250,6 +254,11 @@ fn sysctl_fixed<const N: usize>(name: &str) -> Option<[u8; N]> {
 }
 
 /// Read a device-tree property that may be a CFNumber or a little-endian CFData.
+///
+/// # Safety
+/// `dict` must be null or a live CoreFoundation object. (The value is typed
+/// by `CFGetTypeID` before it is read, and a `CFData` is only read after its
+/// length was found to cover the 4 bytes taken.)
 unsafe fn prop_u32(dict: CFDictionaryRef, key: &str) -> Option<u32> {
     let val: CFTypeRef = cf_utils::cfdict_get(dict, key);
     if val.is_null() {
@@ -274,6 +283,10 @@ unsafe fn prop_u32(dict: CFDictionaryRef, key: &str) -> Option<u32> {
 }
 
 /// Read the first byte of a device-tree string property (CFData or CFString).
+///
+/// # Safety
+/// `dict` must be null or a live CoreFoundation object. (As in `prop_u32`,
+/// the value is typed first, and a `CFData` is read only if it is not empty.)
 unsafe fn prop_first_byte(dict: CFDictionaryRef, key: &str) -> Option<u8> {
     let val: CFTypeRef = cf_utils::cfdict_get(dict, key);
     if val.is_null() {
@@ -293,48 +306,58 @@ unsafe fn prop_first_byte(dict: CFDictionaryRef, key: &str) -> Option<u8> {
     }
 }
 
-unsafe fn read_cpus() -> Vec<TopoCpu> {
+fn read_cpus() -> Vec<TopoCpu> {
     let mut out = Vec::new();
-    let parent = IORegistryEntryFromPath(0, b"IODeviceTree:/cpus\0".as_ptr() as *const i8);
-    if parent == 0 {
-        return out;
-    }
-    let mut iter: u32 = 0;
-    if IORegistryEntryGetChildIterator(parent, b"IODeviceTree\0".as_ptr() as *const i8, &mut iter)
-        != 0
-    {
-        IOObjectRelease(parent);
-        return out;
-    }
-    loop {
-        let entry = IOIteratorNext(iter);
-        if entry == 0 {
-            break;
+    // SAFETY: both strings are NUL-terminated. The `/cpus` entry, the
+    // iterator over its children and every child are released exactly once,
+    // on the early return as well. Each property dictionary is owned here,
+    // read while it is alive and released once.
+    unsafe {
+        let parent = IORegistryEntryFromPath(0, b"IODeviceTree:/cpus\0".as_ptr() as *const i8);
+        if parent == 0 {
+            return out;
         }
-        let mut props = std::ptr::null_mut();
-        if IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) == 0
-            && !props.is_null()
+        let mut iter: u32 = 0;
+        if IORegistryEntryGetChildIterator(
+            parent,
+            b"IODeviceTree\0".as_ptr() as *const i8,
+            &mut iter,
+        ) != 0
         {
-            let dict = props as CFDictionaryRef;
-            let logical_cpu = prop_u32(dict, "logical-cpu-id").or_else(|| prop_u32(dict, "cpu-id"));
-            let cluster =
-                prop_u32(dict, "logical-cluster-id").or_else(|| prop_u32(dict, "cluster-id"));
-            let cluster_type = prop_first_byte(dict, "cluster-type");
-            if let (Some(logical_cpu), Some(cluster), Some(cluster_type)) =
-                (logical_cpu, cluster, cluster_type)
-            {
-                out.push(TopoCpu {
-                    logical_cpu,
-                    cluster,
-                    cluster_type: cluster_type.to_ascii_uppercase(),
-                });
-            }
-            cf_utils::cf_release(props as _);
+            IOObjectRelease(parent);
+            return out;
         }
-        IOObjectRelease(entry);
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+            let mut props = std::ptr::null_mut();
+            if IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) == 0
+                && !props.is_null()
+            {
+                let dict = props as CFDictionaryRef;
+                let logical_cpu =
+                    prop_u32(dict, "logical-cpu-id").or_else(|| prop_u32(dict, "cpu-id"));
+                let cluster =
+                    prop_u32(dict, "logical-cluster-id").or_else(|| prop_u32(dict, "cluster-id"));
+                let cluster_type = prop_first_byte(dict, "cluster-type");
+                if let (Some(logical_cpu), Some(cluster), Some(cluster_type)) =
+                    (logical_cpu, cluster, cluster_type)
+                {
+                    out.push(TopoCpu {
+                        logical_cpu,
+                        cluster,
+                        cluster_type: cluster_type.to_ascii_uppercase(),
+                    });
+                }
+                cf_utils::cf_release(props as _);
+            }
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(iter);
+        IOObjectRelease(parent);
     }
-    IOObjectRelease(iter);
-    IOObjectRelease(parent);
     out
 }
 

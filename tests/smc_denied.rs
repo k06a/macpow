@@ -49,4 +49,9 @@ fn cpu_and_memory_are_sampled_without_the_smc() {
         m.temperatures.is_empty() && m.fans.is_empty(),
         "SMC readings appeared although the SMC is denied"
     );
+    // The sampler says that nothing will come, so that a front end does not
+    // show the missing readings as still pending, nor as measured zeros.
+    assert!(m.smc.unavailable && m.smc.sampled && m.smc.temps_discovered);
+    assert!(!m.smc.system && !m.smc.backlight && !m.smc.ssd);
+    assert_eq!(m.sys_power_w, 0.0);
 }

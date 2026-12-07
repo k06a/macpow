@@ -1,6 +1,7 @@
 use crate::iokit_ffi::*;
 use crate::types::{FanInfo, TempSensor};
 use anyhow::{bail, Result};
+use std::time::{Duration, Instant};
 
 // ── SMC protocol structs (must match kernel layout exactly) ─────────────────
 
@@ -8,6 +9,31 @@ const KERNEL_INDEX_SMC: u32 = 2;
 const SMC_CMD_READ_KEYINFO: u8 = 9;
 const SMC_CMD_READ_BYTES: u8 = 5;
 const SMC_CMD_READ_INDEX: u8 = 8;
+/// `SmcKeyData::result` of a call that names a key the SMC does not have.
+const SMC_RESULT_KEY_NOT_FOUND: u8 = 0x84;
+
+/// Why an SMC call returned no data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmcCallError {
+    /// The kernel could not deliver the call (`kern_return_t`).
+    Kernel(i32),
+    /// The SMC has no such key.
+    KeyNotFound,
+    /// The SMC refused the call for another reason (`SmcKeyData::result`).
+    Smc(u8),
+}
+
+impl std::fmt::Display for SmcCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kernel(kr) => write!(f, "SMC call failed (0x{kr:x})"),
+            Self::KeyNotFound => write!(f, "SMC key not present"),
+            Self::Smc(code) => write!(f, "SMC refused the call (result 0x{code:02x})"),
+        }
+    }
+}
+
+impl std::error::Error for SmcCallError {}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -104,7 +130,8 @@ fn decode_f32(data_type: u32, payload: &[u8]) -> Option<f32> {
 pub struct RawSmcEntry {
     /// Four-character key name, e.g. "PSTR", "PBwo", "TC0c".
     pub key: String,
-    /// Four-character type tag, e.g. "flt", "sp78", "ui32" (trailing space stripped).
+    /// Four-character type tag as the SMC spells it, padding included:
+    /// "flt ", "sp78", "ui32", "ui8 ".
     pub data_type: String,
     /// Number of valid payload bytes (≤ 32).
     pub data_size: u32,
@@ -177,7 +204,7 @@ fn is_big_endian_key(key: &str) -> bool {
 ///   up to 4 bytes; a longer `hex_` blob has no single value)
 /// * `si8`/`si16`/`si32` – little-endian signed integer
 /// * `flag`     – 0/1 boolean (rendered as "true"/"false")
-/// * `pwm`      – 16-bit big-endian percentage of 0xFFFF
+/// * `pwm`      – 16-bit big-endian, as a percentage of 65536
 ///
 /// iSMC reads integers big-endian, the Intel SMC convention. On Apple Silicon
 /// most are little-endian: `B0CT` (battery cycle count, `ui16`) with bytes
@@ -353,8 +380,41 @@ pub struct DiscoveredTempKey {
 
 struct TempSensorSlot {
     spec: DiscoveredTempKey,
-    last_celsius: Option<f32>,
+    /// The last plausible reading and when it was taken.
+    last_good: Option<(f32, Instant)>,
 }
+
+impl TempSensorSlot {
+    /// What to report for this sensor after a read at `now` that returned
+    /// `fresh` (`None`: the read failed). A plausible value is reported and
+    /// remembered; otherwise the remembered one is reported as stale, until
+    /// it is older than [`TEMP_CACHE_MAX_AGE`].
+    fn reading(&mut self, fresh: Option<f32>, now: Instant) -> Option<TempSensor> {
+        let sensor = |value_celsius: f32, stale: bool| TempSensor {
+            key: self.spec.key.clone(),
+            category: self.spec.category.to_string(),
+            value_celsius,
+            stale,
+        };
+        if let Some(value) = fresh.filter(|v| *v > 0.0 && *v < 150.0) {
+            let reading = sensor(value, false);
+            self.last_good = Some((value, now));
+            return Some(reading);
+        }
+        match self.last_good {
+            Some((value, at)) if now.saturating_duration_since(at) <= TEMP_CACHE_MAX_AGE => {
+                Some(sensor(value, true))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How long the last good reading of a temperature sensor stands in for one
+/// that fails or is out of range. It bridges a read miss, which lasts a
+/// sample or two; a sensor that stays silent longer (its block was powered
+/// down) is left out rather than shown at a temperature it no longer has.
+const TEMP_CACHE_MAX_AGE: Duration = Duration::from_secs(10);
 
 /// The discovered temperature sensors that are read on every sample.
 ///
@@ -387,6 +447,9 @@ pub struct SmcConnection {
 
 impl SmcConnection {
     pub fn open() -> Result<Self> {
+        // SAFETY: the class name is NUL-terminated. `IOServiceGetMatchingService`
+        // consumes the matching dictionary, and the service handle it returns
+        // is released right after `IOServiceOpen`, on both of its outcomes.
         unsafe {
             let matching = IOServiceMatching(b"AppleSMC\0".as_ptr() as *const i8);
             if matching.is_null() {
@@ -440,7 +503,7 @@ impl SmcConnection {
                     .into_iter()
                     .map(|spec| TempSensorSlot {
                         spec,
-                        last_celsius: None,
+                        last_good: None,
                     })
                     .collect(),
             );
@@ -457,22 +520,35 @@ impl SmcConnection {
         self.uncategorized_temps = read;
     }
 
-    fn call(&self, input: &SmcKeyData) -> Result<SmcKeyData> {
-        unsafe {
-            let mut output = SmcKeyData::default();
-            let mut out_size = std::mem::size_of::<SmcKeyData>();
-            let kr = IOConnectCallStructMethod(
+    /// One call into the SMC. `Ok` only for a call the SMC itself answered:
+    /// the kernel reports success for any call it could deliver, and the SMC
+    /// then says in `result` whether it honoured it. The payload of a refused
+    /// call is all zeros, which would decode as a reading of 0. Measured on
+    /// an M5 Max: a key that does not exist returns `kr = 0` with
+    /// `result = 0x84`, a read with a wrong key size `kr = 0` with `0x89`.
+    fn call(&self, input: &SmcKeyData) -> std::result::Result<SmcKeyData, SmcCallError> {
+        let mut output = SmcKeyData::default();
+        let mut out_size = std::mem::size_of::<SmcKeyData>();
+        // SAFETY: `input` and `output` are `SmcKeyData`, the struct this
+        // selector of the AppleSMC user client takes and returns, and the
+        // sizes passed are their sizes. `self.conn` is open until `Drop`.
+        let kr = unsafe {
+            IOConnectCallStructMethod(
                 self.conn,
                 KERNEL_INDEX_SMC,
                 input as *const SmcKeyData as *const u8,
                 std::mem::size_of::<SmcKeyData>(),
                 &mut output as *mut SmcKeyData as *mut u8,
                 &mut out_size,
-            );
-            if kr != 0 {
-                bail!("SMC call failed (0x{:x})", kr);
-            }
-            Ok(output)
+            )
+        };
+        if kr != 0 {
+            return Err(SmcCallError::Kernel(kr));
+        }
+        match output.result {
+            0 => Ok(output),
+            SMC_RESULT_KEY_NOT_FOUND => Err(SmcCallError::KeyNotFound),
+            code => Err(SmcCallError::Smc(code)),
         }
     }
 
@@ -483,13 +559,22 @@ impl SmcConnection {
         let mut input = SmcKeyData::default();
         input.key = key;
         input.data8 = SMC_CMD_READ_KEYINFO;
-        let found = self
-            .call(&input)
-            .ok()
-            .map(|out| out.key_info)
-            .filter(|info| info.data_size > 0 && info.data_type != 0);
+        let found = match self.call(&input) {
+            Ok(out) => Some(out.key_info).filter(|info| info.data_size > 0 && info.data_type != 0),
+            Err(SmcCallError::KeyNotFound) => None,
+            // The call itself failed, which says nothing about the key.
+            // Remembering "absent" here would take the sensor away for as
+            // long as the process runs; ask again on the next reading.
+            Err(SmcCallError::Kernel(_) | SmcCallError::Smc(_)) => return None,
+        };
         self.key_info_cache.insert(key, found);
         found
+    }
+
+    /// Whether this Mac's SMC has `key`, whatever it reads at the moment.
+    /// `false` also while a failing call leaves that unknown.
+    pub fn has_key(&mut self, key_str: &str) -> bool {
+        self.lookup_key_info_opt(fourcc(key_str)).is_some()
     }
 
     fn read_key_info(&mut self, key: u32) -> Result<SmcKeyInfoData> {
@@ -612,12 +697,19 @@ impl SmcConnection {
 
     // ── temperatures ─────────────────────────────────────────────────────────
 
+    /// Whether the search for temperature keys has finished, with or without
+    /// finding any. Until then [`Self::read_temperatures`] returns nothing.
+    pub fn temps_discovered(&self) -> bool {
+        self.temp_slots.is_some()
+    }
+
     pub fn read_temperatures(&mut self) -> Vec<TempSensor> {
-        // Take the slot vector temporarily so `self.call` can run with zero
-        // per-tick cloning of key strings or HashMap lookups.
+        // Take the slot vector temporarily so that `self.call` can run while
+        // the slots are borrowed, without a key lookup per sensor.
         let Some(mut slots) = self.temp_slots.take() else {
             return Vec::new();
         };
+        let now = Instant::now();
         let mut result = Vec::with_capacity(slots.len());
         for slot in &mut slots {
             let mut input = SmcKeyData::default();
@@ -629,26 +721,8 @@ impl SmcConnection {
                 let size = (slot.spec.info.data_size as usize).min(out.bytes.len());
                 decode_f32(slot.spec.info.data_type, &out.bytes[..size])
             });
-            if let Some(val) = fresh {
-                if val > 0.0 && val < 150.0 {
-                    slot.last_celsius = Some(val);
-                    result.push(TempSensor {
-                        key: slot.spec.key.clone(),
-                        category: slot.spec.category.to_string(),
-                        value_celsius: val,
-                        stale: false,
-                    });
-                    continue;
-                }
-            }
-            // Read failed or value out of range — use cached value if available
-            if let Some(cached_val) = slot.last_celsius {
-                result.push(TempSensor {
-                    key: slot.spec.key.clone(),
-                    category: slot.spec.category.to_string(),
-                    value_celsius: cached_val,
-                    stale: true,
-                });
+            if let Some(sensor) = slot.reading(fresh, now) {
+                result.push(sensor);
             }
         }
         self.temp_slots = Some(slots);
@@ -682,19 +756,25 @@ impl SmcConnection {
         let num_fans = match self.cached_num_fans {
             Some(n) => n,
             None => {
-                let n = self
+                let read = self
                     .read_key_raw_opt("FNum")
                     .filter(|(info, _)| info.data_size >= 1)
-                    .map(|(_, bytes)| bytes[0] as u32)
-                    .unwrap_or(0);
-                self.cached_num_fans = Some(n);
-                n
+                    .map(|(_, bytes)| bytes[0] as u32);
+                // A count is remembered once it is known: read, or the SMC
+                // has no `FNum` at all. A read that merely failed is tried
+                // again, or the fans would be gone for good after one miss.
+                if read.is_some() || self.key_info_cache.get(&fourcc("FNum")) == Some(&None) {
+                    self.cached_num_fans = Some(read.unwrap_or(0));
+                }
+                read.unwrap_or(0)
             }
         };
 
         (0..num_fans.min(8))
             .filter_map(|i| {
-                let actual = self.read_f32_opt(&format!("F{}Ac", i))?;
+                let actual = self
+                    .read_f32_opt(&format!("F{}Ac", i))
+                    .filter(|rpm| rpm.is_finite())?;
                 let min = self.read_f32_opt(&format!("F{}Mn", i)).unwrap_or(0.0);
                 let max = self.read_f32_opt(&format!("F{}Mx", i)).unwrap_or(0.0);
                 let power = if max > 0.0 {
@@ -790,14 +870,31 @@ impl SmcConnection {
         }
     }
 
+    /// Reads a power key (watts). `None` for a key this Mac does not have, a
+    /// read that failed, and a value that is no power: one NaN or infinity
+    /// added to a session total would stay in it for good.
+    pub fn read_power_opt(&mut self, key_str: &str) -> Option<f32> {
+        self.read_f32_opt(key_str)
+            .filter(|watts| watts.is_finite() && *watts >= 0.0)
+    }
+
+    /// Whether this Mac has a NAND power rail, whatever it reads.
+    pub fn has_ssd_rail(&mut self) -> bool {
+        ["PHCR", "PH0R", "PHDR", "PH1R", "PSDR"]
+            .iter()
+            .any(|key| self.has_key(key))
+    }
+
     /// Read total system power from SMC `PSTR` key (watts). Returns 0 if unavailable.
     pub fn read_system_power(&mut self) -> f32 {
-        self.read_f32_opt("PSTR").unwrap_or(0.0)
+        self.read_power_opt("PSTR").unwrap_or(0.0)
     }
 }
 
 impl Drop for SmcConnection {
     fn drop(&mut self) {
+        // SAFETY: `self.conn` came from `IOServiceOpen` in `open`, is owned
+        // by this value alone and is closed nowhere else.
         unsafe {
             IOServiceClose(self.conn);
         }
@@ -810,6 +907,53 @@ mod tests {
 
     // Payload bytes in these tests were captured with `macpow --dump-smc` on a
     // MacBook Pro Mac17,7 (M5 Max).
+
+    #[test]
+    fn stale_temperature_stands_in_for_a_missed_read_only_for_a_while() {
+        let mut slot = TempSensorSlot {
+            spec: discovered(&["Tp00"]).remove(0),
+            last_good: None,
+        };
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+
+        // Nothing to fall back on yet: a miss reports nothing.
+        assert!(slot.reading(None, at(0)).is_none());
+
+        let fresh = slot.reading(Some(78.0), at(1)).unwrap();
+        assert_eq!((fresh.value_celsius, fresh.stale), (78.0, false));
+
+        // A failed read and an implausible value are both bridged, as stale.
+        for (missed, secs) in [(None, 2), (Some(0.0), 3), (Some(200.0), 11)] {
+            let cached = slot.reading(missed, at(secs)).unwrap();
+            assert_eq!(
+                (cached.value_celsius, cached.stale),
+                (78.0, true),
+                "at {secs} s"
+            );
+        }
+        // 10 s after the last good reading the sensor is no longer shown.
+        assert!(slot.reading(None, at(12)).is_none());
+        assert!(slot.reading(Some(0.0), at(600)).is_none());
+
+        // A good reading brings it back, and the bridging starts over.
+        assert!(!slot.reading(Some(41.5), at(601)).unwrap().stale);
+        assert!(slot.reading(None, at(611)).unwrap().stale);
+        assert!(slot.reading(None, at(612)).is_none());
+    }
+
+    #[test]
+    fn a_refused_call_is_an_error_and_names_its_reason() {
+        assert_eq!(SmcCallError::KeyNotFound.to_string(), "SMC key not present");
+        assert_eq!(
+            SmcCallError::Smc(0x89).to_string(),
+            "SMC refused the call (result 0x89)"
+        );
+        assert_eq!(
+            SmcCallError::Kernel(0xe00002c2u32 as i32).to_string(),
+            "SMC call failed (0xe00002c2)"
+        );
+    }
 
     #[test]
     fn type_tags_spell_their_names() {

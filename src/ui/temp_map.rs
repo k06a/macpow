@@ -2,14 +2,23 @@ use crate::smc::TEMP_CATEGORY_OTHER;
 use crate::types::TempSensor;
 use std::collections::BTreeMap;
 
-pub fn temps_by_category(temps: &[TempSensor]) -> BTreeMap<String, Vec<f32>> {
+/// The readings of one category of sensors.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CategoryTemps {
+    pub values: Vec<f32>,
+    /// At least one of the values is not from this sample: its sensor could
+    /// not be read and its last reading stands in (`TempSensor::stale`).
+    pub stale: bool,
+}
+
+pub fn temps_by_category(temps: &[TempSensor]) -> BTreeMap<String, CategoryTemps> {
     temps
         .iter()
         .filter(|t| t.category != TEMP_CATEGORY_OTHER)
         .fold(BTreeMap::new(), |mut m, t| {
-            m.entry(t.category.clone())
-                .or_default()
-                .push(t.value_celsius);
+            let entry: &mut CategoryTemps = m.entry(t.category.clone()).or_default();
+            entry.values.push(t.value_celsius);
+            entry.stale |= t.stale;
             m
         })
 }

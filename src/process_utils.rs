@@ -76,15 +76,125 @@ fn collect_output(child: &mut Child, deadline: Instant) -> Option<Output> {
     }
 }
 
-/// Sends `SIGTERM` to a positive process ID (`pid > 1`), returning `true` when
-/// the kernel accepted the signal.
-pub fn send_sigterm(pid: i32) -> bool {
-    if pid <= 1 {
+/// Runs `program` with `input` on its stdin and extra environment variables
+/// `env`, and reports whether it exited successfully within `timeout`. Its
+/// output is discarded. However it ends, no child is left behind, running
+/// or as a zombie.
+///
+/// Meant for small inputs (a clipboard text): the input is written before
+/// the wait starts, so one larger than the pipe buffer (64 KiB) is only
+/// bounded by `timeout` once the child has read it.
+pub fn feed_command_timeout(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: &[u8],
+    timeout: Duration,
+) -> bool {
+    use std::io::Write;
+
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
         return false;
+    };
+    let deadline = Instant::now() + timeout;
+    // Dropping the handle at the end of the statement closes the pipe, which
+    // is what tells the child that the input is complete.
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(input).is_ok());
+    let exited_ok = written
+        && loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(EXIT_POLL),
+                _ => break false,
+            }
+        };
+    if !exited_ok {
+        // Failed to take the input, still running, or exited with an error:
+        // make sure it is gone and reaped (both are no-ops after an exit).
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    exited_ok
+}
+
+/// Why [`send_sigterm`] sent nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalError {
+    /// The process has exited, or its pid has since been given to another
+    /// process: the one that was meant no longer exists.
+    Gone,
+    /// The process belongs to another user, or is one macpow never signals
+    /// (pid 0 and 1; non-positive pids would address whole process groups).
+    NotPermitted,
+    /// Any other failure, with its `errno`.
+    Os(i32),
+}
+
+impl SignalError {
+    fn from_errno(errno: Option<i32>) -> Self {
+        match errno {
+            Some(libc::ESRCH) => Self::Gone,
+            Some(libc::EPERM) => Self::NotPermitted,
+            other => Self::Os(other.unwrap_or(0)),
+        }
+    }
+}
+
+/// When the process that has `pid` now was started, as `proc_pid_rusage`
+/// reports it (`ri_proc_start_abstime`). Together with the pid this names one
+/// process: a pid is reused, a start time under the same pid is not.
+pub fn process_start_abstime(pid: i32) -> std::io::Result<u64> {
+    // SAFETY: an all-zero `rusage_info_v4` is a valid value of that plain C
+    // struct of integers.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a writable `rusage_info_v4`, the buffer the kernel
+    // fills for the flavor `RUSAGE_INFO_V4`.
+    let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.ri_proc_start_abstime)
+}
+
+/// Sends `SIGTERM` to the process that has `pid` and was started at
+/// `start_abstime` (as [`process_start_abstime`] reports it; 0 if unknown).
+///
+/// A pid shown on screen can belong to a different process by the time its
+/// row is acted on: the process exits and the pid is handed out again. So the
+/// start time is read once more here, immediately before the signal, and
+/// nothing is sent when it differs. macOS cannot signal by anything but a
+/// pid, so a reuse in the microseconds between that check and `kill` is
+/// still possible; what is ruled out is the far longer time a confirmation
+/// prompt stays on screen.
+pub fn send_sigterm(pid: i32, start_abstime: u64) -> Result<(), SignalError> {
+    if pid <= 1 {
+        return Err(SignalError::NotPermitted);
+    }
+    if start_abstime != 0 {
+        match process_start_abstime(pid) {
+            Ok(current) if current == start_abstime => {}
+            Ok(_) => return Err(SignalError::Gone),
+            Err(error) => return Err(SignalError::from_errno(error.raw_os_error())),
+        }
     }
     // SAFETY: `libc::kill` takes plain integers (`pid_t` and `SIGTERM`) and has
     // no memory safety preconditions.
-    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        Err(SignalError::from_errno(errno))
+    }
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -110,10 +220,75 @@ extern "C" {
     fn LMGetKbdType() -> u8;
 }
 
-/// Maps any non-ASCII key character produced by the user's active macOS input
-/// source (Hebrew, Arabic, Ukrainian, Greek, Georgian, Armenian, Thai, etc.)
-/// back to the physical ANSI shortcut key via Carbon `UCKeyTranslate`.
-pub fn tis_lookup_physical_ascii(target: char) -> Option<char> {
+/// What the active keyboard layout says about a typed character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutKey {
+    /// The key that types the character, named by the character macpow binds
+    /// to that key on an ANSI keyboard (`q` for the key left of W, whatever
+    /// the layout prints on it). `None`: none of macpow's keys types it.
+    pub ascii: Option<char>,
+    /// Whether the layout types Latin letters with its letter keys (ABC,
+    /// Dvorak, AZERTY, German …) as opposed to another script.
+    pub latin_layout: bool,
+}
+
+/// The virtual key codes of the keys macpow binds, with the ASCII character
+/// of the key on an ANSI keyboard: unshifted, and shifted where the shifted
+/// character is bound too (`\0`: it is not).
+const VK_TO_ASCII: &[(u16, char, char)] = &[
+    (0, 'a', 'a'),
+    (11, 'b', 'b'),
+    (8, 'c', 'c'),
+    (2, 'd', 'd'),
+    (14, 'e', 'e'),
+    (3, 'f', 'f'),
+    (5, 'g', 'g'),
+    (4, 'h', 'h'),
+    (34, 'i', 'i'),
+    (38, 'j', 'j'),
+    (40, 'k', 'k'),
+    (37, 'l', 'l'),
+    (46, 'm', 'm'),
+    (45, 'n', 'n'),
+    (31, 'o', 'o'),
+    (35, 'p', 'p'),
+    (12, 'q', 'q'),
+    (15, 'r', 'r'),
+    (1, 's', 's'),
+    (17, 't', 't'),
+    (32, 'u', 'u'),
+    (9, 'v', 'v'),
+    (13, 'w', 'w'),
+    (7, 'x', 'x'),
+    (16, 'y', 'y'),
+    (6, 'z', 'z'),
+    (44, '/', '?'),
+    (24, '=', '+'),
+    (27, '-', '-'),
+    // The tab keys 1 to 5 (kVK_ANSI_1 … kVK_ANSI_5; 22 is the 6 key).
+    (18, '1', '\0'),
+    (19, '2', '\0'),
+    (20, '3', '\0'),
+    (21, '4', '\0'),
+    (23, '5', '\0'),
+];
+/// The first 26 entries of [`VK_TO_ASCII`] are the letter keys.
+const LETTER_KEYS: usize = 26;
+
+/// One keyboard layout as macpow needs it: what each bound key types.
+struct LayoutTable {
+    /// (what the key types, lower-cased; the ASCII character of the key)
+    typed: Vec<(String, char)>,
+    latin: bool,
+}
+
+/// Looks up `target`, a character that was typed, in the active macOS
+/// keyboard layout (Carbon `UCKeyTranslate`): which of macpow's keys types
+/// it, and whether the layout is a Latin one.
+///
+/// `None` when the layout cannot be asked: off the main thread (the Text
+/// Input Source calls must run there), or when it has no key table.
+pub fn layout_key(target: char) -> Option<LayoutKey> {
     // SAFETY: `pthread_main_np()` has no preconditions; Carbon's TIS APIs assert
     // the main dispatch queue (`pthread_main_np() == 1`), which holds on the TUI
     // thread and returns `None` cleanly on worker test threads.
@@ -121,40 +296,11 @@ pub fn tis_lookup_physical_ascii(target: char) -> Option<char> {
         return None;
     }
     std::thread_local! {
-        static CACHE: std::cell::RefCell<(usize, Vec<(String, char)>)> =
-            const { std::cell::RefCell::new((0, Vec::new())) };
+        // The table of the layout whose data sits at the address in `.0`.
+        static CACHE: std::cell::RefCell<(usize, LayoutTable)> = const {
+            std::cell::RefCell::new((0, LayoutTable { typed: Vec::new(), latin: false }))
+        };
     }
-    const VK_TO_ASCII: &[(u16, char, char)] = &[
-        (0, 'a', 'a'),
-        (11, 'b', 'b'),
-        (8, 'c', 'c'),
-        (2, 'd', 'd'),
-        (14, 'e', 'e'),
-        (3, 'f', 'f'),
-        (5, 'g', 'g'),
-        (4, 'h', 'h'),
-        (34, 'i', 'i'),
-        (38, 'j', 'j'),
-        (40, 'k', 'k'),
-        (37, 'l', 'l'),
-        (46, 'm', 'm'),
-        (45, 'n', 'n'),
-        (31, 'o', 'o'),
-        (35, 'p', 'p'),
-        (12, 'q', 'q'),
-        (15, 'r', 'r'),
-        (1, 's', 's'),
-        (17, 't', 't'),
-        (32, 'u', 'u'),
-        (9, 'v', 'v'),
-        (13, 'w', 'w'),
-        (7, 'x', 'x'),
-        (16, 'y', 'y'),
-        (6, 'z', 'z'),
-        (44, '/', '?'),
-        (24, '=', '+'),
-        (27, '-', '-'),
-    ];
     let target_low: String = target.to_lowercase().collect();
     // SAFETY: `src` is owned via the Create/Copy rule and released before return;
     // `data` is borrowed from `src` and remains valid for the duration of this block,
@@ -173,11 +319,17 @@ pub fn tis_lookup_physical_ascii(target: char) -> Option<char> {
                     let mut guard = cell.borrow_mut();
                     if guard.0 != ptr_addr {
                         guard.0 = ptr_addr;
-                        guard.1.clear();
+                        guard.1.typed.clear();
+                        guard.1.latin = false;
                         let kbd_type = LMGetKbdType() as u32;
-                        for &(vk, unshifted_out, shifted_out) in VK_TO_ASCII {
+                        for (index, &(vk, unshifted_out, shifted_out)) in
+                            VK_TO_ASCII.iter().enumerate()
+                        {
                             for (mod_state, mapped) in [(0u32, unshifted_out), (2u32, shifted_out)]
                             {
+                                if mapped == '\0' {
+                                    continue;
+                                }
                                 let mut dead: u32 = 0;
                                 let mut len: usize = 0;
                                 let mut utf16 = [0u16; 4];
@@ -196,16 +348,29 @@ pub fn tis_lookup_physical_ascii(target: char) -> Option<char> {
                                 if rc == 0 && len > 0 {
                                     let s =
                                         String::from_utf16_lossy(&utf16[..len.min(utf16.len())]);
-                                    guard.1.push((s.to_lowercase(), mapped));
+                                    // A letter key that types a Latin letter
+                                    // makes this a Latin layout.
+                                    if index < LETTER_KEYS
+                                        && mod_state == 0
+                                        && s.len() == 1
+                                        && s.as_bytes()[0].is_ascii_alphabetic()
+                                    {
+                                        guard.1.latin = true;
+                                    }
+                                    guard.1.typed.push((s.to_lowercase(), mapped));
                                 }
                             }
                         }
                     }
-                    guard
-                        .1
-                        .iter()
-                        .find(|(low, _)| *low == target_low)
-                        .map(|(_, ch)| *ch)
+                    Some(LayoutKey {
+                        ascii: guard
+                            .1
+                            .typed
+                            .iter()
+                            .find(|(low, _)| *low == target_low)
+                            .map(|(_, ch)| *ch),
+                        latin_layout: guard.1.latin,
+                    })
                 })
             } else {
                 None
@@ -301,6 +466,163 @@ mod tests {
         let out = sh("exec >&-; exec /bin/sleep 60", Duration::from_millis(300));
         assert!(out.is_none());
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// A child that sleeps until it is signalled; killed and reaped on drop.
+    struct Sleeper(Child);
+
+    impl Sleeper {
+        fn spawn() -> Self {
+            let child = Command::new("/bin/sleep")
+                .arg("600")
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn /bin/sleep");
+            Self(child)
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+
+        fn is_running(&mut self) -> bool {
+            matches!(self.0.try_wait(), Ok(None))
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn sigterm_reaches_only_the_process_that_was_meant() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = Sleeper::spawn();
+        let pid = child.pid();
+        let started = process_start_abstime(pid).expect("our own child is readable");
+        assert_ne!(started, 0);
+
+        // The pid is right but the start time is that of an earlier owner of
+        // it: the process the caller saw is gone, and this one is left alone.
+        assert_eq!(send_sigterm(pid, started - 1), Err(SignalError::Gone));
+        assert!(
+            child.is_running(),
+            "a process that was not meant got the signal"
+        );
+
+        assert_eq!(send_sigterm(pid, started), Ok(()));
+        let status = child.0.wait().expect("wait for the child");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        // Reaped: the pid names nothing, with or without a start time to check.
+        assert_eq!(send_sigterm(pid, started), Err(SignalError::Gone));
+        assert_eq!(send_sigterm(pid, 0), Err(SignalError::Gone));
+    }
+
+    /// A file in the temporary directory, removed on drop.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str) -> Self {
+            let name = format!("macpow-test-{tag}-{}", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 temp dir")
+        }
+
+        fn read(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap_or_default()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn fed_command_gets_the_input_and_the_environment() {
+        let out = TempFile::new("feed-out");
+        // `$0` is the output file: stdin first, then the variable.
+        let ok = feed_command_timeout(
+            "/bin/sh",
+            &[
+                "-c",
+                "cat > \"$0\"; printf '|%s' \"$LC_ALL\" >> \"$0\"",
+                out.path(),
+            ],
+            &[("LC_ALL", "en_US.UTF-8")],
+            "≈ 1.5 W — total".as_bytes(),
+            TIMEOUT,
+        );
+        assert!(ok);
+        assert_eq!(out.read(), "≈ 1.5 W — total|en_US.UTF-8");
+    }
+
+    #[test]
+    fn fed_command_that_fails_or_hangs_is_reported_and_reaped() {
+        assert!(!feed_command_timeout(
+            "/bin/sh",
+            &["-c", "cat >/dev/null; exit 3"],
+            &[],
+            b"x",
+            TIMEOUT
+        ));
+        assert!(!feed_command_timeout(
+            "/nonexistent/macpow-test-program",
+            &[],
+            &[],
+            b"x",
+            TIMEOUT
+        ));
+
+        // Reads its input and then never exits: given up on at the timeout.
+        let pid_file = TempFile::new("feed-pid");
+        let started = Instant::now();
+        let ok = feed_command_timeout(
+            "/bin/sh",
+            &[
+                "-c",
+                "echo $$ > \"$0\"; cat >/dev/null; exec /bin/sleep 60",
+                pid_file.path(),
+            ],
+            &[],
+            b"x",
+            Duration::from_millis(500),
+        );
+        assert!(!ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: libc::pid_t = pid_file
+            .read()
+            .trim()
+            .parse()
+            .expect("the child wrote its pid");
+        // SAFETY: signal 0 delivers nothing, it only reports whether `pid`
+        // names a process. A killed and reaped child no longer does.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child {pid} is alive");
+    }
+
+    #[test]
+    fn sigterm_is_never_sent_to_init_or_to_process_groups() {
+        // kill(0) and kill(-1) address every process of the group or user.
+        for pid in [1, 0, -1, i32::MIN] {
+            assert_eq!(
+                send_sigterm(pid, 0),
+                Err(SignalError::NotPermitted),
+                "pid {pid}"
+            );
+        }
     }
 
     #[test]

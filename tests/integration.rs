@@ -274,43 +274,82 @@ fn battery_info_valid() {
 
 // ── Full sampler tick ────────────────────────────────────────────────────────
 
+/// The first snapshot of the sampler that satisfies `ready`.
+///
+/// A sampler starts with a snapshot of zeros and fills it in as its sources
+/// publish. A range check on that first snapshot passes without any source
+/// having been read (0 is inside every range), so each test below waits for
+/// the source it is about. Fails if that takes more than 10 s.
+fn snapshot_when(
+    sampler: &metrics::Sampler,
+    what: &str,
+    ready: impl Fn(&Metrics) -> bool,
+) -> Metrics {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let m = sampler.snapshot();
+        if ready(&m) {
+            return m;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sampler did not publish {what} within 10 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
-fn sampler_first_tick_no_panic() {
+fn sampler_starts_without_waiting_for_its_sources() {
+    let started = std::time::Instant::now();
     let sampler = metrics::Sampler::new(500);
     let m = sampler.snapshot();
-    // First tick should now have SoC data (pre-sampled in new())
+    // What `Sampler::new` reads itself is there at once ...
+    assert!(m.dram_gb > 0, "installed memory is read at start-up");
+    // ... and nothing of what the source threads publish is waited for:
+    // their first reads take longer than this whole call may.
     assert!(
-        m.soc.total_w >= 0.0,
-        "First tick SoC should be non-negative"
-    );
-    assert!(
-        m.sys_power_w >= 0.0,
-        "First tick sys_power should be non-negative"
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "Sampler::new and the first snapshot took {:?}",
+        started.elapsed()
     );
 }
 
 #[test]
-#[ignore] // run with: cargo test -- --ignored (needs exclusive IOReport access)
-fn sampler_second_tick_has_power() {
-    let sampler = metrics::Sampler::new(500);
-    // Wait for async source threads to populate data
-    std::thread::sleep(std::time::Duration::from_millis(3000));
-    let m = sampler.snapshot();
-
-    // SoC should now have real data
+fn sampler_publishes_soc_and_system_power() {
+    let sampler = metrics::Sampler::new(250);
+    let m = snapshot_when(&sampler, "SoC power and the SMC", |m| {
+        m.smc.sampled && !m.soc.ecpu_clusters.is_empty() && m.soc.total_w > 0.0
+    });
     assert!(
-        m.soc.total_w > 0.0,
-        "Should have non-zero SoC power after 1.5s"
+        m.soc.total_w < MAX_SOC_W,
+        "SoC power {} W out of range",
+        m.soc.total_w
     );
-    assert!(m.soc.total_w < MAX_SOC_W);
-    assert!(m.sys_power_w > 0.0, "PSTR should be non-zero");
-    assert!(m.sys_power_w < MAX_SYS_W);
+    assert!(
+        !m.smc.unavailable,
+        "the SMC opens on Apple Silicon hardware"
+    );
+    assert!(m.smc.system, "every Apple Silicon Mac seen so far has PSTR");
+    assert!(
+        m.sys_power_w > 0.0 && m.sys_power_w < MAX_SYS_W,
+        "system power {} W out of range",
+        m.sys_power_w
+    );
 }
 
 #[test]
 fn sampler_display_brightness_in_range() {
-    let sampler = metrics::Sampler::new(500);
-    let m = sampler.snapshot();
+    let sampler = metrics::Sampler::new(250);
+    let m = snapshot_when(&sampler, "the display", |m| m.published.display);
+    if metrics::read_display_brightness().is_none() {
+        // No built-in panel (a desktop Mac, a closed lid): nothing is read.
+        assert!(!m.display.available);
+        assert_eq!(m.display.estimated_power_w, 0.0);
+        eprintln!("no readable display brightness here: only the absence was checked");
+        return;
+    }
+    let m = snapshot_when(&sampler, "the display brightness", |m| m.display.available);
     assert!(
         m.display.brightness_pct >= 0.0 && m.display.brightness_pct <= 100.0,
         "Display brightness {} out of range",
@@ -321,28 +360,34 @@ fn sampler_display_brightness_in_range() {
         "Display power {} out of range",
         m.display.estimated_power_w
     );
+    assert!(m.display.max_nits > 0.0, "a panel has a maximum brightness");
+    assert!(m.display.width_px > 0 && m.display.height_px > 0);
 }
 
 #[test]
 fn sampler_keyboard_brightness_in_range() {
-    let sampler = metrics::Sampler::new(500);
-    let m = sampler.snapshot();
+    let sampler = metrics::Sampler::new(250);
+    let m = snapshot_when(&sampler, "the keyboard backlight", |m| m.published.keyboard);
     assert!(
         m.keyboard.brightness_pct >= 0.0 && m.keyboard.brightness_pct <= 100.0,
         "Keyboard brightness {} out of range",
         m.keyboard.brightness_pct
     );
+    // The power is the model of that brightness, not a number of its own.
+    let expected = m.keyboard.brightness_pct / 100.0 * metrics::MAX_KEYBOARD_W;
     assert!(
-        m.keyboard.estimated_power_w >= 0.0 && m.keyboard.estimated_power_w <= MAX_KEYBOARD_W,
-        "Keyboard power {} out of range",
-        m.keyboard.estimated_power_w
+        (m.keyboard.estimated_power_w - expected).abs() < 1e-4
+            && m.keyboard.estimated_power_w <= MAX_KEYBOARD_W,
+        "Keyboard power {} W at {} % brightness",
+        m.keyboard.estimated_power_w,
+        m.keyboard.brightness_pct
     );
 }
 
 #[test]
 fn sampler_audio_power_in_range() {
-    let sampler = metrics::Sampler::new(500);
-    let m = sampler.snapshot();
+    let sampler = metrics::Sampler::new(250);
+    let m = snapshot_when(&sampler, "audio", |m| m.published.audio);
     assert!(
         m.audio.estimated_power_w >= 0.0 && m.audio.estimated_power_w <= MAX_AUDIO_W,
         "Audio power {} out of range",
@@ -359,14 +404,25 @@ fn sampler_audio_power_in_range() {
 
 #[test]
 fn sampler_fan_power_in_range() {
-    let sampler = metrics::Sampler::new(500);
-    let m = sampler.snapshot();
+    let sampler = metrics::Sampler::new(250);
+    let m = snapshot_when(&sampler, "the SMC", |m| m.smc.sampled);
+    // The sampler lists the fans the SMC has, no more and no fewer.
+    let direct = SmcConnection::open().unwrap().read_fans();
+    assert_eq!(
+        m.fans.iter().map(|f| f.id).collect::<Vec<_>>(),
+        direct.iter().map(|f| f.id).collect::<Vec<_>>()
+    );
     m.fans.iter().for_each(|fan| {
         assert!(
             fan.estimated_power_w >= 0.0 && fan.estimated_power_w <= MAX_FAN_W,
             "Fan {} power {} out of range",
             fan.name,
             fan.estimated_power_w
+        );
+        assert!(
+            fan.max_rpm > 0.0,
+            "Fan {} reports no maximum speed",
+            fan.name
         );
     });
 }
@@ -395,9 +451,9 @@ fn fan_power_cubic_model() {
 }
 
 #[test]
-fn audio_power_model_muted_zero() {
-    let sampler = metrics::Sampler::new(500);
-    let a = sampler.snapshot().audio;
+fn audio_power_follows_its_model() {
+    let sampler = metrics::Sampler::new(250);
+    let a = snapshot_when(&sampler, "audio", |m| m.published.audio).audio;
     let effective_volume = if a.muted {
         0.0
     } else {

@@ -2,7 +2,8 @@
 //! the kernel accounts CPU energy per task. Run with
 //! `cargo test --test process_energy`.
 
-use macpow::process_power::{read_all_process_energy, ProcessTracker};
+use macpow::process_power::{read_all_process_energy, read_gpu_clients, ProcessTracker};
+use std::collections::BTreeSet;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,64 @@ fn in_vm() -> bool {
         )
     };
     rc == 0 && value != 0
+}
+
+/// The pids that `ioreg` lists as GPU clients with accumulated GPU time: a
+/// second reading of the registry entries `read_gpu_clients` walks, taken by
+/// a different route (ioreg finds them by class name over the whole plane).
+fn ioreg_gpu_client_pids() -> BTreeSet<i32> {
+    let output = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "AGXDeviceUserClient", "-d", "1"])
+        .output()
+        .expect("run /usr/sbin/ioreg");
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    let mut pids = BTreeSet::new();
+    // One block per client, opened by its "+-o AGXDeviceUserClient" line.
+    for block in text.split("+-o ").skip(1) {
+        let has_gpu_time = block
+            .split("\"accumulatedGPUTime\"=")
+            .skip(1)
+            .any(|rest| rest.starts_with(|c: char| ('1'..='9').contains(&c)));
+        let pid = block
+            .split("\"IOUserClientCreator\" = \"pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse::<i32>().ok());
+        if let (true, Some(pid)) = (has_gpu_time, pid) {
+            pids.insert(pid);
+        }
+    }
+    pids
+}
+
+#[test]
+fn gpu_clients_are_read_from_the_accelerator() {
+    let listed = ioreg_gpu_client_pids();
+    if listed.is_empty() {
+        eprintln!("skipped: ioreg lists no GPU client with GPU time (VM or no AGX accelerator)");
+        return;
+    }
+    let clients = read_gpu_clients();
+    assert!(
+        !clients.is_empty(),
+        "ioreg lists {} GPU clients with GPU time, read_gpu_clients found none",
+        listed.len()
+    );
+    for (pid, (_, gpu_ns)) in &clients {
+        assert!(*pid > 0 && *gpu_ns > 0, "pid {pid} with {gpu_ns} ns");
+    }
+    // Processes start and exit between the two readings, so the sets need not
+    // be equal, but nearly all of what ioreg saw must be there.
+    let found = listed
+        .iter()
+        .filter(|pid| clients.contains_key(pid))
+        .count();
+    assert!(
+        found * 10 >= listed.len() * 8,
+        "only {found} of the {} GPU clients ioreg lists were read",
+        listed.len()
+    );
 }
 
 #[test]

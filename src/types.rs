@@ -60,6 +60,13 @@ pub struct Metrics {
     pub swap_out_bps: f64,
     #[serde(skip)]
     pub smc_rails: SmcRails,
+    /// Which power sensors the SMC of this Mac has, so that a reading of 0 W
+    /// can be told from a sensor that does not exist.
+    #[serde(skip)]
+    pub smc: SmcSensors,
+    /// Which sources have run at least once (see [`PublishedSources`]).
+    #[serde(skip)]
+    pub published: PublishedSources,
     pub fans: Vec<FanInfo>,
     pub temperatures: Vec<TempSensor>,
     pub sys_power_w: f32,
@@ -125,7 +132,16 @@ pub struct CumulativeTotals {
     pub ssd_smc_wh: f64,
     pub ssd_bank0_wh: f64,
     pub ssd_bank1_wh: f64,
+    /// Energy into the VRM / PMIC stages, integrated only while the VRM loss
+    /// can be told ([`Metrics::vrm_loss_known`]).
     pub vrm_input_wh: f64,
+    /// Energy of all SoC rails ([`Self::soc_all_wh`]) over that same time.
+    /// The VRM loss of a session is the difference of the two, taken after
+    /// integrating: the difference of two rectified samples would be biased.
+    pub vrm_soc_wh: f64,
+    /// Input energy of each stage, over the same time as `vrm_input_wh` (of
+    /// which they are the parts). A stage has no loss sensor of its own; its
+    /// share of the loss is modelled as its share of the input.
     pub vrm_psvr_wh: f64,
     pub vrm_3v8_wh: f64,
     pub vrm_ppmc_wh: f64,
@@ -134,16 +150,17 @@ pub struct CumulativeTotals {
     pub wifi_smc_wh: f64,
     pub wifi_est_wh: f64,
     pub usb_smc_wh: f64,
+    /// Energy the USB-C ports sourced, by the port controllers' own power
+    /// readings (`usb_power_out_w`): the measured USB energy of a Mac without
+    /// a `PUSB` rail.
+    pub usb_out_wh: f64,
     pub bluetooth_wh: f64,
     pub sys_wh: f64,
-    /// Net signed battery energy in Wh: positive = drained from battery,
-    /// negative = charged into battery.
-    pub battery_net_wh: f64,
+    /// Energy that left the battery and energy that entered it, each by the
+    /// sign of the gauge's current (not by whether an adapter is attached).
     pub battery_drained_wh: f64,
     pub battery_charged_wh: f64,
     pub adapter_smc_wh: f64,
-    pub net_down_bytes: u64,
-    pub net_up_bytes: u64,
     pub eth_down_bytes: u64,
     pub eth_up_bytes: u64,
     pub wifi_down_bytes: u64,
@@ -156,6 +173,35 @@ pub struct CumulativeTotals {
     pub usb_device_rates: std::collections::HashMap<u32, (f64, f64)>,
     /// Cumulative Wh per unidentified sourcing USB port keyed by `port_index`.
     pub usb_port_wh: std::collections::HashMap<u32, f64>,
+}
+
+impl CumulativeTotals {
+    /// Energy of every rail in `SocPower::total_w`, the same terms as
+    /// `SocPower::compute_total`.
+    pub fn soc_all_wh(&self) -> f64 {
+        self.cpu_wh
+            + self.gpu_wh
+            + self.ane_wh
+            + self.dram_wh
+            + self.gpu_sram_wh
+            + self.isp_wh
+            + self.display_soc_wh
+            + self.display_ext_wh
+            + self.pcie_wh
+            + self.media_wh
+            + self.fabric_wh
+    }
+
+    /// Adds `amount` to slot `index` of a per-item total (one per core, fan
+    /// or ANE part), growing the list when the item is new. The list never
+    /// shrinks: an item missing from one sample (a fan whose read failed)
+    /// keeps what it has accumulated.
+    pub fn add_to_slot(slots: &mut Vec<f64>, index: usize, amount: f64) {
+        if slots.len() <= index {
+            slots.resize(index + 1, 0.0);
+        }
+        slots[index] += amount;
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -541,28 +587,134 @@ pub struct SmcRails {
     pub audio_rail_w: Option<f32>,
 }
 
+/// The sources whose first result cannot be told from "not read yet" by
+/// looking at it: a display at 0 % brightness, a keyboard backlight that is
+/// off and silent audio are what the snapshot holds before they were ever
+/// read. Each flag is set when its source has run once, whatever it found.
+/// (The other sources show it themselves: `SmcSensors::sampled`, a SoC with
+/// clusters, a CPU usage list that is not empty.)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishedSources {
+    pub display: bool,
+    pub keyboard: bool,
+    pub audio: bool,
+}
+
+/// What the SMC of this Mac offers, taken from its key table rather than from
+/// what the keys read at the moment: a backlight that is off and a Mac without
+/// a backlight sensor both read 0 W, and only the first is a measurement.
+///
+/// A [`Metrics`] built by hand leaves all of this `false`. The accessors below
+/// therefore also accept a reading above zero as proof that its sensor exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SmcSensors {
+    /// The SMC thread has published its first reading. Until then an empty
+    /// fan list means "not read yet", afterwards "this Mac has no fans".
+    pub sampled: bool,
+    /// The search for temperature keys has finished. Until then an empty
+    /// temperature list means "still looking".
+    pub temps_discovered: bool,
+    /// The SMC could not be opened (virtual machine, sandbox): nothing will
+    /// be read from it for as long as this process runs.
+    pub unavailable: bool,
+    /// `PSTR`, the power of the whole system.
+    pub system: bool,
+    /// `PBwo` or `PDBR`, the display backlight.
+    pub backlight: bool,
+    /// `PDTR`, the power adapter.
+    pub adapter: bool,
+    /// `wiPm`, the Wi-Fi module.
+    pub wifi: bool,
+    /// `PUSB`, the USB ports.
+    pub usb: bool,
+    /// The NAND rails (`PHCR`/`PH0R`, `PHDR`/`PH1R`) or `PSDR`.
+    pub ssd: bool,
+}
+
 impl Metrics {
-    /// Net VRM / PMIC conversion & SoC board-rail watts outside `soc.total_w`.
-    /// Returns `0.0` when `soc.total_w` has not published yet or omits gated
-    /// rails (`rails_unavailable` / `cpu_unavailable`, e.g. a brand-new SoC running
-    /// on PMP + AGX before CLPC hashes exist), so unmeasured DRAM/ANE/Fabric power
-    /// is never misreported as VRM heat loss.
+    /// Whether the VRM loss can be told from the readings: the SoC has
+    /// published, and `soc.total_w` covers every rail the VRM feeds. With gated
+    /// rails (`rails_unavailable` / `cpu_unavailable`, e.g. a brand-new SoC
+    /// running on PMP + AGX before CLPC hashes exist) the difference would
+    /// book unmeasured DRAM/ANE/Fabric power as VRM heat.
+    ///
+    /// The sampler integrates the VRM input energy under the same condition,
+    /// so the energy and the power of the loss always cover the same time.
+    pub fn vrm_loss_known(&self) -> bool {
+        (self.soc.total_w > 0.0 || !self.soc.ecpu_clusters.is_empty())
+            && !self.soc.rails_unavailable
+            && !self.soc.cpu_unavailable
+    }
+
+    /// Net VRM / PMIC conversion & SoC board-rail watts outside `soc.total_w`;
+    /// `0.0` while [`Self::vrm_loss_known`] does not hold.
     pub fn vrm_loss_w(&self) -> f32 {
-        if (self.soc.total_w <= 0.0 && self.soc.ecpu_clusters.is_empty())
-            || self.soc.rails_unavailable
-            || self.soc.cpu_unavailable
-        {
+        if !self.vrm_loss_known() {
             return 0.0;
         }
         (self.smc_rails.vrm_input_w - self.soc.total_w).max(0.0)
     }
 
+    /// SSD power and whether it is measured. A Mac with NAND rails keeps its
+    /// measured value when they read 0 W.
     pub fn effective_ssd_w(&self) -> (f32, bool) {
-        if self.smc_rails.ssd_rail_w > 0.0 {
+        if self.smc.ssd || self.smc_rails.ssd_rail_w > 0.0 {
             (self.smc_rails.ssd_rail_w, true)
         } else {
             (self.ssd_power_w, false)
         }
+    }
+
+    /// Whether the backlight power is an SMC reading (`backlight_power_w`)
+    /// rather than the brightness model.
+    pub fn backlight_measured(&self) -> bool {
+        self.smc.backlight || self.backlight_power_w > 0.0
+    }
+
+    /// Whether the adapter power is an SMC reading (`adapter_power_w`).
+    pub fn adapter_measured(&self) -> bool {
+        self.smc.adapter || self.adapter_power_w > 0.0
+    }
+
+    /// Whether the Wi-Fi power is an SMC reading (`wifi_power_w`) rather than
+    /// the link model.
+    pub fn wifi_measured(&self) -> bool {
+        self.smc.wifi || self.wifi_power_w > 0.0
+    }
+
+    /// Whether the total USB power is an SMC reading (`usb_power_smc_w`).
+    pub fn usb_rail_measured(&self) -> bool {
+        self.smc.usb || self.usb_power_smc_w > 0.0
+    }
+
+    /// Power leaving the battery (positive) or entering it (negative) as the
+    /// TUI shows it, and whether that is the gauge's own reading.
+    ///
+    /// `battery.drain_w` is the gauge's V × I. The gauge publishes a new
+    /// reading rarely (measured on an M5 Max: once a minute on its adapter;
+    /// on battery two readings 17 s apart, then none for over 46 s), so
+    /// while the Mac runs on its battery the display follows the SMC system
+    /// power: with no adapter attached the battery supplies all of it. That
+    /// is a model of the battery's draw, not a reading of it, and is marked
+    /// as an estimate. Session energy and `--json` keep the gauge reading.
+    pub fn battery_flow_w(&self) -> (f32, bool) {
+        if self.battery.present
+            && !self.battery.external_connected
+            && self.smc.system
+            && self.sys_power_w > 0.0
+        {
+            (self.sys_power_w, false)
+        } else {
+            (self.battery.drain_w as f32, true)
+        }
+    }
+
+    /// Whether the battery is shown as draining: power leaves it, or nothing
+    /// flows and no adapter is attached. The direction of the flow decides,
+    /// not the adapter: a battery can discharge on its adapter.
+    pub fn battery_discharging(&self) -> bool {
+        let (flow_w, _) = self.battery_flow_w();
+        flow_w > 0.0 || (flow_w == 0.0 && !self.battery.external_connected)
     }
 
     pub fn effective_keyboard_w(&self) -> (f32, bool) {
@@ -579,6 +731,9 @@ impl Metrics {
         }
     }
 
+    /// Fan power, and whether any fan contributes a measured value. That flag
+    /// selects the accumulator the sum goes into; whether the sum may be shown
+    /// as exact is [`Self::fans_all_measured`].
     pub fn effective_fans_w(&self) -> (f32, bool) {
         let any_measured = self.fans.iter().any(|f| f.smc_power_w.is_some());
         let sum = self
@@ -587,6 +742,14 @@ impl Metrics {
             .map(|f| f.smc_power_w.unwrap_or(f.estimated_power_w))
             .sum();
         (sum, any_measured)
+    }
+
+    /// Whether the fan power holds no modelled share: every fan is measured,
+    /// or the model of an unmeasured one is 0 W (it stands still).
+    pub fn fans_all_measured(&self) -> bool {
+        self.fans
+            .iter()
+            .all(|f| f.smc_power_w.is_some() || f.estimated_power_w == 0.0)
     }
 
     /// Non-fan, non-keyboard portion of the 5V system rail (`PP5V_S2`: retimers, HDMI, HID).

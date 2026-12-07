@@ -9,82 +9,91 @@ use core_foundation_sys::number::CFNumberRef;
 // ── USB / Thunderbolt enumeration ────────────────────────────────────────────
 
 pub fn list_usb_devices() -> Vec<UsbDevice> {
-    unsafe { list_usb_inner().unwrap_or_default() }
+    list_usb_inner().unwrap_or_default()
 }
 
-unsafe fn list_usb_inner() -> Option<Vec<UsbDevice>> {
-    let matching = IOServiceMatching(b"IOUSBHostDevice\0".as_ptr() as *const i8);
-    if matching.is_null() {
-        return None;
-    }
-
-    let mut iter: u32 = 0;
-    if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-        return None;
-    }
-
-    // Collect all entry handles first to avoid iterator invalidation
-    // from find_storage_stats child-tree walks.
-    let mut entries = Vec::new();
-    loop {
-        let entry = IOIteratorNext(iter);
-        if entry == 0 {
-            break;
-        }
-        entries.push(entry);
-    }
-    IOObjectRelease(iter);
-
+fn list_usb_inner() -> Option<Vec<UsbDevice>> {
     let mut devices = Vec::new();
-    for entry in &entries {
-        let entry = *entry;
-
-        let mut name_buf = [0i8; 128];
-        let name = if IORegistryEntryGetName(entry, name_buf.as_mut_ptr()) == 0 {
-            std::ffi::CStr::from_ptr(name_buf.as_ptr())
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            "Unknown".into()
-        };
-
-        let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
-        let mut vendor_id: u32 = 0;
-        let mut product_id: u32 = 0;
-        let mut power_ma: Option<u32> = None;
-        let mut speed: u32 = 0;
-        let mut location_id: u32 = 0;
-
-        if IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) == 0
-            && !props.is_null()
-        {
-            let dict = props as CFDictionaryRef;
-            vendor_id = cf_utils::cfdict_get_i64(dict, "idVendor").unwrap_or(0) as u32;
-            product_id = cf_utils::cfdict_get_i64(dict, "idProduct").unwrap_or(0) as u32;
-            power_ma = cf_utils::cfdict_get_i64(dict, "UsbPowerSinkAllocation")
-                .or_else(|| cf_utils::cfdict_get_i64(dict, "USB Power"))
-                .or_else(|| cf_utils::cfdict_get_i64(dict, "bMaxPower"))
-                .map(|v| v as u32);
-            speed = cf_utils::cfdict_get_i64(dict, "Device Speed").unwrap_or(0) as u32;
-            location_id = cf_utils::cfdict_get_i64(dict, "locationID").unwrap_or(0) as u32;
-            cf_utils::cf_release(props as _);
+    // SAFETY: the class name is NUL-terminated, and
+    // `IOServiceGetMatchingServices` consumes the matching dictionary. The
+    // iterator and every entry it returns are released exactly once, each
+    // entry after its last use. `name_buf` is an `io_name_t` (128 bytes),
+    // which is what `IORegistryEntryGetName` fills with a NUL-terminated
+    // name. The property dictionary is owned here, read through the
+    // type-checking `cf_utils` getters and released once.
+    unsafe {
+        let matching = IOServiceMatching(b"IOUSBHostDevice\0".as_ptr() as *const i8);
+        if matching.is_null() {
+            return None;
         }
 
-        let (bytes_read, bytes_written) = find_storage_stats(entry);
+        let mut iter: u32 = 0;
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
+            return None;
+        }
 
-        IOObjectRelease(entry);
+        // Collect all entry handles first to avoid iterator invalidation
+        // from find_storage_stats child-tree walks.
+        let mut entries = Vec::new();
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+            entries.push(entry);
+        }
+        IOObjectRelease(iter);
 
-        devices.push(UsbDevice {
-            name,
-            vendor_id,
-            product_id,
-            power_ma,
-            speed,
-            location_id,
-            bytes_read,
-            bytes_written,
-            parent_location_id: 0,
-        });
+        for entry in &entries {
+            let entry = *entry;
+
+            let mut name_buf = [0i8; 128];
+            let name = if IORegistryEntryGetName(entry, name_buf.as_mut_ptr()) == 0 {
+                std::ffi::CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                "Unknown".into()
+            };
+
+            let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
+            let mut vendor_id: u32 = 0;
+            let mut product_id: u32 = 0;
+            let mut power_ma: Option<u32> = None;
+            let mut speed: u32 = 0;
+            let mut location_id: u32 = 0;
+
+            if IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) == 0
+                && !props.is_null()
+            {
+                let dict = props as CFDictionaryRef;
+                vendor_id = cf_utils::cfdict_get_i64(dict, "idVendor").unwrap_or(0) as u32;
+                product_id = cf_utils::cfdict_get_i64(dict, "idProduct").unwrap_or(0) as u32;
+                power_ma = cf_utils::cfdict_get_i64(dict, "UsbPowerSinkAllocation")
+                    .or_else(|| cf_utils::cfdict_get_i64(dict, "USB Power"))
+                    .or_else(|| cf_utils::cfdict_get_i64(dict, "bMaxPower"))
+                    .map(|v| v as u32);
+                speed = cf_utils::cfdict_get_i64(dict, "Device Speed").unwrap_or(0) as u32;
+                location_id = cf_utils::cfdict_get_i64(dict, "locationID").unwrap_or(0) as u32;
+                cf_utils::cf_release(props as _);
+            }
+
+            let (bytes_read, bytes_written) = find_storage_stats(entry);
+
+            IOObjectRelease(entry);
+
+            devices.push(UsbDevice {
+                name,
+                vendor_id,
+                product_id,
+                power_ma,
+                speed,
+                location_id,
+                bytes_read,
+                bytes_written,
+                parent_location_id: 0,
+            });
+        }
     }
 
     compute_usb_parents(&mut devices);
@@ -122,6 +131,11 @@ fn compute_usb_parents(devices: &mut [UsbDevice]) {
 }
 
 /// Walk child tree of a USB device to find IOBlockStorageDriver Statistics.
+///
+/// # Safety
+/// `entry` must be a live IORegistry entry handle. (The iterator, the
+/// children it returns and each copied `Statistics` property are released
+/// here; `entry` itself stays the caller's.)
 unsafe fn find_storage_stats(entry: u32) -> (u64, u64) {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
@@ -173,8 +187,90 @@ unsafe fn find_storage_stats(entry: u32) -> (u64, u64) {
 
 // ── Power assertions ─────────────────────────────────────────────────────────
 
+/// Every power assertion that is in force, with the process holding it.
 pub fn list_power_assertions() -> Vec<PowerAssertion> {
-    unsafe { list_assertions_inner().unwrap_or_default() }
+    let mut result = Vec::new();
+    visit_assertions(|pid, entry| {
+        // SAFETY: `entry` is a dictionary of the list being visited.
+        let (name, assertion_type) = unsafe { assertion_name_and_type(entry) };
+        result.push(PowerAssertion {
+            name,
+            assertion_type: assertion_type.unwrap_or_default(),
+            pid,
+        });
+    });
+    result
+}
+
+/// The name of an assertion ("" if it has none) and its type.
+///
+/// # Safety
+/// `entry` must be null or a live CoreFoundation object.
+unsafe fn assertion_name_and_type(entry: CFDictionaryRef) -> (String, Option<String>) {
+    let name = cf_utils::cfdict_get_string(entry, "AssertName").unwrap_or_default();
+    let assertion_type = cf_utils::cfdict_get_string(entry, "AssertionType")
+        .or_else(|| cf_utils::cfdict_get_string(entry, "AssertType"));
+    (name, assertion_type)
+}
+
+/// Calls `visit(pid, assertion)` for every power assertion in force, from
+/// `IOPMCopyAssertionsByProcess`: `{ pid: [assertion dictionary, …] }`.
+/// Returns `false` if the list could not be read.
+///
+/// Both readers below go through here, so that both leave out the same
+/// things: an assertion that has been released but is still listed
+/// (`AssertLevel` 0), and anything that is not of the type it should be (a
+/// key that is no number counts as pid 0; `cf_utils` reads a value of
+/// another type as missing).
+fn visit_assertions(mut visit: impl FnMut(i64, CFDictionaryRef)) -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::number::CFNumber;
+
+    // SAFETY: `IOPMCopyAssertionsByProcess` stores a dictionary this function
+    // owns (released below) or leaves the pointer null. The key and value
+    // buffers hold exactly `count` entries, the count the dictionary reports.
+    // Keys and values are borrowed from the dictionary and used only before
+    // it is released; every one is type-checked before it is read as a
+    // number, an array or a dictionary.
+    unsafe {
+        let mut dict: CFDictionaryRef = std::ptr::null();
+        let kr = IOPMCopyAssertionsByProcess(&mut dict);
+        if kr != 0 || dict.is_null() {
+            return false;
+        }
+        let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
+        let count = usize::try_from(count).unwrap_or(0);
+        let mut keys = vec![std::ptr::null(); count];
+        let mut vals = vec![std::ptr::null(); count];
+        if count > 0 {
+            core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
+                dict,
+                keys.as_mut_ptr(),
+                vals.as_mut_ptr(),
+            );
+        }
+        for (key, val) in keys.into_iter().zip(vals) {
+            let pid = if !key.is_null()
+                && core_foundation_sys::base::CFGetTypeID(key)
+                    == core_foundation_sys::number::CFNumberGetTypeID()
+            {
+                let pid_cf: CFNumber = TCFType::wrap_under_get_rule(key as CFNumberRef);
+                pid_cf.to_i64().unwrap_or(0)
+            } else {
+                0
+            };
+            let arr = val as CFArrayRef;
+            for j in 0..cf_utils::cfarray_len(arr) {
+                let entry = cf_utils::cfarray_get(arr, j) as CFDictionaryRef;
+                if entry.is_null() || cf_utils::cfdict_get_i64(entry, "AssertLevel") == Some(0) {
+                    continue;
+                }
+                visit(pid, entry);
+            }
+        }
+        cf_utils::cf_release(dict as _);
+        true
+    }
 }
 
 pub fn is_playback_assertion_name(name: &str) -> bool {
@@ -196,153 +292,44 @@ pub fn is_playback_assertion_name(name: &str) -> bool {
 /// `NoDisplaySleepAssertion`) so the UI can mark `[no-sleep]` processes without
 /// allocating strings for irrelevant background assertions.
 pub fn read_audio_and_sleep_assertions() -> (bool, bool, Vec<PowerAssertion>) {
-    unsafe {
-        use core_foundation::base::TCFType;
-        use core_foundation::number::CFNumber;
-
-        let mut dict: CFDictionaryRef = std::ptr::null();
-        let kr = IOPMCopyAssertionsByProcess(&mut dict);
-        if kr != 0 || dict.is_null() {
-            return (false, false, Vec::new());
-        }
-        let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
-        if count == 0 {
-            cf_utils::cf_release(dict as _);
-            return (false, false, Vec::new());
-        }
-
-        let mut keys = vec![std::ptr::null(); count as usize];
-        let mut vals = vec![std::ptr::null(); count as usize];
-        core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
-            dict,
-            keys.as_mut_ptr(),
-            vals.as_mut_ptr(),
-        );
-
-        let mut device_active = false;
-        let mut playing = false;
-        let mut sleep_blockers = Vec::new();
-
-        for i in 0..count as usize {
-            let pid_ref = keys[i] as CFNumberRef;
-            let pid = if !pid_ref.is_null()
-                && core_foundation_sys::base::CFGetTypeID(pid_ref as _)
-                    == core_foundation_sys::number::CFNumberGetTypeID()
-            {
-                let pid_cf: CFNumber = TCFType::wrap_under_get_rule(pid_ref);
-                pid_cf.to_i64().unwrap_or(0)
-            } else {
-                0
-            };
-
-            let arr = vals[i] as CFArrayRef;
-            let arr_len = cf_utils::cfarray_len(arr);
-            for j in 0..arr_len {
-                let entry = cf_utils::cfarray_get(arr, j) as CFDictionaryRef;
-                if entry.is_null() {
-                    continue;
-                }
-                // Skip deactivated/released assertions (`AssertLevel == 0`).
-                if cf_utils::cfdict_get_i64(entry, "AssertLevel") == Some(0) {
-                    continue;
-                }
-                let aname = cf_utils::cfdict_get_string(entry, "AssertName").unwrap_or_default();
-                if !aname.is_empty() {
-                    if !device_active
-                        && (aname.contains("BuiltInSpeakerDevice") || aname.contains("audio-out"))
-                    {
-                        device_active = true;
-                    }
-                    if !playing && is_playback_assertion_name(&aname) {
-                        playing = true;
-                    }
-                }
-
-                if let Some(atype) = cf_utils::cfdict_get_string(entry, "AssertionType")
-                    .or_else(|| cf_utils::cfdict_get_string(entry, "AssertType"))
-                {
-                    if matches!(
-                        atype.as_str(),
-                        "PreventUserIdleSystemSleep"
-                            | "PreventUserIdleDisplaySleep"
-                            | "PreventSystemSleep"
-                            | "NoIdleSleepAssertion"
-                            | "NoDisplaySleepAssertion"
-                    ) {
-                        sleep_blockers.push(PowerAssertion {
-                            name: aname,
-                            assertion_type: atype,
-                            pid,
-                        });
-                    }
-                }
+    let mut device_active = false;
+    let mut playing = false;
+    let mut sleep_blockers = Vec::new();
+    visit_assertions(|pid, entry| {
+        // SAFETY: `entry` is a dictionary of the list being visited.
+        let (aname, atype) = unsafe { assertion_name_and_type(entry) };
+        if !aname.is_empty() {
+            if aname.contains("BuiltInSpeakerDevice") || aname.contains("audio-out") {
+                device_active = true;
+            }
+            if is_playback_assertion_name(&aname) {
+                playing = true;
             }
         }
-
-        cf_utils::cf_release(dict as _);
-        (device_active, playing, sleep_blockers)
-    }
+        if let Some(atype) = atype {
+            if matches!(
+                atype.as_str(),
+                "PreventUserIdleSystemSleep"
+                    | "PreventUserIdleDisplaySleep"
+                    | "PreventSystemSleep"
+                    | "NoIdleSleepAssertion"
+                    | "NoDisplaySleepAssertion"
+            ) {
+                sleep_blockers.push(PowerAssertion {
+                    name: aname,
+                    assertion_type: atype,
+                    pid,
+                });
+            }
+        }
+    });
+    (device_active, playing, sleep_blockers)
 }
 
 /// Fast path for callers that only need `(device_active, playing)`.
 pub fn read_audio_assertion_flags() -> (bool, bool) {
     let (active, playing, _) = read_audio_and_sleep_assertions();
     (active, playing)
-}
-
-unsafe fn list_assertions_inner() -> Option<Vec<PowerAssertion>> {
-    use core_foundation::base::TCFType;
-    use core_foundation::number::CFNumber;
-
-    let mut dict: CFDictionaryRef = std::ptr::null();
-    let kr = IOPMCopyAssertionsByProcess(&mut dict);
-    if kr != 0 || dict.is_null() {
-        return None;
-    }
-
-    let mut result = Vec::new();
-
-    // dict: { PID (CFNumber) -> CFArray of assertion dicts }
-    // We iterate using CFDictionaryGetKeysAndValues
-    let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
-    if count == 0 {
-        cf_utils::cf_release(dict as _);
-        return Some(result);
-    }
-
-    let mut keys = vec![std::ptr::null(); count as usize];
-    let mut vals = vec![std::ptr::null(); count as usize];
-    core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
-        dict,
-        keys.as_mut_ptr(),
-        vals.as_mut_ptr(),
-    );
-
-    for i in 0..count as usize {
-        let pid_ref = keys[i] as CFNumberRef;
-        let pid_cf: CFNumber = TCFType::wrap_under_get_rule(pid_ref);
-        let pid = pid_cf.to_i64().unwrap_or(0);
-
-        let arr = vals[i] as CFArrayRef;
-        let arr_len = cf_utils::cfarray_len(arr);
-
-        for j in 0..arr_len {
-            let entry = cf_utils::cfarray_get(arr, j) as CFDictionaryRef;
-            let atype = cf_utils::cfdict_get_string(entry, "AssertionType")
-                .or_else(|| cf_utils::cfdict_get_string(entry, "AssertType"))
-                .unwrap_or_default();
-            let aname = cf_utils::cfdict_get_string(entry, "AssertName").unwrap_or_default();
-
-            result.push(PowerAssertion {
-                name: aname,
-                assertion_type: atype,
-                pid,
-            });
-        }
-    }
-
-    cf_utils::cf_release(dict as _);
-    Some(result)
 }
 
 // ── WiFi info via CoreWLAN (ObjC runtime) + ipconfig (SSID fallback) ─────────
@@ -375,6 +362,10 @@ type MsgSend<R> = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> 
 // no arguments and returns exactly the helper's return type.
 
 /// Sends a message whose method returns an object pointer.
+///
+/// # Safety
+/// The contract above: `obj` is a live object, a class or nil, and the
+/// method `sel` takes no arguments and returns an object pointer.
 unsafe fn send_obj(obj: *mut libc::c_void, sel: &std::ffi::CStr) -> *mut libc::c_void {
     // SAFETY: only the pointer's type changes; per the contract above it now
     // matches the method that objc_msgSend dispatches to.
@@ -384,6 +375,9 @@ unsafe fn send_obj(obj: *mut libc::c_void, sel: &std::ffi::CStr) -> *mut libc::c
 }
 
 /// Sends a message whose method returns an `NSInteger` (or an `NSInteger` enum).
+///
+/// # Safety
+/// The contract above, with a method that returns an `NSInteger`.
 unsafe fn send_int(obj: *mut libc::c_void, sel: &std::ffi::CStr) -> isize {
     // SAFETY: as in `send_obj`.
     let send: MsgSend<isize> = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
@@ -391,6 +385,9 @@ unsafe fn send_int(obj: *mut libc::c_void, sel: &std::ffi::CStr) -> isize {
 }
 
 /// Sends a message whose method returns a `double`.
+///
+/// # Safety
+/// The contract above, with a method that returns a `double`.
 unsafe fn send_f64(obj: *mut libc::c_void, sel: &std::ffi::CStr) -> f64 {
     // SAFETY: as in `send_obj`.
     let send: MsgSend<f64> = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
@@ -495,6 +492,138 @@ fn link_is_active(iface: &str) -> bool {
     }
 }
 
+// ── Link speed: the 64-bit `ifi_baudrate` of sysctl NET_RT_IFLIST2 ───────────
+
+// Layout of one `RTM_IFINFO2` message: a `struct if_msghdr2`, whose last
+// member is a `struct if_data64`, followed by the interface's `sockaddr_dl`.
+// The numbers are `sizeof` and `offsetof` of the macOS 27 SDK's <net/if.h>,
+// <net/if_var.h> and <net/if_dl.h>, taken with the C compiler.
+const IFM2_VERSION_AT: usize = 2;
+const IFM2_TYPE_AT: usize = 3;
+const IFM2_ADDRS_AT: usize = 4;
+/// `offsetof(if_msghdr2, ifm_data) + offsetof(if_data64, ifi_baudrate)`.
+const IFM2_BAUDRATE_AT: usize = 32 + 16;
+/// `sizeof(struct if_msghdr2)`: where the `sockaddr_dl` begins.
+const IFM2_SIZE: usize = 160;
+const SDL_FAMILY_AT: usize = 1;
+const SDL_NAME_LEN_AT: usize = 5;
+const SDL_NAME_AT: usize = 8;
+/// The message carries the interface's own address (`RTA_IFP`).
+const RTA_IFP: u32 = 0x10;
+
+/// Link speed in bits per second of every interface in `buf`, the answer of
+/// sysctl `NET_RT_IFLIST2`, by interface name. Messages of other types (the
+/// multicast addresses in between) and anything cut short are skipped.
+fn baudrates_from_iflist2(buf: &[u8]) -> std::collections::HashMap<String, u64> {
+    let mut speeds = std::collections::HashMap::new();
+    let mut rest = buf;
+    // Every message begins with its own length in a `u_short`.
+    while let Some(len) = rest.first_chunk::<2>().map(|l| u16::from_ne_bytes(*l)) {
+        let len = usize::from(len);
+        if len < 4 || len > rest.len() {
+            break;
+        }
+        let (msg, tail) = rest.split_at(len);
+        rest = tail;
+        if i32::from(msg[IFM2_VERSION_AT]) != libc::RTM_VERSION
+            || i32::from(msg[IFM2_TYPE_AT]) != libc::RTM_IFINFO2
+        {
+            continue;
+        }
+        let field = |at: usize, len: usize| msg.get(at..at + len);
+        let Some(sdl) = msg.get(IFM2_SIZE..) else {
+            continue;
+        };
+        let has_name = field(IFM2_ADDRS_AT, 4)
+            .and_then(|b| b.try_into().ok())
+            .is_some_and(|b| u32::from_ne_bytes(b) & RTA_IFP != 0)
+            && sdl.get(SDL_FAMILY_AT).copied().map(i32::from) == Some(libc::AF_LINK);
+        if !has_name {
+            continue;
+        }
+        let name = sdl
+            .get(SDL_NAME_LEN_AT)
+            .and_then(|&n| sdl.get(SDL_NAME_AT..SDL_NAME_AT + usize::from(n)))
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty());
+        let baudrate = field(IFM2_BAUDRATE_AT, 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_ne_bytes);
+        if let (Some(name), Some(baudrate)) = (name, baudrate) {
+            speeds.insert(name.to_string(), baudrate);
+        }
+    }
+    speeds
+}
+
+/// Link speed in bits per second of every interface, by name; empty if the
+/// kernel cannot be asked.
+///
+/// `getifaddrs` hands out `struct if_data`, whose `ifi_baudrate` is 32 bits
+/// wide: it cannot hold a link of 4.29 Gbit/s or more, so a 10GbE port read
+/// from it comes out wrong. `NET_RT_IFLIST2` hands out the same field in 64
+/// bits. (Not checked on such a link: none was at hand. On a slower link the
+/// two agree. The kernel gives an unentitled process only the low 32 bits of
+/// the 64-bit traffic *counters* here, see `io_counters::IfCounters`;
+/// whether it does the same to the speed is not known, so the caller takes
+/// the larger of the two readings.)
+fn read_link_baudrates() -> std::collections::HashMap<String, u64> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        0, // every address family
+        libc::NET_RT_IFLIST2,
+        0, // every interface
+    ];
+    // The list can grow between asking for its size and reading it (an
+    // interface appears); the read then fails with ENOMEM and is tried again.
+    for _ in 0..3 {
+        let mut len: usize = 0;
+        // SAFETY: `mib` holds the six integers whose count is passed. With a
+        // null buffer the kernel only stores the size needed in `len`.
+        let probed = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if probed != 0 || len == 0 {
+            break;
+        }
+        let mut buf = vec![0u8; len + len / 8];
+        let mut filled = buf.len();
+        // SAFETY: `buf` is writable for `filled` bytes, the size passed; the
+        // kernel writes at most that and stores what it wrote in `filled`.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut filled,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read == 0 {
+            return baudrates_from_iflist2(&buf[..filled.min(buf.len())]);
+        }
+    }
+    std::collections::HashMap::new()
+}
+
+/// Megabits per second of a link, from the two readings of its speed in
+/// bits per second: the 64-bit one (`None` if there is none) and the 32-bit
+/// one, which is right only below 4.29 Gbit/s.
+fn link_speed_mbps(baudrate64: Option<u64>, baudrate32: u32) -> u32 {
+    let bps = baudrate64.unwrap_or(0).max(u64::from(baudrate32));
+    u32::try_from(bps / 1_000_000).unwrap_or(u32::MAX)
+}
+
 // ── Ethernet detection via getifaddrs ─────────────────────────────────────────
 
 pub fn read_ethernet_info(wifi_iface: &str) -> EthernetInfo {
@@ -509,6 +638,12 @@ pub fn read_ethernet_info(wifi_iface: &str) -> EthernetInfo {
 
     const IFT_ETHER: u8 = 6;
 
+    // SAFETY: `getifaddrs` stores the head of a list this function owns
+    // until the `freeifaddrs` below; nodes, names and addresses are valid
+    // until then, and what is kept of them (`best`) is copied out first.
+    // `ifa_addr` and `ifa_data` are checked for null, and for an `AF_LINK`
+    // entry `ifa_data` points to a `struct if_data`, of which `IfData`
+    // mirrors the leading fields.
     unsafe {
         let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut addrs) != 0 {
@@ -516,6 +651,9 @@ pub fn read_ethernet_info(wifi_iface: &str) -> EthernetInfo {
         }
 
         let mut best: Option<(String, u32)> = None;
+        // Asked for only once a port with a link is found: most of the time
+        // there is none, and the list costs two system calls.
+        let mut baudrates: Option<std::collections::HashMap<String, u64>> = None;
         let mut cur = addrs;
         while !cur.is_null() {
             let entry = &*cur;
@@ -551,7 +689,11 @@ pub fn read_ethernet_info(wifi_iface: &str) -> EthernetInfo {
             if !link_is_active(&name) {
                 continue;
             }
-            let speed_mbps = data.ifi_baudrate / 1_000_000;
+            let baudrate64 = baudrates
+                .get_or_insert_with(read_link_baudrates)
+                .get(name.as_ref())
+                .copied();
+            let speed_mbps = link_speed_mbps(baudrate64, data.ifi_baudrate);
             if best.is_none() || speed_mbps > best.as_ref().unwrap().1 {
                 best = Some((name.into_owned(), speed_mbps));
             }
@@ -765,6 +907,161 @@ fn read_wifi_corewlan() -> WifiInfo {
 #[cfg(test)]
 mod network_tests {
     use super::*;
+
+    /// One message of a `NET_RT_IFLIST2` answer: an `if_msghdr2` of the
+    /// given type with `baudrate` in its `if_data64`, then a `sockaddr_dl`
+    /// naming the interface.
+    fn iflist2_message(msg_type: i32, name: &str, baudrate: u64) -> Vec<u8> {
+        const SOCKADDR_DL_SIZE: usize = 20;
+        let mut msg = vec![0u8; IFM2_SIZE + SOCKADDR_DL_SIZE];
+        let len = msg.len() as u16;
+        msg[..2].copy_from_slice(&len.to_ne_bytes());
+        msg[IFM2_VERSION_AT] = libc::RTM_VERSION as u8;
+        msg[IFM2_TYPE_AT] = msg_type as u8;
+        msg[IFM2_ADDRS_AT..IFM2_ADDRS_AT + 4].copy_from_slice(&RTA_IFP.to_ne_bytes());
+        msg[IFM2_BAUDRATE_AT..IFM2_BAUDRATE_AT + 8].copy_from_slice(&baudrate.to_ne_bytes());
+        let sdl = &mut msg[IFM2_SIZE..];
+        sdl[0] = SOCKADDR_DL_SIZE as u8;
+        sdl[SDL_FAMILY_AT] = libc::AF_LINK as u8;
+        sdl[SDL_NAME_LEN_AT] = name.len() as u8;
+        sdl[SDL_NAME_AT..SDL_NAME_AT + name.len()].copy_from_slice(name.as_bytes());
+        msg
+    }
+
+    #[test]
+    fn link_speeds_above_32_bits_are_read_whole() {
+        const RTM_NEWMADDR2: i32 = 0x13;
+        let mut buf = iflist2_message(libc::RTM_IFINFO2, "en0", 1_000_000_000);
+        // The multicast memberships listed after each interface are not
+        // interfaces, whatever is in their bytes.
+        buf.extend(iflist2_message(RTM_NEWMADDR2, "en0", 77));
+        buf.extend(iflist2_message(libc::RTM_IFINFO2, "en7", 10_000_000_000));
+        buf.extend(iflist2_message(libc::RTM_IFINFO2, "en8", 40_000_000_000));
+        buf.extend(iflist2_message(libc::RTM_IFINFO2, "bridge0", 0));
+
+        let speeds = baudrates_from_iflist2(&buf);
+        assert_eq!(speeds.len(), 4, "{speeds:?}");
+        assert_eq!(speeds["en0"], 1_000_000_000);
+        assert_eq!(speeds["en7"], 10_000_000_000);
+        assert_eq!(speeds["en8"], 40_000_000_000);
+        assert_eq!(speeds["bridge0"], 0);
+    }
+
+    #[test]
+    fn a_damaged_interface_list_gives_what_is_whole_and_nothing_made_up() {
+        let whole = iflist2_message(libc::RTM_IFINFO2, "en7", 10_000_000_000);
+        let mut buf = whole.clone();
+        buf.extend(iflist2_message(libc::RTM_IFINFO2, "en8", 40_000_000_000));
+
+        // Cut anywhere inside the second message: the first one stands.
+        for cut in [whole.len() + 1, whole.len() + 60, buf.len() - 1] {
+            let speeds = baudrates_from_iflist2(&buf[..cut]);
+            assert_eq!(speeds.len(), 1, "cut at {cut}: {speeds:?}");
+            assert_eq!(speeds["en7"], 10_000_000_000);
+        }
+        assert!(baudrates_from_iflist2(&[]).is_empty());
+        assert!(baudrates_from_iflist2(&whole[..1]).is_empty());
+
+        // A message that claims no length ends the list instead of looping.
+        let mut stuck = whole.clone();
+        stuck.extend([0u8; 64]);
+        stuck.extend(iflist2_message(libc::RTM_IFINFO2, "en8", 1));
+        assert_eq!(baudrates_from_iflist2(&stuck).len(), 1);
+
+        // A header with no room for the name, a name longer than the
+        // message, another address family, another version: all skipped.
+        let mut short = whole[..IFM2_SIZE].to_vec();
+        short[..2].copy_from_slice(&(IFM2_SIZE as u16).to_ne_bytes());
+        assert!(baudrates_from_iflist2(&short).is_empty());
+        let mut long_name = whole.clone();
+        long_name[IFM2_SIZE + SDL_NAME_LEN_AT] = 200;
+        assert!(baudrates_from_iflist2(&long_name).is_empty());
+        let mut other_family = whole.clone();
+        other_family[IFM2_SIZE + SDL_FAMILY_AT] = libc::AF_INET as u8;
+        assert!(baudrates_from_iflist2(&other_family).is_empty());
+        let mut other_version = whole.clone();
+        other_version[IFM2_VERSION_AT] += 1;
+        assert!(baudrates_from_iflist2(&other_version).is_empty());
+    }
+
+    #[test]
+    fn link_speed_takes_the_reading_that_holds_it() {
+        // 10GbE: the 32-bit field holds neither 10^10 nor anything near it,
+        // whether the kernel clamps it or cuts it off.
+        assert_eq!(link_speed_mbps(Some(10_000_000_000), u32::MAX), 10_000);
+        assert_eq!(
+            link_speed_mbps(Some(10_000_000_000), 10_000_000_000u64 as u32),
+            10_000
+        );
+        assert_eq!(link_speed_mbps(Some(100_000_000_000), u32::MAX), 100_000);
+        // Below 4.29 Gbit/s both say the same.
+        assert_eq!(link_speed_mbps(Some(2_500_000_000), 2_500_000_000), 2_500);
+        // No 64-bit reading, or an empty one: the 32-bit field as before.
+        assert_eq!(link_speed_mbps(None, 1_000_000_000), 1_000);
+        assert_eq!(link_speed_mbps(Some(0), 1_000_000_000), 1_000);
+        assert_eq!(link_speed_mbps(None, 0), 0);
+        assert_eq!(link_speed_mbps(Some(u64::MAX), 0), u32::MAX);
+    }
+
+    #[test]
+    fn the_kernels_interface_list_is_read_and_names_real_interfaces() {
+        let speeds = read_link_baudrates();
+        assert!(speeds.contains_key("lo0"), "{speeds:?}");
+        for name in speeds.keys() {
+            let c_name = std::ffi::CString::new(name.as_str()).unwrap();
+            // SAFETY: `c_name` is a NUL-terminated string that outlives the call.
+            let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+            assert_ne!(index, 0, "{name} is not an interface");
+        }
+
+        // The 64-bit speed is the 32-bit one of `getifaddrs` wherever that
+        // can hold it: this is what shows the offsets above to be the
+        // running system's. (Read twice around it, since a Wi-Fi link
+        // changes its rate at any time.)
+        let mut from_getifaddrs: Vec<(String, u32)> = Vec::new();
+        // SAFETY: the list from `getifaddrs` is owned here until
+        // `freeifaddrs`; `ifa_addr` and `ifa_data` are checked for null, and
+        // for an `AF_LINK` entry `ifa_data` points to a `struct if_data`,
+        // whose 32-bit `ifi_baudrate` is at offset 16.
+        unsafe {
+            let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+            assert_eq!(libc::getifaddrs(&mut addrs), 0);
+            let mut cur = addrs;
+            while !cur.is_null() {
+                let entry = &*cur;
+                cur = entry.ifa_next;
+                if entry.ifa_addr.is_null()
+                    || entry.ifa_data.is_null()
+                    || i32::from((*entry.ifa_addr).sa_family) != libc::AF_LINK
+                {
+                    continue;
+                }
+                let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
+                let baud32 = entry
+                    .ifa_data
+                    .cast::<u8>()
+                    .add(16)
+                    .cast::<u32>()
+                    .read_unaligned();
+                from_getifaddrs.push((name.into_owned(), baud32));
+            }
+            libc::freeifaddrs(addrs);
+        }
+        let after = read_link_baudrates();
+        let mut compared = 0;
+        for (name, baud32) in from_getifaddrs {
+            if baud32 == 0 || baud32 == u32::MAX {
+                continue;
+            }
+            if let (Some(&a), Some(&b)) = (speeds.get(&name), after.get(&name)) {
+                if a == b {
+                    assert_eq!(a, u64::from(baud32), "{name}");
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!("link speeds compared with getifaddrs: {compared}");
+    }
 
     #[test]
     fn link_is_active_only_with_valid_status_and_carrier() {

@@ -106,6 +106,20 @@ impl RusageInfoV6 {
             0
         }
     }
+
+    /// CPU time of the process itself, in Mach ticks.
+    ///
+    /// `ri_child_user_time` and `ri_child_system_time` are left out on
+    /// purpose. They are not the time of running children: the kernel adds a
+    /// child's whole lifetime to its parent in one step, when the child is
+    /// reaped (measured: a child that burned 435 ms showed 0 ms in its parent
+    /// until `wait()`, then 435 ms at once). A child that was alive during a
+    /// scan has already been counted through its own entry, so adding it
+    /// again made the processes look busier than the cores were, which took
+    /// that much away from the share left for processes we cannot read.
+    fn own_cpu_ticks(&self) -> u64 {
+        self.ri_user_time.saturating_add(self.ri_system_time)
+    }
 }
 
 /// Reads one process's counters. `None` for a process we may not inspect
@@ -154,8 +168,13 @@ extern "C" {
 }
 
 fn read_ppid_rpid_and_name(pid: i32) -> (i32, i32, String) {
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte
+    // arrays; all zeros is a valid value of it.
     let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: `bsd` is the struct `PROC_PIDTBSDINFO` fills and `size` is its
+    // size; the kernel writes at most that. The result is used only if the
+    // whole struct was written (`got == size`).
     let got =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bsd).cast(), size) };
     if got == size {
@@ -186,6 +205,8 @@ fn read_ppid_rpid_and_name(pid: i32) -> (i32, i32, String) {
             //    a root-owned `login` (`uid = 0`, unreadable without sudo), allowing the shell
             //    itself to fold into `Terminal` / `Zed` / `Cursor` while CLI commands spawned
             //    inside the shell keep `raw_ppid = zsh` and remain independent at top level.
+            // SAFETY: takes a pid and returns a pid (or an error value);
+            // it reads no memory of ours.
             let r = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
             if r > 1 && r != pid {
                 rpid = r;
@@ -228,6 +249,17 @@ pub fn is_session_boundary(name: &str) -> bool {
     )
 }
 
+/// Whether `head`, the part of an `argv[0]` before `": "`, is the name of the
+/// process itself, so that what follows is a role the process gave itself.
+/// A version tag is allowed after the name (`tsserver[6.0.3]: syntax`), and a
+/// name the kernel cut off at 31 bytes matches the title it is the start of.
+fn is_own_title_head(proc_name: &str, head: &str) -> bool {
+    let head = head.split('[').next().unwrap_or(head).trim();
+    !head.is_empty()
+        && !proc_name.is_empty()
+        && (head == proc_name || (proc_name.len() >= 31 && head.starts_with(proc_name)))
+}
+
 /// Extracts a concise human-readable role, workspace, or script tag from a
 /// process's `argv` slice (obtained via `sysctl(KERN_PROCARGS2)`).
 pub fn parse_procargs_context(proc_name: &str, args: &[String]) -> String {
@@ -246,7 +278,16 @@ pub fn parse_procargs_context(proc_name: &str, args: &[String]) -> String {
         // Electron / Cursor / VS Code inline argv[0] label, e.g.:
         // "Cursor Helper (Plugin): extension-host (user) macpow [4-5]"
         // "Cursor Helper: fileWatcher [4:bfedb...]"
-        if let Some((_, rhs)) = a0.split_once(": ") {
+        //
+        // Only a title of the form "<this process>: <role>" is one. Any other
+        // argv[0] with ": " in it is a command line or a path, and what
+        // follows the colon is not a role: `npm exec` titles itself with its
+        // whole command line, where the text after ": " was the value of an
+        // `Authorization` header (seen on the machine this was written on).
+        if let Some((_, rhs)) = a0
+            .split_once(": ")
+            .filter(|(head, _)| is_own_title_head(proc_name, head))
+        {
             let clean_rhs = rhs.split(" [").next().unwrap_or(rhs).trim();
             if let Some(rest) = clean_rhs.strip_prefix("extension-host") {
                 let rest = rest.trim();
@@ -519,6 +560,8 @@ pub fn refine_process_name(raw_name: &str, exec_path: &str, args: &[String]) -> 
 
 fn read_pidpath(pid: i32) -> String {
     let mut buf = [0u8; 2048];
+    // SAFETY: `buf` is writable for the length passed; `proc_pidpath` writes
+    // at most that many bytes and returns how many (0 or less on error).
     let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     let Ok(n) = usize::try_from(len) else {
         return String::new();
@@ -529,61 +572,108 @@ fn read_pidpath(pid: i32) -> String {
     String::from_utf8_lossy(&buf[..n.min(buf.len())]).into_owned()
 }
 
-fn read_procargs_and_exec(pid: i32) -> (Vec<String>, String) {
+/// The most arguments of a process that are looked at.
+const MAX_PROCARGS: usize = 28;
+/// The first read of `KERN_PROCARGS2` uses a buffer of this size: enough for
+/// most processes in one system call.
+const PROCARGS_STACK_BYTES: usize = 4096;
+/// The largest argument area that is read at all. (`kern.argmax` is 1 MiB;
+/// what is wanted sits at its start.)
+const PROCARGS_MAX_BYTES: usize = 256 * 1024;
+
+/// One `sysctl(KERN_PROCARGS2)` of `pid` into `buf` (null: only ask for the
+/// size). Returns the size the kernel reports, `None` if it refuses.
+fn sysctl_procargs(pid: i32, buf: Option<&mut [u8]>) -> Option<usize> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut buf = [0u8; 4096];
-    let mut size = buf.len();
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
+    let (ptr, mut size) = match buf {
+        Some(buf) => (buf.as_mut_ptr().cast(), buf.len()),
+        None => (std::ptr::null_mut(), 0),
     };
-    if rc != 0 || size < 5 {
-        return (Vec::new(), read_pidpath(pid));
+    // SAFETY: `mib` holds the 3 names passed. `ptr` is null, which asks only
+    // for the size, or points to `size` writable bytes; the kernel writes at
+    // most that many and stores the count in `size`.
+    let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, ptr, &mut size, std::ptr::null_mut(), 0) };
+    (rc == 0).then_some(size)
+}
+
+/// Reads the argument area of `pid` (`KERN_PROCARGS2`) and returns the bytes
+/// the kernel wrote, borrowed from `stack` or `heap`.
+///
+/// An area that does not fit the buffer is not cut off at the buffer's end:
+/// the kernel reports success, a size equal to the buffer's, the right `argc`
+/// and zeros for everything after it, which would read as a process without
+/// arguments. Measured on macOS 27 with a 4096-byte buffer: so for all 21 of
+/// the 984 readable processes whose area is larger. A first read that fills
+/// the buffer is therefore repeated with a buffer of the size the kernel
+/// asks for.
+fn read_procargs_bytes<'a>(
+    pid: i32,
+    stack: &'a mut [u8; PROCARGS_STACK_BYTES],
+    heap: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    match sysctl_procargs(pid, Some(stack)) {
+        Some(size) if size < stack.len() => return Some(&stack[..size]),
+        // Filled to the brim, or refused for its size: ask how much it is.
+        _ => {}
     }
-    let slice = &buf[..size.min(buf.len())];
-    let argc = i32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]);
-    if argc <= 0 {
-        return (Vec::new(), read_pidpath(pid));
+    let needed = sysctl_procargs(pid, None)?;
+    if needed == 0 || needed > PROCARGS_MAX_BYTES {
+        return None;
     }
-    let max_args = usize::try_from(argc).unwrap_or(0).min(28);
-    let mut pos = 4usize;
-    while pos < slice.len() && slice[pos] != 0 {
-        pos += 1;
-    }
-    let mut exec_path = slice
-        .get(4..pos)
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    while pos < slice.len() && slice[pos] == 0 {
-        pos += 1;
-    }
-    let mut out = Vec::with_capacity(max_args.min(14));
-    while pos < slice.len() && out.len() < max_args {
-        let end = slice[pos..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|o| pos + o)
-            .unwrap_or(slice.len());
-        if end > pos {
-            out.push(String::from_utf8_lossy(&slice[pos..end]).into_owned());
-        }
-        pos = end + 1;
-    }
+    // Some room to spare: the area can grow between the two calls.
+    heap.clear();
+    heap.resize(needed + 512, 0);
+    let size = sysctl_procargs(pid, Some(heap))?;
+    (size < heap.len()).then(|| &heap[..size])
+}
+
+/// Splits a `KERN_PROCARGS2` area into the arguments and the executable path.
+///
+/// The area is `argc`, the path, padding, then the `argc` argument strings,
+/// then the environment. Every string counts towards `argc`, the empty ones
+/// too: a process that has replaced its command line by a title leaves its
+/// other arguments as empty strings, and counting only the non-empty ones
+/// would read on past the arguments into the environment and hand
+/// environment variables to whoever asked for the command line.
+fn parse_procargs(area: &[u8]) -> (Vec<String>, String) {
+    let Some(argc) = area.first_chunk::<4>().map(|b| i32::from_ne_bytes(*b)) else {
+        return (Vec::new(), String::new());
+    };
+    let rest = &area[4..];
+    let path_len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let exec_path = String::from_utf8_lossy(&rest[..path_len]).into_owned();
+    let Ok(argc) = usize::try_from(argc) else {
+        return (Vec::new(), exec_path);
+    };
+    let after_path = &rest[path_len..];
+    let padding = after_path
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(after_path.len());
+    let args = after_path[padding..]
+        .split(|&b| b == 0)
+        .take(argc.min(MAX_PROCARGS))
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (args, exec_path)
+}
+
+fn read_procargs_and_exec(pid: i32, heap: &mut Vec<u8>) -> (Vec<String>, String) {
+    let mut stack = [0u8; PROCARGS_STACK_BYTES];
+    let (args, mut exec_path) = match read_procargs_bytes(pid, &mut stack, heap) {
+        Some(area) => parse_procargs(area),
+        None => (Vec::new(), String::new()),
+    };
     if exec_path.is_empty() {
         exec_path = read_pidpath(pid);
     }
     if exec_path.is_empty() {
-        if let Some(a0) = out.first().filter(|s| s.starts_with('/')) {
+        if let Some(a0) = args.first().filter(|s| s.starts_with('/')) {
             exec_path = a0.clone();
         }
     }
-    (out, exec_path)
+    (args, exec_path)
 }
 
 /// Synthetic negative PID representing unreadable root/kernel processes (`EPERM`
@@ -603,6 +693,8 @@ fn mach_ticks_to_ns(ticks: u64) -> u64 {
     static TB: OnceLock<(u64, u64)> = OnceLock::new();
     let &(numer, denom) = TB.get_or_init(|| {
         let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: `info` is a valid, aligned `mach_timebase_info_data_t`
+        // (two `u32`) for the call to fill.
         if unsafe { mach_timebase_info(&raw mut info) } == 0 && info.denom > 0 {
             (info.numer as u64, info.denom as u64)
         } else {
@@ -624,72 +716,117 @@ fn parse_creator_pid_and_name(creator: &str) -> Option<(i32, String)> {
     Some((pid, name.trim().to_string()))
 }
 
-/// Reads monotonic GPU execution nanoseconds and client name per PID from
-/// `AGXDeviceUserClient` entries in IORegistry (unprivileged C FFI, covers ALL
-/// UIDs including `WindowServer` and system XPC services).
+/// Reads monotonic GPU execution nanoseconds and client name per PID from the
+/// user clients of the GPU accelerator in IORegistry (unprivileged C FFI,
+/// covers ALL UIDs including `WindowServer` and system XPC services).
+///
+/// The clients (`AGXDeviceUserClient` on Apple Silicon) are children of the
+/// accelerator in the IOService plane. They cannot be found by matching their
+/// class: a user client is never registered for matching (`ioreg` shows them
+/// as `!registered, !matched`), so `IOServiceGetMatchingServices` returns no
+/// object for it (measured on macOS 27.0.1: 0 matches against 148 entries in
+/// the registry). The accelerator itself is registered, and every chip's
+/// driver is a subclass of `IOAccelerator`.
+///
+/// A child counts as a GPU client by what it publishes
+/// (`IOUserClientCreator` and `AppUsage[].accumulatedGPUTime`), not by its
+/// class name, so a renamed client class on a future chip is still read.
 pub fn read_gpu_clients() -> HashMap<i32, (String, u64)> {
+    use crate::iokit_ffi::{
+        IOIteratorNext, IOObjectRelease, IORegistryEntryGetChildIterator,
+        IOServiceGetMatchingServices, IOServiceMatching,
+    };
+
     let mut out: HashMap<i32, (String, u64)> = HashMap::new();
+    // SAFETY: both names are NUL-terminated. `IOServiceGetMatchingServices`
+    // consumes the matching dictionary. Every object the two iterators hand
+    // out, and both iterators, are released exactly once below; the handles
+    // are used only between their creation and that release.
     unsafe {
-        let matching = crate::iokit_ffi::IOServiceMatching(c"AGXDeviceUserClient".as_ptr());
+        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
         if matching.is_null() {
             return out;
         }
-        let mut iter: u32 = 0;
-        if crate::iokit_ffi::IOServiceGetMatchingServices(0, matching, &mut iter) != 0 || iter == 0
-        {
+        let mut accelerators: u32 = 0;
+        if IOServiceGetMatchingServices(0, matching, &mut accelerators) != 0 || accelerators == 0 {
             return out;
         }
         loop {
-            let entry = crate::iokit_ffi::IOIteratorNext(iter);
-            if entry == 0 {
+            let accelerator = IOIteratorNext(accelerators);
+            if accelerator == 0 {
                 break;
             }
-            let mut props: core_foundation_sys::dictionary::CFMutableDictionaryRef =
-                std::ptr::null_mut();
-            if crate::iokit_ffi::IORegistryEntryCreateCFProperties(
-                entry,
-                &mut props,
-                core_foundation_sys::base::kCFAllocatorDefault,
-                0,
-            ) == 0
-                && !props.is_null()
+            let mut clients: u32 = 0;
+            if IORegistryEntryGetChildIterator(accelerator, c"IOService".as_ptr(), &mut clients)
+                == 0
+                && clients != 0
             {
-                let dict = props as core_foundation_sys::dictionary::CFDictionaryRef;
-                if let Some(creator) =
-                    crate::cf_utils::cfdict_get_string(dict, "IOUserClientCreator")
-                {
-                    if let Some((pid, cname)) = parse_creator_pid_and_name(&creator) {
-                        let usage = crate::cf_utils::cfdict_get(dict, "AppUsage")
-                            as core_foundation_sys::array::CFArrayRef;
-                        let n = crate::cf_utils::cfarray_len(usage);
-                        let mut sum_ns = 0u64;
-                        for i in 0..n {
-                            let item = crate::cf_utils::cfarray_get(usage, i)
-                                as core_foundation_sys::dictionary::CFDictionaryRef;
-                            if let Some(ns) =
-                                crate::cf_utils::cfdict_get_i64(item, "accumulatedGPUTime")
-                            {
-                                if ns > 0 {
-                                    sum_ns = sum_ns.saturating_add(ns as u64);
-                                }
-                            }
-                        }
-                        if sum_ns > 0 {
-                            let slot = out.entry(pid).or_insert_with(|| (cname.clone(), 0));
-                            if slot.0.is_empty() && !cname.is_empty() {
-                                slot.0 = cname;
-                            }
-                            slot.1 = slot.1.saturating_add(sum_ns);
-                        }
+                loop {
+                    let client = IOIteratorNext(clients);
+                    if client == 0 {
+                        break;
                     }
+                    add_gpu_client(client, &mut out);
+                    IOObjectRelease(client);
                 }
-                core_foundation_sys::base::CFRelease(props as _);
+                IOObjectRelease(clients);
             }
-            crate::iokit_ffi::IOObjectRelease(entry);
+            IOObjectRelease(accelerator);
         }
-        crate::iokit_ffi::IOObjectRelease(iter);
+        IOObjectRelease(accelerators);
     }
     out
+}
+
+/// Adds the GPU time of one accelerator client to its creator's total in
+/// `out`. Entries that publish no creator or no GPU time add nothing.
+///
+/// The whole property dictionary is copied in one call: a client publishes
+/// two to four properties, and one copy is cheaper than one call per property
+/// (measured over 148 clients: 1.4 ms against 2.0 ms).
+///
+/// # Safety
+/// `entry` must be a live IORegistry entry handle.
+unsafe fn add_gpu_client(entry: u32, out: &mut HashMap<i32, (String, u64)>) {
+    let mut props: core_foundation_sys::dictionary::CFMutableDictionaryRef = std::ptr::null_mut();
+    if crate::iokit_ffi::IORegistryEntryCreateCFProperties(
+        entry,
+        &mut props,
+        core_foundation_sys::base::kCFAllocatorDefault,
+        0,
+    ) != 0
+        || props.is_null()
+    {
+        return;
+    }
+    let dict = props as core_foundation_sys::dictionary::CFDictionaryRef;
+    let creator = crate::cf_utils::cfdict_get_string(dict, "IOUserClientCreator")
+        .as_deref()
+        .and_then(parse_creator_pid_and_name);
+    if let Some((pid, cname)) = creator {
+        // The cf_utils getters check the type of every value they are handed,
+        // so a missing or differently typed `AppUsage` reads as no entries.
+        let usage =
+            crate::cf_utils::cfdict_get(dict, "AppUsage") as core_foundation_sys::array::CFArrayRef;
+        let mut sum_ns = 0u64;
+        for i in 0..crate::cf_utils::cfarray_len(usage) {
+            let item = crate::cf_utils::cfarray_get(usage, i)
+                as core_foundation_sys::dictionary::CFDictionaryRef;
+            if let Some(ns) = crate::cf_utils::cfdict_get_i64(item, "accumulatedGPUTime") {
+                if ns > 0 {
+                    sum_ns = sum_ns.saturating_add(ns as u64);
+                }
+            }
+        }
+        if sum_ns > 0 {
+            let slot = out.entry(pid).or_insert_with(|| (cname.clone(), 0));
+            if slot.0.is_empty() && !cname.is_empty() {
+                slot.0 = cname;
+            }
+            slot.1 = slot.1.saturating_add(sum_ns);
+        }
+    }
+    core_foundation_sys::base::CFRelease(props as _);
 }
 
 /// Silent on-screen window metadata per owner PID from CoreGraphics.
@@ -720,6 +857,12 @@ extern "C" {
     fn objc_autoreleasePoolPop(pool: *mut libc::c_void);
 }
 
+/// The text of an `NSString`, without control characters; empty for nil.
+///
+/// # Safety
+/// `ns` must be nil or a live `NSString`. (`UTF8String` returns a pointer
+/// that lives as long as the string or the current autorelease pool; it is
+/// copied here before either can go.)
 unsafe fn nsstring_to_rust(ns: *mut libc::c_void) -> String {
     if ns.is_null() {
         return String::new();
@@ -743,6 +886,13 @@ pub fn focus_process_window(pid: i32) -> Result<String, &'static str> {
     if pid <= 1 {
         return Err("Selected row has no application window");
     }
+    // SAFETY: every message goes through `objc_msgSend` cast to the exact
+    // signature of the method it names (arguments and return type), as the
+    // Objective-C runtime requires. The receivers are the class, or objects
+    // just returned and checked for nil where a nil would matter (a message
+    // to nil returns nil). Everything returned is autoreleased into the pool
+    // pushed here, which is popped on every path, after the last use: the
+    // strings are copied to Rust before that.
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let cls = objc_getClass(c"NSRunningApplication".as_ptr());
@@ -801,13 +951,20 @@ pub fn focus_process_window(pid: i32) -> Result<String, &'static str> {
         // CLI processes inside a terminal, AND `open -a` dispatches `kAEReopenApplication`
         // (`"rapp"`), switching Spaces, unminimizing, or reopening a `⌘W`-closed window!
         if bundle_path.ends_with(".app") {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(&bundle_path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            // Run from a thread of its own, which waits for `open` to exit:
+            // the key press returns at once, and the child is reaped. (A
+            // child that is spawned and never waited for stays in the
+            // process table as a zombie until macpow exits, one per press.)
+            // The wait is bounded; `open` is killed if it outlasts it.
+            let _ = std::thread::Builder::new()
+                .name("open-app".into())
+                .spawn(move || {
+                    let _ = crate::process_utils::command_output_timeout(
+                        "/usr/bin/open",
+                        &["-a", &bundle_path],
+                        Duration::from_secs(10),
+                    );
+                });
         }
         Ok(app_name)
     }
@@ -823,6 +980,13 @@ type CgsCopySpacesFn = unsafe extern "C" fn(
 fn skylight_space_fns() -> Option<(CgsMainConnFn, CgsCopySpacesFn)> {
     static FNS: std::sync::OnceLock<Option<(CgsMainConnFn, CgsCopySpacesFn)>> =
         std::sync::OnceLock::new();
+    // SAFETY: the path and the symbol names are NUL-terminated. The library
+    // is never closed, so the symbols stay valid for the life of the
+    // process. Each is cast to the C signature the function has in SkyLight
+    // (`int CGSMainConnectionID(void)`,
+    // `CFArrayRef CGSCopySpacesForWindows(int, int, CFArrayRef)`); these are
+    // private, so the signatures rest on how they are used elsewhere, not on
+    // a header.
     *FNS.get_or_init(|| unsafe {
         let handle = libc::dlopen(
             c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(),
@@ -847,7 +1011,14 @@ pub fn read_window_context_by_pid() -> HashMap<i32, WindowContext> {
     const OPTION_EXCLUDE_DESKTOP: u32 = 1 << 4;
     let mut out: HashMap<i32, WindowContext> = HashMap::new();
     let sl_fns = skylight_space_fns();
+    // SAFETY: `main_fn` is `CGSMainConnectionID`, which takes no arguments.
     let cgs_cid = sl_fns.map(|(main_fn, _)| unsafe { main_fn() }).unwrap_or(0);
+    // SAFETY: `CGWindowListCopyWindowInfo` returns an array this function
+    // owns and releases once, after the loop; the window dictionaries and
+    // their values are borrowed from it and read (through the type-checking
+    // `cf_utils` getters) only inside the loop. The one-element array built
+    // for `CGSCopySpacesForWindows` retains its element and is released
+    // right after the call, as is the array that call returns (Copy rule).
     unsafe {
         // Query all non-desktop windows across all Spaces, then require either
         // `kCGWindowIsOnscreen == true` OR membership in at least one active macOS Space
@@ -967,7 +1138,8 @@ pub struct ProcessSample {
     pub energy_nj: u64,
     /// Performance / Super-tier CPU energy in nanojoules (`ri_penergy_nj`).
     pub penergy_nj: u64,
-    /// Monotonic CPU active nanoseconds (`ri_user_time + ri_system_time + child`).
+    /// Monotonic CPU active nanoseconds of the process itself
+    /// (`ri_user_time + ri_system_time`; reaped children are not included).
     pub cpu_time_ns: u64,
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
@@ -985,7 +1157,48 @@ pub struct ProcessSample {
 /// Counters of every readable process, by pid.
 pub type ProcessScan = HashMap<i32, ProcessSample>;
 
-const MAX_PIDS: usize = 4096;
+/// Room for this many pids to begin with; the list grows when it fills up.
+const INITIAL_PIDS: usize = 4096;
+/// Never ask for more than this many: a count beyond it is not a process
+/// table (`kern.maxproc` is in the thousands), and the buffer size is passed
+/// to the kernel as a C `int` of bytes.
+const MAX_PIDS: usize = 1 << 20;
+
+/// Fills `pids` with the pid of every process and returns how many there are.
+///
+/// `proc_listallpids` stores what fits and reports how many it stored, so a
+/// list that comes back full may have been cut short: the processes beyond
+/// it would be missing from the scan, and with them their power. The buffer
+/// is then doubled and the list read again.
+fn list_all_pids(pids: &mut Vec<i32>) -> usize {
+    if pids.len() < INITIAL_PIDS {
+        pids.resize(INITIAL_PIDS, 0);
+    }
+    fill_pid_list(pids)
+}
+
+/// [`list_all_pids`] starting from the buffer as it is (at least one entry).
+fn fill_pid_list(pids: &mut Vec<i32>) -> usize {
+    if pids.is_empty() {
+        pids.push(0);
+    }
+    loop {
+        // SAFETY: `pids` is a writable buffer of `size_of_val` bytes, the
+        // size passed; the kernel writes at most that many.
+        let stored = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(pids.as_slice()) as c_int,
+            )
+        };
+        let stored = usize::try_from(stored).unwrap_or(0).min(pids.len());
+        if stored < pids.len() || pids.len() >= MAX_PIDS {
+            return stored;
+        }
+        let doubled = (pids.len() * 2).min(MAX_PIDS);
+        pids.resize(doubled, 0);
+    }
+}
 
 /// Stateful scanner that caches `(start_abstime, ri_uuid) -> (ppid, name, context)`
 /// across ticks so `proc_pidinfo` and `KERN_PROCARGS2` are only called when a
@@ -1006,20 +1219,19 @@ struct CachedIdentity {
 #[derive(Default)]
 pub struct ProcessScanner {
     name_cache: HashMap<i32, CachedIdentity>,
+    /// The pid list of the last scan; kept to keep its size.
+    pids: Vec<i32>,
+    /// Buffer for argument areas too large for the stack; kept between
+    /// processes and scans so that the rare large one allocates nothing.
+    procargs_heap: Vec<u8>,
 }
 
 impl ProcessScanner {
     /// Scans all processes, returning `(readable_scan, unreadable_eperm_count)`.
     pub fn scan(&mut self) -> (ProcessScan, u32) {
         let flavor = rusage_flavor();
-        let mut pids = [0i32; MAX_PIDS];
-        let stored = unsafe {
-            libc::proc_listallpids(
-                pids.as_mut_ptr().cast(),
-                std::mem::size_of_val(&pids) as c_int,
-            )
-        };
-        let stored = usize::try_from(stored).unwrap_or(0).min(pids.len());
+        let mut pids = std::mem::take(&mut self.pids);
+        let stored = list_all_pids(&mut pids);
 
         let mut scan = ProcessScan::with_capacity(stored);
         let mut unreadable = 0u32;
@@ -1054,7 +1266,8 @@ impl ProcessScanner {
                     }
                     _ => {
                         let (fresh_ppid, fresh_rpid, raw_name) = read_ppid_rpid_and_name(pid);
-                        let (args, exec_path) = read_procargs_and_exec(pid);
+                        let (args, exec_path) =
+                            read_procargs_and_exec(pid, &mut self.procargs_heap);
                         let fresh_name = refine_process_name(&raw_name, &exec_path, &args);
                         let slot = extract_ipc_slot(&args);
                         let is_sys = is_system_pool_path(&exec_path);
@@ -1106,12 +1319,7 @@ impl ProcessScanner {
                     argv_domains,
                     energy_nj: info.energy_nj(flavor),
                     penergy_nj: info.penergy_nj(flavor),
-                    cpu_time_ns: mach_ticks_to_ns(
-                        info.ri_user_time
-                            .saturating_add(info.ri_system_time)
-                            .saturating_add(info.ri_child_user_time)
-                            .saturating_add(info.ri_child_system_time),
-                    ),
+                    cpu_time_ns: mach_ticks_to_ns(info.own_cpu_ticks()),
                     disk_read_bytes: info.ri_diskio_bytesread,
                     disk_write_bytes: info.ri_diskio_byteswritten,
                     phys_mem_bytes: info.ri_phys_footprint,
@@ -1124,6 +1332,7 @@ impl ProcessScanner {
             );
         }
         self.name_cache.retain(|pid, _| scan.contains_key(pid));
+        self.pids = pids;
         (scan, unreadable)
     }
 }
@@ -1374,8 +1583,9 @@ struct Tracked {
     session_dram_nj: u64,
     session_ssd_nj: u64,
     window: EnergyWindow,
+    /// The share of `window` spent on the performance cores. There is no
+    /// window for the efficiency cores: their power is the difference.
     p_window: EnergyWindow,
-    e_window: EnergyWindow,
     gpu_window: EnergyWindow,
     dram_window: EnergyWindow,
     ssd_window: EnergyWindow,
@@ -1426,8 +1636,6 @@ impl Tracked {
         window.push(now, 0);
         let mut p_window = EnergyWindow::default();
         p_window.push(now, 0);
-        let mut e_window = EnergyWindow::default();
-        e_window.push(now, 0);
         let mut gpu_window = EnergyWindow::default();
         gpu_window.push(now, 0);
         let mut dram_window = EnergyWindow::default();
@@ -1461,7 +1669,6 @@ impl Tracked {
             session_ssd_nj: 0,
             window,
             p_window,
-            e_window,
             gpu_window,
             dram_window,
             ssd_window,
@@ -1519,14 +1726,51 @@ impl Tracked {
         }
     }
 
+    /// Sets the network baseline of a process that is seen for the first
+    /// time (or has been replaced by another under its pid).
+    ///
+    /// `counters` are its totals in the current snapshot, if it is listed.
+    /// A process that a snapshot does not list has nothing open, so its
+    /// baseline is zero and what it sends from now on is this session's.
+    /// Without any snapshot (`has_snapshot` false) no baseline is set: the
+    /// first counters that arrive become it.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_net(
+        &mut self,
+        counters: Option<(u64, u64)>,
+        has_snapshot: bool,
+        socks: Option<&[ProcSocketSample]>,
+        unbound: &[ProcSocketSample],
+        fast_socks: &[FastSocketTuple],
+        read_at: Instant,
+        now: Instant,
+    ) {
+        if let Some((rx, tx)) = counters {
+            self.net_rx_bytes = rx;
+            self.net_tx_bytes = tx;
+            self.net_prev = Some((rx, tx, read_at));
+        } else if has_snapshot {
+            self.net_prev = Some((0, 0, read_at));
+        }
+        match socks {
+            Some(socks) => self.seed_net_sockets(socks, unbound, fast_socks, now),
+            None if !fast_socks.is_empty() => self.record_fast_sockets(fast_socks),
+            None => {}
+        }
+    }
+
+    /// Takes the sockets of a snapshot as the baseline: what they have
+    /// carried so far is not traffic of this session. `unbound` are the
+    /// sockets without a remote address.
     fn seed_net_sockets(
         &mut self,
         socks: &[ProcSocketSample],
+        unbound: &[ProcSocketSample],
         fast_socks: &[FastSocketTuple],
         now: Instant,
     ) {
         self.net_sockets_prev.clear();
-        for s in socks {
+        for s in socks.iter().chain(unbound) {
             self.net_sockets_prev.insert(
                 (s.proto, s.local_port, s.remote_ip, s.remote_port),
                 (s.rx_bytes, s.tx_bytes),
@@ -1548,13 +1792,21 @@ impl Tracked {
         }
     }
 
+    /// Accounts for the sockets of one snapshot. `unbound` are the sockets
+    /// without a remote address. `snapshot_dt_s` is the time between this
+    /// snapshot and the one before it, when the caller stamps its snapshots:
+    /// the bytes that are new in this snapshot were carried in that time,
+    /// whenever the tick that brings them happens to run.
+    #[allow(clippy::too_many_arguments)]
     fn update_net_sockets(
         &mut self,
         socks: &[ProcSocketSample],
+        unbound: &[ProcSocketSample],
         fast_socks: &[FastSocketTuple],
         proc_delta: (u64, u64),
         now: Instant,
         net_fresh: bool,
+        snapshot_dt_s: Option<f64>,
         stamped: bool,
     ) {
         self.record_fast_sockets(fast_socks);
@@ -1564,18 +1816,20 @@ impl Tracked {
         }
         let raw_dt = now.duration_since(self.net_last_poll_at).as_secs_f64();
         let all_idle = self.net_endpoints.values().all(|e| e.rates == (0.0, 0.0));
-        let dt_s = if !stamped && all_idle && raw_dt > NET_COUNTERS_IDLE_SECS {
+        let dt_s = if let Some(dt) = snapshot_dt_s {
+            dt
+        } else if !stamped && all_idle && raw_dt > NET_COUNTERS_IDLE_SECS {
             NET_COUNTERS_REFRESH.as_secs_f64()
         } else {
             raw_dt
         }
         .max(0.01);
-        let mut next_prev = HashMap::with_capacity(socks.len());
+        let mut next_prev = HashMap::with_capacity(socks.len() + unbound.len());
         let mut deltas: HashMap<EndpointIpKey, (u64, u64)> = HashMap::new();
         let mut sock_sum_rx = 0u64;
         let mut sock_sum_tx = 0u64;
 
-        for s in socks {
+        for s in socks.iter().chain(unbound) {
             let skey = (s.proto, s.local_port, s.remote_ip, s.remote_port);
             let (d_rx, d_tx) = match self.net_sockets_prev.get(&skey) {
                 Some(&(prx, ptx)) if s.rx_bytes >= prx && s.tx_bytes >= ptx => {
@@ -1587,6 +1841,14 @@ impl Tracked {
             if d_rx > 0 || d_tx > 0 {
                 sock_sum_rx = sock_sum_rx.saturating_add(d_rx);
                 sock_sum_tx = sock_sum_tx.saturating_add(d_tx);
+                if s.remote_ip.is_unspecified() {
+                    // An unbound socket: its bytes are accounted for (they
+                    // are not those of a connection that closed, which is
+                    // what the remainder below is taken to be) but belong to
+                    // no host. They stay in the process total and show up
+                    // in its "Other Hosts" row.
+                    continue;
+                }
                 let port_bucket = if s.remote_ip.is_loopback() && s.remote_port >= 49_152 {
                     0
                 } else {
@@ -1861,7 +2123,8 @@ impl Tracked {
         alive: bool,
         root: (i32, String),
         win_ctx: Option<&WindowContext>,
-        dns: Option<&DnsResolver>,
+        // `None`: no per-host breakdown. `Some(None)`: the global resolver.
+        endpoints: Option<Option<&DnsResolver>>,
     ) -> ProcessPower {
         let cpu_w = if alive { self.window.power_w() } else { 0.0 };
         let pcpu_w = if alive {
@@ -1955,7 +2218,9 @@ impl Tracked {
             },
             peak_mem_bytes: self.peak_mem_bytes,
             session_pageins: self.session_pageins,
-            net_endpoints: self.build_net_endpoints(alive, dns),
+            net_endpoints: endpoints
+                .map(|dns| self.build_net_endpoints(alive, dns))
+                .unwrap_or_default(),
         }
     }
 }
@@ -2151,10 +2416,26 @@ pub struct ProcessReport {
 pub struct ProcessHwContext<'a> {
     pub gpu_clients: Option<&'a HashMap<i32, (String, u64)>>,
     pub windows: Option<&'a HashMap<i32, WindowContext>>,
+    /// Sockets with a remote address of the network snapshot, by pid.
     pub net_sockets: Option<&'a HashMap<i32, Vec<ProcSocketSample>>>,
+    /// Sockets without a remote address of the same snapshot
+    /// (`ProcNetSnapshot::unbound`). Only read together with `net_sockets`.
+    pub net_unbound: Option<&'a HashMap<i32, Vec<ProcSocketSample>>>,
     pub fast_sockets: Option<&'a HashMap<i32, Vec<FastSocketTuple>>>,
+    /// When the network snapshot passed along (the counters `net` of
+    /// `update_full`, `net_sockets`, `net_unbound`) was taken.
+    ///
+    /// `None` together with empty counters and no sockets means that no
+    /// snapshot has been taken yet. The tracker then sets no network
+    /// baseline: a process whose counters are not known cannot be assumed to
+    /// be at zero, or the first real snapshot would count everything its
+    /// open connections have ever carried as traffic of this session.
     pub net_stamp: Option<Instant>,
     pub dns: Option<&'a DnsResolver>,
+    /// Leave `ProcessPower::net_endpoints` empty and ask the resolver nothing.
+    /// For a front end that does not show traffic per host: naming the hosts
+    /// is what sends DNS lookups (see `SamplerOptions::process_net_endpoints`).
+    pub skip_net_endpoints: bool,
     pub soc_cpu_w: f32,
     pub soc_gpu_w: f32,
     pub soc_dram_w: f32,
@@ -2162,6 +2443,34 @@ pub struct ProcessHwContext<'a> {
     pub total_busy_cores: f64,
     pub mem_used_bytes: u64,
     pub unreadable_count: u32,
+}
+
+impl<'a> ProcessHwContext<'a> {
+    /// Fills in the network fields from the snapshot last published and the
+    /// time it was read at (`None`: none has been read yet, and `snapshot`
+    /// is still the empty placeholder). Pass `snapshot.totals` as the
+    /// counters of the same `update_full`.
+    ///
+    /// Before the first snapshot nothing is passed on, not even an empty
+    /// socket list: an empty list says "this process has no connection",
+    /// which is not known yet. `with_sockets` is whether the per-host
+    /// breakdown is wanted at all.
+    pub fn with_net_snapshot(
+        mut self,
+        snapshot: &'a crate::io_counters::ProcNetSnapshot,
+        read_at: Option<Instant>,
+        with_sockets: bool,
+    ) -> Self {
+        self.net_stamp = read_at;
+        if with_sockets && read_at.is_some() {
+            self.net_sockets = Some(&snapshot.sockets);
+            self.net_unbound = Some(&snapshot.unbound);
+        } else {
+            self.net_sockets = None;
+            self.net_unbound = None;
+        }
+        self
+    }
 }
 
 /// Turns successive process scans into per-process power, disk, network, and wakeup accounting.
@@ -2236,11 +2545,12 @@ impl ProcessTracker {
         hw: ProcessHwContext<'_>,
         now: Instant,
     ) -> ProcessReport {
-        let tick_dt_s = self
-            .last_update
-            .map(|t| now.duration_since(t).as_secs_f64())
-            .unwrap_or(0.0);
+        // The tick this update accounts for runs from the update before to
+        // `now`. (The first update has no tick: it only sets baselines.)
+        let tick_start = self.last_update.unwrap_or(now);
+        let tick_dt_s = now.duration_since(tick_start).as_secs_f64();
         self.last_update = Some(now);
+        let prev_net_stamp = self.last_net_stamp;
         let net_fresh = match hw.net_stamp {
             Some(stamp) => {
                 let changed = self.last_net_stamp != Some(stamp);
@@ -2249,10 +2559,31 @@ impl ProcessTracker {
             }
             None => true,
         };
+        // Whether this update carries a network snapshot at all. Before the
+        // first one (the sampler's `nettop` thread has not answered yet)
+        // nothing is known about any process's counters.
+        let has_net_snapshot =
+            hw.net_stamp.is_some() || hw.net_sockets.is_some() || !net.is_empty();
+        // The time a fresh, stamped snapshot covers: since the one before.
+        let net_snapshot_dt_s = match (hw.net_stamp, prev_net_stamp) {
+            (Some(cur), Some(prev)) if cur > prev => Some(cur.duration_since(prev).as_secs_f64()),
+            _ => None,
+        };
+        // When the counters of this update were read.
+        let net_read_at = hw.net_stamp.unwrap_or(now);
+        let no_sockets: &[ProcSocketSample] = &[];
+        let unbound_of = |pid: i32| -> &[ProcSocketSample] {
+            hw.net_unbound
+                .and_then(|map| map.get(&pid))
+                .map_or(no_sockets, Vec::as_slice)
+        };
 
         let mut cpu_deltas: Vec<(i32, u64, u64, u64)> = Vec::new();
         let mut gpu_deltas: Vec<(i32, u64)> = Vec::new();
         let mut disk_deltas: Vec<(i32, u64)> = Vec::new();
+        // Processes whose tracking starts (or starts over) with this update.
+        // Their baseline is `now`: nothing of this tick is theirs.
+        let mut tracked_from_now: HashSet<i32> = HashSet::new();
 
         for (&pid, sample) in scan {
             let fast_socks: &[FastSocketTuple] = hw
@@ -2279,26 +2610,21 @@ impl ProcessTracker {
                     if let Some(dns) = hw.dns {
                         dns.hint_domains(&tr.argv_domains);
                     }
-                    if let Some(&(rx, tx)) = net.get(&pid) {
-                        tr.net_rx_bytes = rx;
-                        tr.net_tx_bytes = tx;
-                        tr.net_prev = Some((rx, tx, now));
-                    } else if hw.net_sockets.is_some() || !net.is_empty() {
-                        tr.net_prev = Some((0, 0, now));
-                    }
-                    if let Some(smap) = hw.net_sockets {
-                        tr.seed_net_sockets(
-                            smap.get(&pid).map_or(&[], Vec::as_slice),
-                            fast_socks,
-                            now,
-                        );
-                    } else if !fast_socks.is_empty() {
-                        tr.record_fast_sockets(fast_socks);
-                    }
+                    tr.seed_net(
+                        net.get(&pid).copied(),
+                        has_net_snapshot,
+                        hw.net_sockets
+                            .map(|smap| smap.get(&pid).map_or(no_sockets, Vec::as_slice)),
+                        unbound_of(pid),
+                        fast_socks,
+                        net_read_at,
+                        now,
+                    );
                     if let Some(gmap) = hw.gpu_clients {
                         tr.gpu_time_ns = gmap.get(&pid).map(|(_, ns)| *ns);
                     }
                     entry.insert(tr);
+                    tracked_from_now.insert(pid);
                     continue;
                 }
             };
@@ -2316,22 +2642,21 @@ impl ProcessTracker {
                 if let Some(dns) = hw.dns {
                     dns.hint_domains(&tr.argv_domains);
                 }
-                if let Some(&(rx, tx)) = net.get(&pid) {
-                    tr.net_rx_bytes = rx;
-                    tr.net_tx_bytes = tx;
-                    tr.net_prev = Some((rx, tx, now));
-                } else if hw.net_sockets.is_some() || !net.is_empty() {
-                    tr.net_prev = Some((0, 0, now));
-                }
-                if let Some(smap) = hw.net_sockets {
-                    tr.seed_net_sockets(smap.get(&pid).map_or(&[], Vec::as_slice), fast_socks, now);
-                } else if !fast_socks.is_empty() {
-                    tr.record_fast_sockets(fast_socks);
-                }
+                tr.seed_net(
+                    net.get(&pid).copied(),
+                    has_net_snapshot,
+                    hw.net_sockets
+                        .map(|smap| smap.get(&pid).map_or(no_sockets, Vec::as_slice)),
+                    unbound_of(pid),
+                    fast_socks,
+                    net_read_at,
+                    now,
+                );
                 if let Some(gmap) = hw.gpu_clients {
                     tr.gpu_time_ns = gmap.get(&pid).map(|(_, ns)| *ns);
                 }
                 *tracked = tr;
+                tracked_from_now.insert(pid);
                 continue;
             }
             if tracked.context.is_empty() && !sample.context.is_empty() {
@@ -2440,40 +2765,54 @@ impl ProcessTracker {
                         tracked.session_net_tx += d_tx;
                         self.session_net_bytes += d_rx + d_tx;
 
-                        let net_elapsed = now.duration_since(pt).as_secs_f64();
                         if (rx, tx) != (prx, ptx) {
-                            let dt_s = net_elapsed.max(0.01);
+                            // With stamped snapshots the new bytes were
+                            // carried between the last two of them. Without
+                            // stamps: since the counters last changed.
+                            let since_change =
+                                net_read_at.saturating_duration_since(pt).as_secs_f64();
+                            let dt_s = net_snapshot_dt_s.unwrap_or(since_change).max(0.01);
                             tracked.net_rates = (
                                 rx.saturating_sub(prx) as f64 / dt_s,
                                 tx.saturating_sub(ptx) as f64 / dt_s,
                             );
-                            tracked.net_prev = Some((rx, tx, now));
-                        } else if net_elapsed > NET_COUNTERS_IDLE_SECS {
+                            tracked.net_prev = Some((rx, tx, net_read_at));
+                        } else if now.saturating_duration_since(pt).as_secs_f64()
+                            > NET_COUNTERS_IDLE_SECS
+                        {
                             tracked.net_rates = (0.0, 0.0);
                         }
                     }
                     None => {
-                        tracked.net_prev = Some((rx, tx, now));
+                        // First counters of a process tracked since before
+                        // the first snapshot: its baseline, not its traffic.
+                        tracked.net_prev = Some((rx, tx, net_read_at));
                     }
                 }
                 tracked.net_rx_bytes = rx;
                 tracked.net_tx_bytes = tx;
             } else if let Some((_, _, pt)) = tracked.net_prev {
-                if now.duration_since(pt).as_secs_f64() > NET_COUNTERS_IDLE_SECS {
+                if now.saturating_duration_since(pt).as_secs_f64() > NET_COUNTERS_IDLE_SECS {
                     tracked.net_rates = (0.0, 0.0);
                 }
+            } else if has_net_snapshot {
+                // A snapshot without this process: nothing of it is open, so
+                // its counters stand at zero and whatever comes is new.
+                tracked.net_prev = Some((0, 0, net_read_at));
             }
             if let Some(smap) = hw.net_sockets {
-                let socks: &[ProcSocketSample] = smap.get(&pid).map_or(&[], Vec::as_slice);
+                let socks: &[ProcSocketSample] = smap.get(&pid).map_or(no_sockets, Vec::as_slice);
                 if !tracked.net_sockets_seeded {
-                    tracked.seed_net_sockets(socks, fast_socks, now);
+                    tracked.seed_net_sockets(socks, unbound_of(pid), fast_socks, now);
                 } else {
                     tracked.update_net_sockets(
                         socks,
+                        unbound_of(pid),
                         fast_socks,
                         proc_net_delta,
                         now,
                         net_fresh,
+                        net_snapshot_dt_s,
                         hw.net_stamp.is_some(),
                     );
                 }
@@ -2529,9 +2868,17 @@ impl ProcessTracker {
         //    (preserving XNU's relative `ri_energy_nj` / `ri_penergy_nj` weights while
         //    including cluster L2/SRAM/CLPC scaling and booking unreadable EPERM CPU
         //    share to `KERNEL_SYNTH_PID`), or use raw `ri_energy_nj` in unit tests.
+        //
+        // The row is created by the first tick that leaves it something, and
+        // its windows begin at the start of that tick, not at `now_ts`: the
+        // energy booked right after covers the tick. With a window that
+        // began at `now_ts` that energy had no time span, read as 0 W, and
+        // was then counted into the next tick's span: twice the row's power
+        // one update later, wearing off over the window.
         fn ensure_kernel_entry(
             known: &mut HashMap<i32, Tracked>,
             unread: u32,
+            tick_start: Instant,
             now_ts: Instant,
         ) -> &mut Tracked {
             let kname = format!("Kernel & root daemons ({unread} sys procs)");
@@ -2542,7 +2889,7 @@ impl ProcessTracker {
                     context: "sudo for per-PID details".into(),
                     ..Default::default()
                 };
-                Tracked::new(&s, now_ts)
+                Tracked::new(&s, tick_start)
             });
             tr.name = kname;
             tr.last_seen = now_ts;
@@ -2587,7 +2934,8 @@ impl ProcessTracker {
             self.session_nj += distributed_nj;
             let kernel_cpu_nj = (tick_cpu_nj as u64).saturating_sub(distributed_nj);
             if hw.unreadable_count > 0 && kernel_cpu_nj > 0 {
-                let ktr = ensure_kernel_entry(&mut self.known, hw.unreadable_count, now);
+                let ktr =
+                    ensure_kernel_entry(&mut self.known, hw.unreadable_count, tick_start, now);
                 ktr.session_nj += kernel_cpu_nj;
                 ktr.session_e_nj += kernel_cpu_nj;
                 self.session_nj += kernel_cpu_nj;
@@ -2623,6 +2971,13 @@ impl ProcessTracker {
 
         // 3. Attribute measured DRAM energy proportionally to physical RAM footprint
         //    (booking wired/root memory remainder to `KERNEL_SYNTH_PID`).
+        //
+        //    A process first seen in this update gets no share of this tick,
+        //    as it gets none of its CPU, GPU or disk energy: its windows
+        //    begin at `now`, and energy booked at that very instant would be
+        //    counted into the next tick's span (see `ensure_kernel_entry`).
+        //    Its footprint still counts in the denominator, so its share
+        //    stays in the remainder.
         if tick_dt_s > 0.0 && hw.soc_dram_w > 0.0 {
             let tick_dram_nj = (hw.soc_dram_w as f64 * tick_dt_s * 1e9).max(0.0) as u128;
             let sum_proc_mem: u128 = self
@@ -2635,7 +2990,10 @@ impl ProcessTracker {
             if denom_mem > 0 && tick_dram_nj > 0 {
                 let mut added_dram = 0u64;
                 for (&pid, tr) in &mut self.known {
-                    if scan.contains_key(&pid) && tr.phys_mem_bytes > 0 {
+                    if scan.contains_key(&pid)
+                        && tr.phys_mem_bytes > 0
+                        && !tracked_from_now.contains(&pid)
+                    {
                         let share_nj =
                             (tick_dram_nj * tr.phys_mem_bytes as u128 / denom_mem) as u64;
                         tr.session_dram_nj += share_nj;
@@ -2646,7 +3004,8 @@ impl ProcessTracker {
                 let rem_dram_nj = (tick_dram_nj as u64).saturating_sub(added_dram);
                 if hw.unreadable_count > 0 && rem_dram_nj > 0 {
                     let rem_mem = hw.mem_used_bytes.saturating_sub(sum_proc_mem as u64);
-                    let ktr = ensure_kernel_entry(&mut self.known, hw.unreadable_count, now);
+                    let ktr =
+                        ensure_kernel_entry(&mut self.known, hw.unreadable_count, tick_start, now);
                     ktr.phys_mem_bytes = rem_mem;
                     ktr.peak_mem_bytes = ktr.peak_mem_bytes.max(rem_mem);
                     ktr.session_dram_nj += rem_dram_nj;
@@ -2681,7 +3040,6 @@ impl ProcessTracker {
             if is_pid_alive(pid) {
                 tr.window.push(now, tr.session_nj);
                 tr.p_window.push(now, tr.session_p_nj);
-                tr.e_window.push(now, tr.session_e_nj);
                 tr.gpu_window.push(now, tr.session_gpu_nj);
                 tr.dram_window.push(now, tr.session_dram_nj);
                 tr.ssd_window.push(now, tr.session_ssd_nj);
@@ -2758,6 +3116,7 @@ impl ProcessTracker {
             pp
         };
 
+        let endpoints = (!hw.skip_net_endpoints).then_some(hw.dns);
         let processes: Vec<ProcessPower> = top
             .into_iter()
             .map(|(pid, tracked)| {
@@ -2767,7 +3126,7 @@ impl ProcessTracker {
                     .unwrap_or_else(|| resolve_tree_root(pid, &self.known, &bundle_roots));
                 let wctx = hw.windows.and_then(|w| w.get(&pid));
                 enrich_pp(
-                    tracked.to_process_power(pid, is_pid_alive(pid), root, wctx, hw.dns),
+                    tracked.to_process_power(pid, is_pid_alive(pid), root, wctx, endpoints),
                     tracked,
                 )
             })
@@ -2785,7 +3144,7 @@ impl ProcessTracker {
                     .unwrap_or_else(|| resolve_tree_root(pid, &self.known, &bundle_roots));
                 let wctx = hw.windows.and_then(|w| w.get(&pid));
                 enrich_pp(
-                    tr.to_process_power(pid, is_pid_alive(pid), root, wctx, hw.dns),
+                    tr.to_process_power(pid, is_pid_alive(pid), root, wctx, endpoints),
                     tr,
                 )
             })
@@ -3712,5 +4071,822 @@ mod tests {
         assert_eq!(p.net_endpoints[0].session_tx_bytes, 4_000);
         assert_eq!(p.net_endpoints[0].rx_bps, 25_000.0);
         assert_eq!(p.net_endpoints[0].tx_bps, 2_000.0);
+    }
+
+    /// A `KERN_PROCARGS2` area: `argc`, the path, padding, strings.
+    fn procargs_area(argc: i32, path: &str, strings: &[&str]) -> Vec<u8> {
+        let mut area = argc.to_ne_bytes().to_vec();
+        area.extend_from_slice(path.as_bytes());
+        area.extend_from_slice(&[0, 0, 0, 0]); // the terminator and padding
+        for s in strings {
+            area.extend_from_slice(s.as_bytes());
+            area.push(0);
+        }
+        area
+    }
+
+    #[test]
+    fn procargs_are_split_into_path_and_arguments() {
+        let area = procargs_area(
+            3,
+            "/usr/bin/curl",
+            &["curl", "-s", "https://example.com", "HOME=/Users/me"],
+        );
+        let (args, path) = parse_procargs(&area);
+        assert_eq!(path, "/usr/bin/curl");
+        assert_eq!(args, ["curl", "-s", "https://example.com"]);
+    }
+
+    #[test]
+    fn empty_arguments_count_so_that_the_environment_is_never_read() {
+        // A process that replaced its command line by a title: argv[0] is the
+        // title, the other three arguments are left as empty strings.
+        let area = procargs_area(
+            4,
+            "/usr/local/bin/node",
+            &[
+                "worker: idle",
+                "",
+                "",
+                "",
+                "API_TOKEN=secret.example.com",
+                "HOME=/Users/me",
+            ],
+        );
+        let (args, _) = parse_procargs(&area);
+        assert_eq!(
+            args,
+            ["worker: idle"],
+            "the environment follows argc strings"
+        );
+        // And so no host hint can come out of an environment variable.
+        assert!(extract_host_hints_from_args("node", &args).is_empty());
+    }
+
+    #[test]
+    fn malformed_procargs_areas_yield_nothing_made_up() {
+        assert_eq!(parse_procargs(&[]), (Vec::new(), String::new()));
+        assert_eq!(parse_procargs(&[1, 0]), (Vec::new(), String::new()));
+        // What a too-small buffer comes back as: argc and zeros.
+        let mut zeros = 7i32.to_ne_bytes().to_vec();
+        zeros.resize(4096, 0);
+        assert_eq!(parse_procargs(&zeros), (Vec::new(), String::new()));
+        // A negative argc, and one larger than the strings that are there.
+        let (args, path) = parse_procargs(&procargs_area(-1, "/bin/x", &["x"]));
+        assert_eq!((args.len(), path.as_str()), (0, "/bin/x"));
+        let (args, _) = parse_procargs(&procargs_area(9, "/bin/x", &["x", "y"]));
+        assert_eq!(args, ["x", "y"]);
+        // No more than the limit, however many the process has.
+        let many: Vec<&str> = std::iter::repeat_n("a", 100).collect();
+        let (args, _) = parse_procargs(&procargs_area(100, "/bin/x", &many));
+        assert_eq!(args.len(), MAX_PROCARGS);
+    }
+
+    #[test]
+    fn own_arguments_are_read_in_full_whatever_their_size() {
+        let own_pid = std::process::id() as i32;
+        let expected: Vec<String> = std::env::args().take(MAX_PROCARGS).collect();
+        let mut heap = Vec::new();
+        let (args, path) = read_procargs_and_exec(own_pid, &mut heap);
+        assert_eq!(args, expected);
+        assert!(path.starts_with('/'), "{path}");
+
+        // A child with an argument area far beyond the first buffer.
+        let big = "x".repeat(3 * PROCARGS_STACK_BYTES);
+        let mut child = std::process::Command::new("/bin/sleep")
+            .args(["600", &big])
+            .spawn()
+            .expect("spawn /bin/sleep");
+        // The child is forked first and replaces its arguments on exec.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (args, path) = loop {
+            let read = read_procargs_and_exec(child.id() as i32, &mut heap);
+            if read.1 == "/bin/sleep" || Instant::now() >= deadline {
+                break read;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(path, "/bin/sleep");
+        assert_eq!(args, ["/bin/sleep", "600", big.as_str()]);
+    }
+
+    #[test]
+    fn pid_list_grows_until_every_process_fits() {
+        let own_pid = std::process::id() as i32;
+        let mut pids = Vec::new();
+        let count = list_all_pids(&mut pids);
+        assert!(count > 4 && count < pids.len(), "{count} of {}", pids.len());
+        assert!(pids[..count].contains(&own_pid));
+
+        // Room for 4 pids is what the kernel fills and reports as stored...
+        let mut small = vec![0i32; 4];
+        // SAFETY: `small` holds 4 writable pids and that size is passed.
+        let stored = unsafe { libc::proc_listallpids(small.as_mut_ptr().cast(), 16) };
+        assert_eq!(
+            stored, 4,
+            "a list cut short comes back full, without an error"
+        );
+
+        // ...and from there the list grows until it is no longer full.
+        let grown = fill_pid_list(&mut small);
+        assert!(grown < small.len(), "{grown} of {}", small.len());
+        assert!(small[..grown].contains(&own_pid));
+        // Processes start and exit between the two listings.
+        assert!(grown.abs_diff(count) < 50, "{grown} against {count}");
+    }
+
+    #[test]
+    fn a_title_is_a_role_only_when_the_process_names_itself() {
+        let ctx = |name: &str, argv0: &str| parse_procargs_context(name, &[argv0.to_string()]);
+        assert_eq!(
+            ctx("Cursor Helper", "Cursor Helper: fileWatcher [4:bf]"),
+            "fileWatcher"
+        );
+        assert_eq!(ctx("tsserver", "tsserver[6.0.3]: syntax"), "syntax");
+        assert_eq!(ctx("sshd", "sshd: me@ttys003"), "me@ttys003");
+        // A command line that happens to hold ": ": what follows is the value
+        // of a header, not a role, and must not become a label.
+        assert_eq!(
+            ctx(
+                "node",
+                "npm exec tool --header Authorization: Bearer s3cr3t"
+            ),
+            ""
+        );
+        // A path with a colon in a directory name.
+        assert_eq!(ctx("tool", "/Users/me/Project: v2/bin/tool"), "");
+        assert_eq!(ctx("", ": x"), "");
+    }
+
+    #[test]
+    fn reaped_children_are_not_part_of_a_process_cpu_time() {
+        let info = RusageInfoV6 {
+            ri_user_time: 700,
+            ri_system_time: 300,
+            ri_child_user_time: 40_000,
+            ri_child_system_time: 9_000,
+            ..Default::default()
+        };
+        assert_eq!(info.own_cpu_ticks(), 1_000);
+    }
+
+    fn tcp_sock(lport: u16, ip: IpAddr, rx: u64, tx: u64) -> ProcSocketSample {
+        ProcSocketSample {
+            proto: crate::io_counters::PROTO_TCP,
+            local_port: lport,
+            remote_ip: ip,
+            remote_port: 443,
+            scope_iface: String::new(),
+            rx_bytes: rx,
+            tx_bytes: tx,
+        }
+    }
+
+    /// One update the way the sampler makes it: with the snapshot its
+    /// `nettop` thread last published, read at `read_at` (`None`: not yet).
+    fn update_like_the_sampler(
+        tracker: &mut ProcessTracker,
+        scan: &ProcessScan,
+        snapshot: &crate::io_counters::ProcNetSnapshot,
+        read_at: Option<Instant>,
+        dns: &DnsResolver,
+        now: Instant,
+    ) -> ProcessReport {
+        tracker.update_full(
+            scan,
+            &snapshot.totals,
+            ProcessHwContext {
+                dns: Some(dns),
+                ..Default::default()
+            }
+            .with_net_snapshot(snapshot, read_at, true),
+            now,
+        )
+    }
+
+    #[test]
+    fn traffic_from_before_the_first_snapshot_is_not_this_sessions() {
+        use crate::io_counters::ProcNetSnapshot;
+        let at = clock();
+        let host: IpAddr = "95.216.10.20".parse().unwrap();
+        let dns = DnsResolver::with_entries([(host, Some("files.example.org".into()))]);
+        let mut tracker = ProcessTracker::default();
+
+        // The process scan is faster than `nettop`: the first update runs
+        // before any snapshot exists.
+        let nothing_yet = ProcNetSnapshot::default();
+        update_like_the_sampler(
+            &mut tracker,
+            &scan(&[(42, "sync", 10 * J), (43, "idle", 10 * J)]),
+            &nothing_yet,
+            None,
+            &dns,
+            at(0.0),
+        );
+
+        // The first snapshot: a download that has been running for an hour.
+        let first = ProcNetSnapshot {
+            totals: HashMap::from([(42, (5_000_000_000, 80_000_000))]),
+            sockets: HashMap::from([(42, vec![tcp_sock(50001, host, 5_000_000_000, 80_000_000)])]),
+            unbound: HashMap::new(),
+        };
+        let report = update_like_the_sampler(
+            &mut tracker,
+            &scan(&[(42, "sync", 11 * J), (43, "idle", 11 * J)]),
+            &first,
+            Some(at(0.2)),
+            &dns,
+            at(0.25),
+        );
+        let p = row(&report, 42).unwrap();
+        assert_eq!(
+            (p.session_net_rx_bytes, p.session_net_tx_bytes),
+            (0, 0),
+            "what the connection carried before macpow started is its baseline"
+        );
+        assert_eq!(
+            (p.net_rx_bps, p.net_tx_bps),
+            (0.0, 0.0),
+            "and no spike in the rate"
+        );
+        assert!(p.net_endpoints.is_empty(), "{:?}", p.net_endpoints);
+        assert_eq!(report.total_net_bytes, 0);
+
+        // From here on its traffic counts, at the rate of the 2 s between
+        // the two snapshots (not of the 1.9 s between the two updates).
+        let second = ProcNetSnapshot {
+            totals: HashMap::from([
+                (42, (5_000_300_000, 80_020_000)),
+                // 43 had nothing open before; all of this is new.
+                (43, (4_000, 1_000)),
+            ]),
+            sockets: HashMap::from([
+                (42, vec![tcp_sock(50001, host, 5_000_300_000, 80_020_000)]),
+                (43, vec![tcp_sock(50002, host, 4_000, 1_000)]),
+            ]),
+            unbound: HashMap::new(),
+        };
+        let report = update_like_the_sampler(
+            &mut tracker,
+            &scan(&[(42, "sync", 12 * J), (43, "idle", 12 * J)]),
+            &second,
+            Some(at(2.2)),
+            &dns,
+            at(2.15),
+        );
+        let p = row(&report, 42).unwrap();
+        assert_eq!(
+            (p.session_net_rx_bytes, p.session_net_tx_bytes),
+            (300_000, 20_000)
+        );
+        assert_eq!((p.net_rx_bps, p.net_tx_bps), (150_000.0, 10_000.0));
+        assert_eq!(p.net_endpoints.len(), 1);
+        assert_eq!(p.net_endpoints[0].host, "files.example.org");
+        assert_eq!(p.net_endpoints[0].session_rx_bytes, 300_000);
+        assert_eq!(p.net_endpoints[0].rx_bps, 150_000.0);
+        let idle = row(&report, 43).unwrap();
+        assert_eq!(
+            (idle.session_net_rx_bytes, idle.session_net_tx_bytes),
+            (4_000, 1_000)
+        );
+        assert_eq!(report.total_net_bytes, 325_000);
+    }
+
+    #[test]
+    fn bytes_of_unbound_sockets_are_not_given_to_connections_that_closed() {
+        use crate::io_counters::ProcNetSnapshot;
+        let at = clock();
+        let host: IpAddr = "95.216.10.20".parse().unwrap();
+        let dns = DnsResolver::with_entries([(host, Some("files.example.org".into()))]);
+        let mut tracker = ProcessTracker::default();
+        let unbound_udp = |rx: u64, tx: u64| ProcSocketSample {
+            proto: crate::io_counters::PROTO_UDP,
+            local_port: 5353,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            remote_port: 0,
+            scope_iface: String::new(),
+            rx_bytes: rx,
+            tx_bytes: tx,
+        };
+        let snapshot = |rx: u64, tx: u64| ProcNetSnapshot {
+            totals: HashMap::from([(42, (rx, tx))]),
+            sockets: HashMap::new(),
+            unbound: HashMap::from([(42, vec![unbound_udp(rx, tx)])]),
+        };
+        // The fast scan saw a short TCP connection that has closed since.
+        let fast = HashMap::from([(
+            42,
+            vec![FastSocketTuple {
+                proto: crate::io_counters::PROTO_TCP,
+                local_port: 61002,
+                remote_ip: host,
+                remote_port: 443,
+                scope_iface: String::new(),
+            }],
+        )]);
+        let no_fast = HashMap::new();
+        let mut update = |snap: &ProcNetSnapshot, fast, e: u64, stamp: f64| {
+            tracker.update_full(
+                &scan(&[(42, "resolver", e * J)]),
+                &snap.totals,
+                ProcessHwContext {
+                    dns: Some(&dns),
+                    fast_sockets: Some(fast),
+                    ..Default::default()
+                }
+                .with_net_snapshot(snap, Some(at(stamp)), true),
+                at(stamp),
+            )
+        };
+        update(&snapshot(900_000, 100_000), &no_fast, 10, 0.0);
+        update(&snapshot(900_000, 100_000), &fast, 11, 0.5);
+        // All the new bytes are on the unbound UDP socket.
+        let report = update(&snapshot(960_000, 104_000), &no_fast, 12, 2.0);
+
+        let p = row(&report, 42).unwrap();
+        assert_eq!(
+            (p.session_net_rx_bytes, p.session_net_tx_bytes),
+            (60_000, 4_000)
+        );
+        assert_eq!(p.net_endpoints.len(), 1, "{:?}", p.net_endpoints);
+        assert_eq!(
+            p.net_endpoints[0].host, OTHER_HOSTS_LABEL,
+            "UDP bytes to no particular host were booked on a TCP host"
+        );
+        assert_eq!(p.net_endpoints[0].session_rx_bytes, 60_000);
+        assert_eq!(p.net_endpoints[0].session_tx_bytes, 4_000);
+    }
+
+    #[test]
+    fn without_endpoints_traffic_is_still_counted_but_no_host_is_named() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let ctx = |stamp: f64| ProcessHwContext {
+            net_stamp: Some(at(stamp)),
+            skip_net_endpoints: true,
+            ..Default::default()
+        };
+        let net0 = HashMap::from([(42, (100_000u64, 50_000u64))]);
+        tracker.update_full(&scan(&[(42, "worker", 10 * J)]), &net0, ctx(0.0), at(0.0));
+        let net1 = HashMap::from([(42, (130_000u64, 56_000u64))]);
+        let report =
+            tracker.update_full(&scan(&[(42, "worker", 12 * J)]), &net1, ctx(2.0), at(2.0));
+
+        let p = report.candidates.iter().find(|p| p.pid == 42).unwrap();
+        assert_eq!(p.session_net_rx_bytes, 30_000);
+        assert_eq!(p.session_net_tx_bytes, 6_000);
+        assert_eq!(p.net_rx_bps, 15_000.0);
+        // Not even "Other Hosts": the row for bytes no host accounts for is
+        // part of the breakdown that was asked not to be made.
+        assert!(p.net_endpoints.is_empty(), "{:?}", p.net_endpoints);
+    }
+
+    // ── Attribution calibrated to the measured rails ─────────────────────
+    //
+    // The numbers are chosen so that every share is a whole number of
+    // nanojoules and every time span a whole second: the results are exact,
+    // and are compared with `assert_eq!`.
+
+    const GIB: u64 = 1 << 30;
+
+    /// One update with hardware context and no network counters.
+    fn calibrated(
+        tracker: &mut ProcessTracker,
+        scan: &ProcessScan,
+        hw: ProcessHwContext<'_>,
+        now: Instant,
+    ) -> ProcessReport {
+        tracker.update_full(scan, &HashMap::new(), hw, now)
+    }
+
+    #[test]
+    fn measured_cpu_energy_is_split_by_the_kernels_own_weights() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let sample = |name: &str, energy_nj: u64, penergy_nj: u64| ProcessSample {
+            name: name.into(),
+            energy_nj,
+            penergy_nj,
+            ..Default::default()
+        };
+        let scan_of = |a: (u64, u64), b: (u64, u64)| -> ProcessScan {
+            HashMap::from([(1, sample("a", a.0, a.1)), (2, sample("b", b.0, b.1))])
+        };
+        let rail = |watts: f32| ProcessHwContext {
+            soc_cpu_w: watts,
+            ..Default::default()
+        };
+
+        let first = scan_of((10 * J, 4 * J), (20 * J, 0));
+        let report = calibrated(&mut tracker, &first, rail(8.0), at(0.0));
+        assert_eq!(report.total_energy_mj, 0.0, "the first update has no tick");
+
+        // The kernel's counters say 3 J for `a`, half of it on P cores, and
+        // 1 J for `b`. The rail measured 8 W over this second: twice that.
+        let second = scan_of((13 * J, 4 * J + 3 * J / 2), (21 * J, 0));
+        let report = calibrated(&mut tracker, &second, rail(8.0), at(1.0));
+        let a = row(&report, 1).unwrap();
+        assert_eq!(a.cpu_energy_mj, 6000.0);
+        assert_eq!((a.pcpu_energy_mj, a.ecpu_energy_mj), (3000.0, 3000.0));
+        assert_eq!(a.power_w, 6.0);
+        assert_eq!((a.pcpu_power_w, a.ecpu_power_w), (3.0, 3.0));
+        let b = row(&report, 2).unwrap();
+        assert_eq!(b.cpu_energy_mj, 2000.0);
+        assert_eq!((b.pcpu_energy_mj, b.ecpu_energy_mj), (0.0, 2000.0));
+        assert_eq!(b.power_w, 2.0);
+        assert_eq!(report.total_energy_mj, 8000.0);
+        assert_eq!(report.total_power_w, 8.0);
+        assert!(
+            row(&report, KERNEL_SYNTH_PID).is_none(),
+            "every process was readable: nothing is left for a kernel row"
+        );
+
+        // Without a measured rail the kernel's own figures are taken as
+        // they are: 1 J more for `a`, all of it on E cores.
+        let third = scan_of((14 * J, 4 * J + 3 * J / 2), (21 * J, 0));
+        let report = calibrated(&mut tracker, &third, rail(0.0), at(2.0));
+        let a = row(&report, 1).unwrap();
+        assert_eq!(a.cpu_energy_mj, 7000.0);
+        assert_eq!((a.pcpu_energy_mj, a.ecpu_energy_mj), (3000.0, 4000.0));
+        assert_eq!(report.total_energy_mj, 9000.0);
+    }
+
+    #[test]
+    fn without_energy_counters_cpu_time_sets_the_weights() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let scan_of = |a_ns: u64, b_ns: u64| -> ProcessScan {
+            let sample = |name: &str, cpu_time_ns: u64| ProcessSample {
+                name: name.into(),
+                cpu_time_ns,
+                ..Default::default()
+            };
+            HashMap::from([(1, sample("a", a_ns)), (2, sample("b", b_ns))])
+        };
+        let rail = || ProcessHwContext {
+            soc_cpu_w: 2.0,
+            ..Default::default()
+        };
+        calibrated(&mut tracker, &scan_of(5_000, 9_000), rail(), at(0.0));
+        // 0.3 s and 0.1 s of CPU time; no energy counter moved.
+        let report = calibrated(
+            &mut tracker,
+            &scan_of(5_000 + 300_000_000, 9_000 + 100_000_000),
+            rail(),
+            at(1.0),
+        );
+        let a = row(&report, 1).unwrap();
+        assert_eq!(a.cpu_energy_mj, 1500.0);
+        // Nothing says which cores it ran on, so none of it is called P.
+        assert_eq!((a.pcpu_energy_mj, a.ecpu_energy_mj), (0.0, 1500.0));
+        assert_eq!(row(&report, 2).unwrap().cpu_energy_mj, 500.0);
+        assert_eq!(report.total_energy_mj, 2000.0);
+    }
+
+    #[test]
+    fn cpu_time_of_unreadable_processes_is_booked_to_the_kernel_row() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let scan_of = |energy_nj: u64, cpu_time_ns: u64| -> ProcessScan {
+            let mine = ProcessSample {
+                name: "mine".into(),
+                energy_nj,
+                cpu_time_ns,
+                ..Default::default()
+            };
+            HashMap::from([(1, mine)])
+        };
+        // Two cores' worth of work on the machine, 4 W on the rail, and
+        // three processes that cannot be read.
+        let hw = || ProcessHwContext {
+            soc_cpu_w: 4.0,
+            total_busy_cores: 2.0,
+            unreadable_count: 3,
+            ..Default::default()
+        };
+        calibrated(&mut tracker, &scan_of(0, 0), hw(), at(0.0));
+
+        // "mine" runs for half a second of every second: a quarter of the
+        // work, so a quarter of the energy. The rest is the kernel row's.
+        // Long enough for the power window to slide (it covers 5 s).
+        for sec in 1..=8u64 {
+            let scan = scan_of(sec * J, sec * 500_000_000);
+            let report = calibrated(&mut tracker, &scan, hw(), at(sec as f64));
+            let mine = row(&report, 1).unwrap();
+            assert_eq!(mine.cpu_energy_mj, 1000.0 * sec as f64);
+            assert_eq!(mine.power_w, 1.0, "second {sec}");
+
+            let kernel = row(&report, KERNEL_SYNTH_PID).expect("a row for the rest");
+            assert!(kernel.alive);
+            assert_eq!(kernel.name, "Kernel & root daemons (3 sys procs)");
+            assert_eq!(kernel.cpu_energy_mj, 3000.0 * sec as f64);
+            assert_eq!(kernel.ecpu_energy_mj, kernel.cpu_energy_mj);
+            // From its first tick on: the row's window begins where that
+            // tick began. (It read 0 W, then 6 W, when it began at the
+            // tick's end.)
+            assert_eq!(kernel.power_w, 3.0, "second {sec}");
+
+            assert_eq!(report.total_energy_mj, 4000.0 * sec as f64);
+            assert_eq!(report.total_power_w, 4.0, "second {sec}");
+        }
+    }
+
+    #[test]
+    fn a_tick_in_which_nothing_readable_ran_goes_to_the_kernel_row_or_nowhere() {
+        let at = clock();
+        let idle = scan(&[(1, "idle", 5 * J)]);
+        let hw = |unreadable_count: u32| ProcessHwContext {
+            soc_cpu_w: 2.0,
+            total_busy_cores: 1.0,
+            unreadable_count,
+            ..Default::default()
+        };
+
+        let mut tracker = ProcessTracker::default();
+        calibrated(&mut tracker, &idle, hw(5), at(0.0));
+        let report = calibrated(&mut tracker, &idle, hw(5), at(1.0));
+        assert!(row(&report, 1).is_none(), "it used nothing");
+        assert_eq!(
+            row(&report, KERNEL_SYNTH_PID).unwrap().cpu_energy_mj,
+            2000.0
+        );
+        assert_eq!(report.total_energy_mj, 2000.0);
+
+        // With every process readable there is nobody to give it to. It is
+        // not made up into a row: the total stays below the rail.
+        let mut tracker = ProcessTracker::default();
+        calibrated(&mut tracker, &idle, hw(0), at(0.0));
+        let report = calibrated(&mut tracker, &idle, hw(0), at(1.0));
+        assert!(report.processes.is_empty());
+        assert_eq!(report.total_energy_mj, 0.0);
+    }
+
+    #[test]
+    fn measured_gpu_energy_is_split_by_gpu_time_and_reaches_clients_outside_the_scan() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        // The game's CPU counter never moves: all of its energy is GPU.
+        let scanned = scan(&[(10, "game", 5 * J)]);
+        // WindowServer (another user's process) is not in the scan; the GPU
+        // driver lists it all the same.
+        let clients = |game_ns: u64, window_server_ns: Option<u64>| {
+            let mut map = HashMap::from([(10, ("game".to_string(), game_ns))]);
+            if let Some(ns) = window_server_ns {
+                map.insert(400, ("WindowServer".to_string(), ns));
+            }
+            map
+        };
+        let mut update = |clients: &HashMap<i32, (String, u64)>, sec: f64| {
+            let hw = ProcessHwContext {
+                gpu_clients: Some(clients),
+                soc_gpu_w: 2.0,
+                ..Default::default()
+            };
+            calibrated(&mut tracker, &scanned, hw, at(sec))
+        };
+
+        let report = update(&clients(1_000, Some(7_000)), 0.0);
+        assert!(
+            report.processes.is_empty(),
+            "GPU time from before is not ours"
+        );
+
+        // 0.3 s and 0.1 s of GPU time; 2 W on the rail for one second.
+        let busy = clients(300_001_000, Some(100_007_000));
+        let report = update(&busy, 1.0);
+        let game = row(&report, 10).unwrap();
+        assert_eq!(game.gpu_energy_mj, 1500.0);
+        assert_eq!((game.gpu_power_w, game.cpu_power_w), (1.5, 0.0));
+        assert_eq!(game.power_w, 1.5);
+        let window_server = row(&report, 400).expect("a client outside the scan");
+        assert_eq!(window_server.name, "WindowServer");
+        assert!(window_server.alive);
+        assert_eq!(window_server.gpu_energy_mj, 500.0);
+        assert_eq!(window_server.power_w, 0.5);
+        assert_eq!(report.total_energy_mj, 2000.0);
+        assert_eq!(report.total_power_w, 2.0);
+
+        // The rail still reads 2 W, but no client's GPU time moved: there
+        // is nobody to book it on.
+        let report = update(&busy, 2.0);
+        assert_eq!(report.total_energy_mj, 2000.0);
+        assert_eq!(row(&report, 10).unwrap().gpu_energy_mj, 1500.0);
+
+        // A client that leaves the driver's list keeps its energy and
+        // draws nothing; all of the next tick is the game's.
+        let report = update(&clients(400_001_000, None), 3.0);
+        let window_server = row(&report, 400).unwrap();
+        assert!(!window_server.alive);
+        assert_eq!(window_server.power_w, 0.0);
+        assert_eq!(window_server.gpu_energy_mj, 500.0);
+        assert_eq!(row(&report, 10).unwrap().gpu_energy_mj, 3500.0);
+        assert_eq!(report.total_energy_mj, 4000.0);
+    }
+
+    #[test]
+    fn measured_dram_energy_follows_the_footprints_and_the_rest_is_the_kernels() {
+        let at = clock();
+        let sample = |name: &str, gib: u64| ProcessSample {
+            name: name.into(),
+            phys_mem_bytes: gib * GIB,
+            ..Default::default()
+        };
+        let two = HashMap::from([(1, sample("small", 1)), (2, sample("large", 3))]);
+        let hw = |used_gib: u64, unreadable_count: u32| ProcessHwContext {
+            soc_dram_w: 0.5,
+            mem_used_bytes: used_gib * GIB,
+            unreadable_count,
+            ..Default::default()
+        };
+        let after_one_second = |hw: &dyn Fn() -> ProcessHwContext<'static>| {
+            let mut tracker = ProcessTracker::default();
+            calibrated(&mut tracker, &two, hw(), at(0.0));
+            calibrated(&mut tracker, &two, hw(), at(1.0))
+        };
+
+        // 4 of the 8 GiB in use are the two processes'. Every process is
+        // readable, so the other half of the rail's 0.5 J has no row.
+        let report = after_one_second(&|| hw(8, 0));
+        assert_eq!(row(&report, 1).unwrap().dram_energy_mj, 62.5);
+        let large = row(&report, 2).unwrap();
+        assert_eq!(large.dram_energy_mj, 187.5);
+        assert_eq!((large.dram_power_w, large.power_w), (0.1875, 0.1875));
+        assert!(row(&report, KERNEL_SYNTH_PID).is_none());
+        assert_eq!(report.total_energy_mj, 250.0);
+
+        // With processes that cannot be read, the other half is theirs.
+        let report = after_one_second(&|| hw(8, 2));
+        assert_eq!(row(&report, 2).unwrap().dram_energy_mj, 187.5);
+        let kernel = row(&report, KERNEL_SYNTH_PID).unwrap();
+        assert_eq!(kernel.dram_energy_mj, 250.0);
+        assert_eq!(kernel.dram_power_w, 0.25);
+        assert_eq!(kernel.phys_mem_bytes, 4 * GIB);
+        assert_eq!(report.total_energy_mj, 500.0);
+        assert_eq!(report.total_power_w, 0.5);
+
+        // Footprints can add up to more than the system counts as used
+        // (shared pages count in each). Then they are the whole: no share
+        // may come to more than the rail, and none is left over.
+        let report = after_one_second(&|| hw(2, 2));
+        assert_eq!(row(&report, 1).unwrap().dram_energy_mj, 125.0);
+        assert_eq!(row(&report, 2).unwrap().dram_energy_mj, 375.0);
+        assert!(row(&report, KERNEL_SYNTH_PID).is_none());
+        assert_eq!(report.total_energy_mj, 500.0);
+    }
+
+    #[test]
+    fn a_process_first_seen_in_a_tick_gets_none_of_that_ticks_dram_energy() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let sample = |name: &str| ProcessSample {
+            name: name.into(),
+            phys_mem_bytes: 2 * GIB,
+            ..Default::default()
+        };
+        let alone = HashMap::from([(1, sample("old"))]);
+        let both = HashMap::from([(1, sample("old")), (2, sample("new"))]);
+        let hw = || ProcessHwContext {
+            soc_dram_w: 0.5,
+            mem_used_bytes: 4 * GIB,
+            ..Default::default()
+        };
+        calibrated(&mut tracker, &alone, hw(), at(0.0));
+
+        // `new` appears with as much memory as `old`. Its share of this
+        // tick is not booked on it, and not on `old` either.
+        let report = calibrated(&mut tracker, &both, hw(), at(1.0));
+        assert_eq!(row(&report, 1).unwrap().dram_energy_mj, 250.0);
+        assert!(row(&report, 2).is_none());
+        assert_eq!(report.total_energy_mj, 250.0);
+
+        // From the next tick on it is a process like any other, at the
+        // power its share really is. (Energy booked at first sight had no
+        // time span and showed up here as twice the power.)
+        let report = calibrated(&mut tracker, &both, hw(), at(2.0));
+        let new = row(&report, 2).unwrap();
+        assert_eq!(new.dram_energy_mj, 250.0);
+        assert_eq!(new.dram_power_w, 0.25);
+        assert_eq!(row(&report, 1).unwrap().dram_power_w, 0.25);
+        assert_eq!(report.total_energy_mj, 750.0);
+    }
+
+    #[test]
+    fn measured_ssd_energy_is_split_by_the_bytes_read_and_written() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        const MIB: u64 = 1 << 20;
+        let scan_of = |read: u64, written: u64| -> ProcessScan {
+            let sample = |name: &str, disk_read_bytes: u64, disk_write_bytes: u64| ProcessSample {
+                name: name.into(),
+                disk_read_bytes,
+                disk_write_bytes,
+                ..Default::default()
+            };
+            HashMap::from([
+                (1, sample("reader", 1_000 + read, 0)),
+                (2, sample("writer", 0, 500 + written)),
+                (3, sample("idle", 77, 77)),
+            ])
+        };
+        let rail = || ProcessHwContext {
+            ssd_w: 1.0,
+            ..Default::default()
+        };
+        calibrated(&mut tracker, &scan_of(0, 0), rail(), at(0.0));
+
+        let report = calibrated(&mut tracker, &scan_of(3 * MIB, MIB), rail(), at(1.0));
+        let reader = row(&report, 1).unwrap();
+        assert_eq!(reader.ssd_energy_mj, 750.0);
+        assert_eq!((reader.ssd_power_w, reader.power_w), (0.75, 0.75));
+        assert_eq!(row(&report, 2).unwrap().ssd_energy_mj, 250.0);
+        assert!(row(&report, 3).is_none(), "no I/O, no share");
+        assert_eq!(report.total_energy_mj, 1000.0);
+
+        // The drive draws its idle power whether or not anyone uses it;
+        // a tick without I/O is nobody's.
+        let report = calibrated(&mut tracker, &scan_of(3 * MIB, MIB), rail(), at(2.0));
+        assert_eq!(report.total_energy_mj, 1000.0);
+        assert_eq!(row(&report, 1).unwrap().ssd_energy_mj, 750.0);
+    }
+
+    #[test]
+    fn the_rows_add_up_to_what_the_rails_measured() {
+        let at = clock();
+        let mut tracker = ProcessTracker::default();
+        let scan_of = |step: u64| -> ProcessScan {
+            let app = ProcessSample {
+                name: "app".into(),
+                energy_nj: step * 3 * J / 2,
+                penergy_nj: step * J / 2,
+                cpu_time_ns: step * 250_000_000,
+                disk_write_bytes: step * 4096,
+                phys_mem_bytes: 2 * GIB,
+                ..Default::default()
+            };
+            let helper = ProcessSample {
+                name: "helper".into(),
+                energy_nj: step * J / 2,
+                cpu_time_ns: step * 250_000_000,
+                disk_read_bytes: step * 12_288,
+                phys_mem_bytes: GIB,
+                ..Default::default()
+            };
+            HashMap::from([(1, app), (2, helper)])
+        };
+        let mut update = |step: u64| {
+            let clients = HashMap::from([
+                (1, ("app".to_string(), step * 30_000_000)),
+                (400, ("WindowServer".to_string(), step * 10_000_000)),
+            ]);
+            let hw = ProcessHwContext {
+                gpu_clients: Some(&clients),
+                soc_cpu_w: 4.0,
+                soc_gpu_w: 2.0,
+                soc_dram_w: 0.5,
+                ssd_w: 1.0,
+                total_busy_cores: 1.0,
+                mem_used_bytes: 8 * GIB,
+                unreadable_count: 7,
+                ..Default::default()
+            };
+            calibrated(&mut tracker, &scan_of(step), hw, at(step as f64))
+        };
+        update(0);
+
+        // With unreadable processes to take the remainders, every rail's
+        // energy has an owner: 4 + 2 + 0.5 + 1 W for each of three seconds.
+        let mut report = update(1);
+        for step in 2..=3 {
+            report = update(step);
+        }
+        assert_eq!(report.total_energy_mj, 3.0 * 7500.0);
+        assert_eq!(report.total_power_w, 7.5);
+        let by_rows: f64 = report.candidates.iter().map(|p| p.energy_mj).sum();
+        assert_eq!(by_rows, report.total_energy_mj);
+        let power_by_rows: f32 = report.candidates.iter().map(|p| p.power_w).sum();
+        assert_eq!(power_by_rows, 7.5);
+
+        // And each row's parts are its whole.
+        for p in &report.candidates {
+            let parts = p.cpu_energy_mj + p.gpu_energy_mj + p.dram_energy_mj + p.ssd_energy_mj;
+            assert_eq!(parts, p.energy_mj, "{}", p.name);
+            assert_eq!(
+                p.pcpu_energy_mj + p.ecpu_energy_mj,
+                p.cpu_energy_mj,
+                "{}",
+                p.name
+            );
+        }
+        // Half of the busy core was the two readable processes' (0.25 s
+        // each per second), split 3:1 by their energy counters.
+        assert_eq!(row(&report, 1).unwrap().cpu_energy_mj, 4500.0);
+        assert_eq!(row(&report, 1).unwrap().pcpu_energy_mj, 1500.0);
+        assert_eq!(row(&report, 2).unwrap().cpu_energy_mj, 1500.0);
+        assert_eq!(
+            row(&report, KERNEL_SYNTH_PID).unwrap().cpu_energy_mj,
+            6000.0
+        );
     }
 }

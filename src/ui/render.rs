@@ -372,25 +372,25 @@ pub fn draw_tree_buf(f: &mut Frame, area: Rect, view: &TreeRenderView<'_>) -> Tr
                     };
                     let hdr_lbl = " Software [";
                     buf.set_string(tree_x, y, hdr_lbl, hdr_st);
-                    let mut tx = tree_x + hdr_lbl.width() as u16;
+                    let tabs_x = tree_x + hdr_lbl.width() as u16;
+                    let mut tx = tabs_x;
                     let tabs_max_x = cur_x.saturating_sub(1);
-                    let compact = tabs_max_x.saturating_sub(tree_x) < 57;
-                    for (ti, &mode) in SoftwareMode::ALL.iter().enumerate() {
-                        if ti > 0 && tx + 1 < tabs_max_x {
+                    // The strip is laid out before anything is drawn: all
+                    // five tabs in the widest form that fits, with room for
+                    // the closing bracket.
+                    let avail = tabs_max_x.saturating_sub(tabs_x).saturating_sub(2);
+                    let strip = TabStrip::fitting(avail, active);
+                    for (ti, tab_txt) in strip.texts(active).into_iter().enumerate() {
+                        let mode = SoftwareMode::ALL[ti];
+                        let Some(tab_txt) = tab_txt else {
+                            continue;
+                        };
+                        if tx > tabs_x {
                             buf.set_string(tx, y, "|", DIM);
                             tx += 1;
                         }
                         let is_active = mode == active;
-                        let lbl = if compact {
-                            mode.compact_tab_label()
-                        } else {
-                            mode.tab_label()
-                        };
-                        let tab_txt = format!(" {lbl} ");
                         let tw = tab_txt.width() as u16;
-                        if tx + tw + 2 > tabs_max_x {
-                            break;
-                        }
                         let st = if is_active {
                             Style::default()
                                 .fg(Color::Black)
@@ -887,12 +887,91 @@ pub fn draw_footer(f: &mut Frame, area: Rect, prompt: &FooterPrompt<'_>) {
     }
 }
 
-pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
+/// How the five software tabs are written in the section header, from the
+/// widest form to the narrowest. Every form but the last shows all five tabs,
+/// so that none is out of sight or out of reach of the mouse; which form is
+/// used is decided before drawing, so a strip never ends in the middle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabStrip {
+    /// ` Power¹ | Memory² | Disk³ | Net⁴ | Wakeups⁵ `
+    Full,
+    /// ` Pwr¹ | Mem² | Disk³ | Net⁴ | Wake⁵ `
+    Compact,
+    /// `Pwr¹|Mem²|Disk³|Net⁴|Wake⁵`
+    Tight,
+    /// The active tab by name, the others by their number: `¹|Mem²|³|⁴|⁵`.
+    Numbers,
+    /// The active tab alone: `Mem²`.
+    ActiveOnly,
+    /// No room for any tab.
+    Nothing,
+}
+
+impl TabStrip {
+    /// The text of each tab, in the order of [`SoftwareMode::ALL`]; `None`
+    /// for a tab this form leaves out.
+    fn texts(self, active: SoftwareMode) -> [Option<String>; 5] {
+        SoftwareMode::ALL.map(|mode| {
+            let compact = mode.compact_tab_label();
+            match self {
+                Self::Full => Some(format!(" {} ", mode.tab_label())),
+                Self::Compact => Some(format!(" {compact} ")),
+                Self::Tight => Some(compact.to_string()),
+                Self::Numbers if mode == active => Some(compact.to_string()),
+                // The number is the last character of every label.
+                Self::Numbers => compact.chars().last().map(String::from),
+                Self::ActiveOnly if mode == active => Some(compact.to_string()),
+                Self::ActiveOnly | Self::Nothing => None,
+            }
+        })
+    }
+
+    /// Columns the strip takes with `active` selected, separators included.
+    fn width(self, active: SoftwareMode) -> u16 {
+        let texts = self.texts(active);
+        let shown = texts.iter().flatten().count() as u16;
+        let text_w: u16 = texts.iter().flatten().map(|t| t.width() as u16).sum();
+        text_w + shown.saturating_sub(1)
+    }
+
+    /// The widest form that fits into `avail` columns.
+    fn fitting(avail: u16, active: SoftwareMode) -> Self {
+        [
+            Self::Full,
+            Self::Compact,
+            Self::Tight,
+            Self::Numbers,
+            Self::ActiveOnly,
+        ]
+        .into_iter()
+        .find(|form| form.width(active) <= avail)
+        .unwrap_or(Self::Nothing)
+    }
+}
+
+/// The smallest help overlay that is drawn: its frame and enough of its text
+/// to be of use.
+const HELP_MIN_SIZE: (u16, u16) = (36, 10);
+/// The smallest terminal (columns, rows) the help overlay is drawn in: its
+/// smallest size and a margin of one cell on every side.
+pub const HELP_MIN_TERMINAL: (u16, u16) = (HELP_MIN_SIZE.0 + 2, HELP_MIN_SIZE.1 + 2);
+
+/// The size of the help overlay in `area`, if `area` has room for one.
+fn help_overlay_size(area: Rect) -> Option<(u16, u16)> {
     let w = 88u16.min(area.width.saturating_sub(2));
     let h = 23u16.min(area.height.saturating_sub(2));
-    if w < 36 || h < 10 {
+    (w >= HELP_MIN_SIZE.0 && h >= HELP_MIN_SIZE.1).then_some((w, h))
+}
+
+/// Whether [`draw_help_overlay`] draws anything in `area`.
+pub fn help_overlay_fits(area: Rect) -> bool {
+    help_overlay_size(area).is_some()
+}
+
+pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
+    let Some((w, h)) = help_overlay_size(area) else {
         return;
-    }
+    };
     let ox = area.x + (area.width - w) / 2;
     let oy = area.y + (area.height - h) / 2;
     let popup = Rect::new(ox, oy, w, h);
@@ -928,7 +1007,7 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
         ("↑/↓  j/k", "Move cursor (PgUp/PgDn/Home/End)"),
         ("←/→  h/l/Enter", "Fold/unfold or jump parent/child"),
         ("+ / -", "Expand all / Collapse all"),
-        ("Space", "Pin/unpin chart for current mode"),
+        ("Space / u", "Pin chart / unpin newest"),
         ("", ""),
         ("Slices & Filters", ""),
         ("Tab / m / 1-5", "Tabs: Power·Mem·Disk·Net·Wake"),
@@ -961,7 +1040,8 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
         ("MIE %", "Panel backlight energy throttle"),
         ("", ""),
         ("Layouts", ""),
-        ("Any Layout", "Carbon TIS maps all keyboard scripts"),
+        ("Latin", "Keys by the letter they type"),
+        ("Other", "Keys by their ANSI position"),
     ];
 
     let mid_w = (inner.width / 2).max(20);
@@ -1001,5 +1081,73 @@ pub fn draw_help_overlay(f: &mut Frame, area: Rect) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_text(form: TabStrip, active: SoftwareMode) -> String {
+        form.texts(active)
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn every_form_of_the_tab_strip_is_as_wide_as_its_text() {
+        let active = SoftwareMode::Memory;
+        for (form, text) in [
+            (
+                TabStrip::Full,
+                " Power¹ | Memory² | Disk³ | Net⁴ | Wakeups⁵ ",
+            ),
+            (TabStrip::Compact, " Pwr¹ | Mem² | Disk³ | Net⁴ | Wake⁵ "),
+            (TabStrip::Tight, "Pwr¹|Mem²|Disk³|Net⁴|Wake⁵"),
+            (TabStrip::Numbers, "¹|Mem²|³|⁴|⁵"),
+            (TabStrip::ActiveOnly, "Mem²"),
+            (TabStrip::Nothing, ""),
+        ] {
+            assert_eq!(strip_text(form, active), text, "{form:?}");
+            assert_eq!(form.width(active), text.width() as u16, "{form:?}");
+        }
+    }
+
+    #[test]
+    fn the_widest_form_that_fits_is_chosen_and_never_a_part_of_one() {
+        let active = SoftwareMode::Wakeups;
+        let fitting = |avail| TabStrip::fitting(avail, active);
+        assert_eq!(fitting(200), TabStrip::Full);
+        assert_eq!(fitting(44), TabStrip::Full);
+        assert_eq!(fitting(43), TabStrip::Compact);
+        assert_eq!(fitting(36), TabStrip::Compact);
+        assert_eq!(fitting(35), TabStrip::Tight);
+        assert_eq!(fitting(26), TabStrip::Tight);
+        assert_eq!(fitting(25), TabStrip::Numbers);
+        assert_eq!(fitting(13), TabStrip::Numbers);
+        assert_eq!(fitting(12), TabStrip::ActiveOnly);
+        assert_eq!(fitting(5), TabStrip::ActiveOnly);
+        assert_eq!(fitting(4), TabStrip::Nothing);
+        assert_eq!(fitting(0), TabStrip::Nothing);
+        // Whatever fits shows the active tab, and all five down to `Numbers`.
+        for avail in 5..60 {
+            let form = fitting(avail);
+            let shown = form.texts(active).iter().flatten().count();
+            assert!(form.width(active) <= avail, "{form:?} in {avail}");
+            assert!(shown == 5 || form == TabStrip::ActiveOnly, "{form:?}");
+            assert!(form.texts(active)[4].is_some(), "the active tab is shown");
+        }
+    }
+
+    #[test]
+    fn help_fits_exactly_from_its_minimum_terminal_size() {
+        let (w, h) = HELP_MIN_TERMINAL;
+        assert!(help_overlay_fits(Rect::new(0, 0, w, h)));
+        assert!(!help_overlay_fits(Rect::new(0, 0, w - 1, h)));
+        assert!(!help_overlay_fits(Rect::new(0, 0, w, h - 1)));
+        assert!(help_overlay_fits(Rect::new(0, 0, 200, 60)));
+        assert!(!help_overlay_fits(Rect::new(0, 0, 0, 0)));
     }
 }

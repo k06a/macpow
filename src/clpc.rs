@@ -251,6 +251,23 @@ mod tests {
         }
     }
 
+    /// The M3 Ultra row. Its ANE and DRAM keys share their upper half, which
+    /// looks like a copying mistake and is not one: the whole table (17
+    /// drivers, six keys each, and the indices) was compared with macmon's
+    /// `src/clpc.rs` at commit 25e08b0 (30 Nov 2026, generated from the
+    /// macOS 27.2 kernelcaches) and is identical. Not checked on an M3 Ultra.
+    #[test]
+    fn m3_ultra_keys_are_the_ones_macmon_extracted() {
+        let r = energy_reports("com.apple.driver.AppleT6032CLPC", 27).unwrap();
+        let id = |kind| r.iter().find(|x| x.kind == kind).unwrap().id;
+        assert_eq!(id(ClpcKind::Cpu), 0x0000_0010_f4a2_1308);
+        assert_eq!(id(ClpcKind::Gpu), 0x0000_0019_85e8_0513);
+        assert_eq!(id(ClpcKind::Ane), 0x0000_0018_63dc_8e25);
+        assert_eq!(id(ClpcKind::Dram), 0x0000_001a_63dc_aae5);
+        assert_eq!(id(ClpcKind::Dcs), 0x0000_001b_8cc1_3c13);
+        assert_eq!(id(ClpcKind::Package), 0x0000_0009_faa8_ecc3);
+    }
+
     #[test]
     fn table_has_no_duplicates_and_names_round_trip() {
         let mut seen = std::collections::HashSet::new();

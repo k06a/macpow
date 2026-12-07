@@ -1,35 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Mandatory pre-release verification gate for macpow.
-# Enforces Zero Tech Debt, Zero Warnings, Full Test Suite, Criterion Benchmarks,
-# and Live Release Profiling (CPU, Memory, Leak Slope, Network Sockets, Disk Writes, FPS).
+# The verification pipeline of macpow, in full. This script is its one
+# definition: ARCHITECTURE.md (section 5) and the README describe it, and
+# .github/workflows/ci.yml runs the part of it that a hosted runner can.
+#
+# It needs a real Apple Silicon Mac: steps 5 and 7 read IOReport, the SMC, the
+# battery and the display. A hosted CI runner is a virtual machine without
+# them, so CI differs in exactly two steps:
+#   step 5: only `cargo test --locked --lib --bins --test cf_utils --test cli`
+#           (the tests that need no hardware);
+#   step 7: only the `ui_and_pipeline` benchmark (`data_sources` reads hardware).
+# Step 1 needs network access (it asks crates.io when each locked version was
+# published).
+#
 # Pass `--coverage` to additionally compute LLVM source-based line/function coverage.
 
 cd "$(dirname "$0")/.."
 
-echo "==> [1/7] Checking formatting (cargo fmt)..."
+echo "==> [1/8] Checking that every locked dependency is at least 7 days old..."
+python3 -I .github/scripts/lock-age.py Cargo.lock 7
+
+echo "==> [2/8] Checking formatting (cargo fmt)..."
 cargo fmt --all -- --check
 
-echo "==> [2/7] Checking lints & #![forbid(unsafe_code)] boundaries (cargo clippy)..."
+echo "==> [3/8] Checking lints, #![forbid(unsafe_code)] boundaries & SAFETY comments (cargo clippy)..."
 cargo clippy --all-targets --locked -- -D warnings
 
-echo "==> [3/7] Checking library-only build (--no-default-features)..."
+echo "==> [4/8] Checking library-only build (--no-default-features)..."
 cargo check --locked --no-default-features --lib
 
-echo "==> [4/7] Running full unit + hardware integration test suite..."
+echo "==> [5/8] Running full unit + hardware integration test suite..."
 cargo test --locked
 
-echo "==> [5/7] Building optimized release binary & running live CPU/Memory/Net/Disk/FPS profiler..."
+echo "==> [6/8] Building optimized release binary & running live CPU/Memory/Net/Disk/FPS profiler..."
 cargo build --release --locked
 cargo test --release --locked --lib interactive_scroll_tab_switch_and_click_latency_quality_gate -- --nocapture
 cargo test --release --locked --test release_profile -- --nocapture
 
-echo "==> [6/7] Running Criterion benchmark suites (UI pipeline + live data sources)..."
+echo "==> [7/8] Running Criterion benchmark suites (UI pipeline + live data sources)..."
 cargo bench --locked --bench ui_and_pipeline -- --warm-up-time 1 --measurement-time 1
 cargo bench --locked --bench data_sources -- --warm-up-time 1 --measurement-time 1
 
-echo "==> [7/7] Verifying crates.io package manifest..."
+echo "==> [8/8] Verifying crates.io package manifest..."
 cargo package --locked --allow-dirty >/dev/null
 
 if [[ "${1:-}" == "--coverage" ]]; then

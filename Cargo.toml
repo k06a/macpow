@@ -59,8 +59,11 @@ field_reassign_with_default = "allow"
 manual_c_str_literals = "allow"
 manual_clamp = "allow"
 manual_range_contains = "allow"
-missing_safety_doc = "allow"
 needless_range_loop = "allow"
+# Not in clippy's default set, and asked for here: every `unsafe` block and `unsafe impl`
+# says in a `// SAFETY:` comment why it is sound. (That every public `unsafe fn` states
+# its contract under `# Safety` is clippy's default, `missing_safety_doc`.)
+undocumented_unsafe_blocks = "warn"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"

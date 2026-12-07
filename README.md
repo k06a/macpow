@@ -79,10 +79,10 @@ macpow --dump-smc         # Diagnostics: dump all SMC keys, types, decoded value
 
 The TUI separates energy supply, hardware dissipation, and software demand into distinct sections so numbers are never summed across incompatible layers:
 
-- **Supply & Battery (top)** — sticky `Power Supply` section header with negotiated adapter wattage/voltage/current, expandable USB-PD profiles (`5V`–`20V`), and net battery charge or drain rate (`+W` / `+Wh` when charging, `-W` / `+Wh` / `-Wh` when discharging), `%` charge/load share, health, cycle count, and temperature.
+- **Supply & Battery (top)** — sticky `Power Supply` section header with negotiated adapter wattage/voltage/current, expandable USB-PD profiles (`5V`–`20V`), and the battery's charge or drain rate, `%` charge, health, cycle count, and temperature. The sign follows the direction of the battery's current, not whether an adapter is attached: `+W` with the energy charged in the session while it charges, `-W` with the energy drained while it discharges, which it also does on a charger that is weaker than the load (`discharging on power`). On battery the power follows the system total (`≈`), as the gauge itself publishes a new reading only every 17 to 60 s.
 - **Hardware Power Tree (middle)** — sticky `Hardware` section header with `%` share to the right of `Energy` (`100% = SMC PSTR`), organized into `SoC` (`CPU`, `GPU`, `ANE`, `DRAM` with `used/total GB`, `Media`, `ISP`, `Fabric`), `VRM / PMIC` conversion losses & inductor temps, `Display`, `Storage (SSD)` (dual NAND banks + Read/Write), `Connectivity & Ports` (`Wi-Fi`, consolidated `Bluetooth` with accessory batteries, `Ethernet`, `USB`, `5V System Rail`, `Thunderbolt/PCIe`), `Cooling, Audio & Input` (`Fans`, `Audio`, `Keyboard`, `Trackpad / Palmrest`), and `Rest of System`.
 - **Software (bottom of tree)** — sticky `Software [ Power¹ | Memory² | Disk³ | Net⁴ | Wakeups⁵ ]` tab bar (navigable via `Tab`/`Shift+Tab`, `m`, `1`–`5`, `Left`/`Right` on the bar, or mouse clicks) with dynamic column headers (`Power`/`Energy`, `ΔRAM/s`/`Used RAM`, `Disk/s`/`Disk Tot`, `Net/s`/`Net Tot`, `Wake/s`/`Wake Tot`). Groups causal `ppid` process trees and multi-window workspaces by default (`g` toggles flat `PID`s), marks desktop-window owners with `❐` (`w` focuses the window), highlights the active `macpow` instance in bold white, and scopes expanded process sub-rows strictly to the active tab—including calibrated per-process **power attribution** (`≈`, broken down across `P/Super-CPU`, `E/Perf-CPU`, `GPU (Metal)`, `DRAM (Memory)`, `Storage (SSD)`, plus `Kernel & root daemons`), **Used RAM** history in `Memory²`, and **per-domain `⇄ <host>` Download/Upload** breakdown in `Net⁴`.
-- **Temporal History & Multi-Axis Inspector (right column & bottom pane)** — wide terminals (> 95 cols) show a 1-row inline sparkline per resource; the bottom pane (resizable by dragging `⇕`) renders full bar charts for the cursor's row and any pinned rows (`Space`), with a contextual **Inspector strip** on the chart's lower border summarizing all dimensions of the focused object at once.
+- **Temporal History & Multi-Axis Inspector (right column & bottom pane)** — terminals of 99 columns and more show a 1-row inline sparkline per resource (the column grows with the terminal, up to 60 cells); the bottom pane (resizable by dragging `⇕`) renders full bar charts for the cursor's row and any pinned rows (`Space`), with a contextual **Inspector strip** on the chart's lower border summarizing all dimensions of the focused object at once.
 
 ### Epistemic Notation: Measurements vs. Models
 
@@ -92,9 +92,9 @@ Not every subsystem or process on macOS exposes an isolated hardware wattmeter. 
 |----------|---------|
 | `0.123 W` / `1.250 Wh` | **Direct measurement** — hardware energy counter or SMC power rail |
 | `≈0.123 W` / `≈1.250 Wh` | **Physical / proportional model** — derived from rail calibration, utilization, PWM duty, RPM³, or residency (including all per-process power attributions) |
-| `≤0.123 W` / `≤1.250 Wh` | **Upper bound** — USB bus descriptor allocation (`bMaxPower`) without port telemetry |
-| `n/a` | **Unavailable** — OS gates the counter and no fallback rail exists on this chip |
-| `37°C` / `~37°C` | **Fresh** vs. **cached** temperature (last valid reading retained across transient SMC read misses) |
+| `≤0.123 W` / `≤1.250 Wh` | **Upper bound** — USB bus descriptor allocation (`bMaxPower`) without port telemetry. Shown on its row only: a bound is not counted into `Connectivity & Ports` and not taken out of `Rest of System` |
+| `n/a` | **Unavailable** — nothing measures the value here: a counter the OS gates without a fallback rail, CPU power without a live source, the VRM loss while SoC rails are missing, a virtual machine |
+| `37°C` / `~37°C` | **Fresh** vs. **cached** temperature: the last valid reading stands in for up to 10 s when the SMC cannot be read. A range (`~51–58°C`) is marked when any of its sensors is cached |
 | `❐` | Process or app owns a desktop window (`w` focuses / reopens it) |
 | `[no-sleep]` | Process holds a macOS `PreventUserIdleSystemSleep` or `PreventUserIdleDisplaySleep` assertion |
 | `pending…` | Source is still completing its first sample or asynchronous key discovery |
@@ -113,22 +113,23 @@ Power intensity uses a shared thermal scale across hardware and software rows: *
 | `Right` / `l` / `Enter` | Expand current node / jump to first child (or next tab on `Software` bar) |
 | `+` / `=` · `-` | Expand all · Collapse all subtrees |
 | `Space` | Pin or unpin the selected row's chart in the bottom pane (mode-aware) |
+| `u` | Unpin the chart that was pinned last (also when its row is no longer in the tree) |
 | `Tab` / `Shift+Tab` / `m` / `1`–`5` | Switch `Software` tab: `1:Power` · `2:Memory` · `3:Disk` · `4:Net` · `5:Wakeups` |
 | `s` | Cycle `Software` sort order within the active tab: `total`/`used` → `rate`/`delta` → `name` (`A–Z`) |
 | `g` | Toggle `Software` grouping: causal process trees (`ppid`) vs. flat `PID`s |
-| `z` | Toggle Quiet mode (hide idle `< 10 mW` hardware rows and inactive processes) |
+| `z` | Toggle Quiet mode: hide hardware rows drawing less than about `10 mW`, and processes that are idle in the active tab (at most `1 mW` in `Power`) or have exited. An app's totals still cover its hidden processes |
 | `/` | Live filter `Software` by process/app name, workspace/tag, or `PID` (`Enter` keep, `Esc` clear) |
 | `w` | Focus / reopen desktop window of the selected `❐` app or process |
 | `p` | Pause / resume live screen updates (monotonic counters keep running in background) |
 | `y` | Copy structured Markdown session report to the macOS clipboard (`pbcopy`) |
-| `x` | Send `SIGTERM` to the selected live process (with `[y]` confirmation prompt) |
+| `x` | Send `SIGTERM` to the selected live process (with `[y]` confirmation prompt). Not while paused; nothing is sent if the process has exited by the time of the confirmation, even if its PID is in use again |
 | `a` | Cycle time-weighted SMA smoothing window: `0s` / `5s` / `10s` |
 | `i` | Cycle UI redraw period: `1x` / `2x` / `4x` / `8x` of `--interval` |
-| `r` | Reset session cumulative totals, elapsed timer, and temperature `min–max` bounds |
+| `r` | Start the session over: cumulative totals, the elapsed timer and the charts (while paused: from the latest sample, not the frozen one) |
 | Mouse | Click tab to switch mode; click row to select; click `▸`/`▾` (or double-click) to fold/unfold; drag `⇕` to resize chart |
 | `q` / `Esc` / `Ctrl+C` | Close active overlay/filter, or restore terminal state and quit |
 
-Keyboard shortcuts are case-insensitive and map physical ANSI key positions across **any** active macOS keyboard layout (Cyrillic, Ukrainian, Hebrew, Arabic, Greek, etc.) via Carbon `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate`.
+Keyboard shortcuts are case-insensitive. On a Latin layout (ABC, Dvorak, AZERTY, QWERTZ, …) a shortcut is the character it is named after, wherever the layout puts it: `q` quits, and `1`–`5` are the digits as typed (on AZERTY: with Shift, or use `Tab` / `m`). On a layout of another script (Cyrillic, Hebrew, Arabic, Greek, …), where no key types `q`, shortcuts are the keys at their ANSI positions, looked up in the active layout via Carbon `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate`.
 
 ---
 
@@ -145,6 +146,15 @@ Each data source runs on an independent thread at `--interval`, integrating mono
 - Wi-Fi SSID fallback (`ipconfig getsummary`, `--json` mode only): every `30 s`.
 
 In TUI mode, data ingestion (`--interval`) is decoupled from screen redraws (`i` key, `1x`–`8x`), and redraws are dirty-driven: stretching the UI refresh interval or hovering the mouse never aliases `Wh` integration, `TimeSma` windows, or sparkline time scales, and TUI-specific `SamplerOptions` skip sensors and subprocesses that are only meaningful in `--json`.
+
+### Network Names and DNS
+
+`macpow` has no telemetry and contacts no server of its own. One feature does send queries off the machine: to label the per-host rows of the `Net⁴` tab, the TUI asks the system resolver for
+
+- the name of each **public** remote address a process is connected to (reverse lookup);
+- the address of each host name found on a process command line (URLs, `--host`-style flags, `user@host`, the host argument of `ssh` / `scp` / `sftp`).
+
+The DNS resolver your system is configured with therefore sees those addresses and names. Private, link-local and loopback addresses are never looked up; they are named from `/etc/hosts`, `~/.ssh/config` and command-line hints, or shown by address. `--json` makes no lookups at all: its output has no per-host breakdown.
 
 ### Subsystem Sources
 
@@ -205,17 +215,13 @@ system_profiler SPHardwareDataType | head -10  # Chip & model identifier
 - **Pinned toolchain & lints** — `rust-toolchain.toml` pins the exact Rust compiler used in CI, and `[lints.clippy]` in `Cargo.toml` defines all FFI/Objective-C lint allowances so `cargo clippy` behaves identically in editors, locally, and in CI.
 - **Supply-chain cooldown** — no dependency (Rust toolchain, crate, or GitHub Action) is adopted until at least 7 days after publication, enforced both at resolution time (`.cargo/config.toml`) and against `Cargo.lock` in CI (`.github/scripts/lock-age.py`).
 
-Before opening a pull request or cutting a release:
+Before opening a pull request or cutting a release, run the whole pipeline on an Apple Silicon Mac:
 
 ```bash
-python3 -I .github/scripts/lock-age.py Cargo.lock 7
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo check --locked --no-default-features --lib
-cargo test --locked -- --test-threads=1
-cargo build --release --locked
-cargo package --locked --allow-dirty
+./scripts/release-check.sh
 ```
+
+The script is the one definition of the pipeline (dependency age, formatting, lints, the library-only build, all tests including the hardware ones, the release profile gates, the benchmarks and the package check). GitHub Actions runs the same steps except what a hosted virtual machine cannot: there the tests are limited to `cargo test --locked --lib --bins --test cf_utils --test cli`, and of the two benchmarks only `ui_and_pipeline` runs. So a change to how IOReport, the SMC, the battery or the display are read is only verified by running the script locally.
 
 ### Release Flow
 

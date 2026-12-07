@@ -85,16 +85,27 @@ extern "C" {
 /// Compute watts from an IOReport energy delta sample.
 /// `val`      – integer energy from `IOReportSimpleGetIntegerValue`
 /// `unit`     – unit label from the channel ("mJ", "uJ", "nJ")
-/// `dt_ms`    – wall-clock duration in milliseconds between the two samples
-fn energy_to_watts(val: i64, unit: &str, dt_ms: u64) -> f32 {
-    let dt_s = dt_ms.max(1) as f32 / 1000.0;
-    let per_sec = val as f32 / dt_s;
-    match unit {
-        "mJ" => per_sec / 1e3,
-        "uJ" => per_sec / 1e6,
-        "nJ" => per_sec / 1e9,
-        _ => 0.0,
-    }
+/// `dt_s`     – seconds between the two samples
+///
+/// `None` for a unit that is not understood: the channel then has no reading,
+/// which is not the same as a reading of 0 W.
+fn energy_to_watts(val: i64, unit: &str, dt_s: f64) -> Option<f32> {
+    let joules_per_unit = match unit {
+        "mJ" => 1e-3,
+        "uJ" => 1e-6,
+        "nJ" => 1e-9,
+        _ => return None,
+    };
+    Some((val as f64 * joules_per_unit / dt_s) as f32)
+}
+
+/// Seconds between two samples, as the divisor of an energy delta. Not
+/// rounded: the caller integrates the resulting watts over the exact interval
+/// again, and a divisor cut to whole milliseconds would add up to 1 ms worth
+/// of energy to every sample (0.4 % at 250 ms). A floor keeps two samples
+/// taken at the same instant from dividing by zero.
+fn sample_dt_secs(prev: Instant, cur: Instant) -> f64 {
+    cur.saturating_duration_since(prev).as_secs_f64().max(1e-3)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -560,6 +571,14 @@ fn read_dvfs_tables() -> DvfsTables {
     let mut raw: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
     let mut sgx_gpu: Option<Vec<u32>> = None;
 
+    // SAFETY: `IOServiceGetMatchingServices` consumes `matching` and, on
+    // success, hands back an iterator that is released after the loop. Each
+    // entry from it is released once, on every path through the loop body.
+    // `IORegistryEntryGetName` writes an `io_name_t` (128 bytes, NUL
+    // included) into a buffer of that size. A properties dictionary is owned
+    // here and released after the last read from it; its keys and values are
+    // borrowed, their types are checked before use, and the bytes of a
+    // `CFData` are copied out before the dictionary goes.
     unsafe {
         let matching = IOServiceMatching(b"AppleARMIODevice\0".as_ptr() as *const i8);
         if matching.is_null() {
@@ -592,16 +611,22 @@ fn read_dvfs_tables() -> DvfsTables {
                     let dict = props as CFDictionaryRef;
 
                     // Enumerate all voltage-states*-sram keys and plain voltage-states* keys
-                    let count = core_foundation_sys::dictionary::CFDictionaryGetCount(dict);
-                    let mut keys = vec![std::ptr::null(); count as usize];
-                    let mut vals = vec![std::ptr::null(); count as usize];
+                    let count = usize::try_from(
+                        core_foundation_sys::dictionary::CFDictionaryGetCount(dict),
+                    )
+                    .unwrap_or(0);
+                    let mut keys = vec![std::ptr::null(); count];
+                    let mut vals = vec![std::ptr::null(); count];
+                    // (Both buffers hold `count` pointers, the number the
+                    // call writes: nothing else can change this private
+                    // dictionary between the two calls.)
                     core_foundation_sys::dictionary::CFDictionaryGetKeysAndValues(
                         dict,
                         keys.as_mut_ptr(),
                         vals.as_mut_ptr(),
                     );
 
-                    for i in 0..count as usize {
+                    for i in 0..count {
                         let key_str =
                             cf_utils::cfstring_to_string(keys[i] as _).unwrap_or_default();
                         if !key_str.starts_with("voltage-states") {
@@ -617,6 +642,9 @@ fn read_dvfs_tables() -> DvfsTables {
                             continue;
                         }
                         let ptr = CFDataGetBytePtr(data_ref);
+                        if ptr.is_null() {
+                            continue;
+                        }
                         let bytes = std::slice::from_raw_parts(ptr, len as usize);
 
                         // (chunks + length filter rather than chunks_exact:
@@ -672,6 +700,7 @@ fn read_dvfs_tables() -> DvfsTables {
 /// A copy of the bytes of the `CFData` stored under `key`; `None` if the key
 /// is missing or holds something else.
 ///
+/// # Safety
 /// `dict` must be a valid `CFDictionary`.
 unsafe fn cfdict_bytes(dict: CFDictionaryRef, key: &str) -> Option<Vec<u8>> {
     let val = cf_utils::cfdict_get(dict, key);
@@ -762,6 +791,9 @@ pub struct RawSoc {
     p_cores: Vec<CpuCoreKey>,
     /// A PMGR CPU energy counter moved during this interval.
     em_cpu_advanced: bool,
+    /// An Energy Model channel reported in a unit that is not understood and
+    /// was left out of `em`: `em` then lacks at least one rail.
+    em_unknown_unit: bool,
     activity: BTreeMap<CpuCoreKey, CoreActivity>,
     clpc: ClpcSample,
     /// Per-cluster readings of the PMP power histograms (logic + SRAM rails).
@@ -1012,7 +1044,11 @@ impl SocEstimator {
         }
 
         if !self.gated {
-            return raw.em;
+            let mut soc = raw.em;
+            // A rail that could not be read is missing from the sums, so the
+            // rails are flagged rather than shown at a 0 W nobody measured.
+            soc.rails_unavailable |= raw.em_unknown_unit;
+            return soc;
         }
         if raw.em_cpu_advanced {
             self.learn_core_shares(&raw);
@@ -1182,9 +1218,15 @@ impl SocEstimator {
                 (package - known).max(0.0)
             });
             soc.fabric_w = dcs + rest;
-            // Without the package counter fabric is DCS alone and the rails
-            // zeroed above stay unknown; ANE and DRAM are live either way.
             soc.rails_merged = clpc.package_w.is_some();
+            // Without the package counter fabric is DCS alone, and the rails
+            // zeroed above (GPU SRAM, ISP, display, media) have no reading at
+            // all; a missing ANE or DRAM report leaves that rail without one
+            // too. Say so: the zeros are not measurements, and a total that
+            // lacks rails must not be compared with the VRM input.
+            if clpc.package_w.is_none() || clpc.ane_w.is_none() || clpc.dram_w.is_none() {
+                soc.rails_unavailable = true;
+            }
         } else {
             soc.ane_w = 0.0;
             soc.dram_w = 0.0;
@@ -1205,49 +1247,56 @@ impl SocEstimator {
 /// Find the running CLPC driver(s) and the energy reports known for them.
 /// Returns `(IORegistry entry ID, report)` pairs; empty when the driver or
 /// the OS version isn't in the table.
-unsafe fn find_clpc_reports() -> Vec<(u64, ClpcReport)> {
+fn find_clpc_reports() -> Vec<(u64, ClpcReport)> {
     use crate::iokit_ffi::*;
 
     let mut out = Vec::new();
     let Some(os_major) = crate::topology::os_major_version() else {
         return out;
     };
-    let matching = IOServiceMatching(b"AppleCLPC\0".as_ptr() as *const i8);
-    if matching.is_null() {
-        return out;
-    }
-    let mut iter: u32 = 0;
-    if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-        return out;
-    }
-    loop {
-        let entry = IOIteratorNext(iter);
-        if entry == 0 {
-            break;
+    // SAFETY: `IOServiceGetMatchingServices` consumes `matching` and, on
+    // success, hands back an iterator that is released after the loop; each
+    // entry from it is released once. The properties dictionary is owned
+    // here and released after the bundle identifier, whose type is checked,
+    // has been copied out of it.
+    unsafe {
+        let matching = IOServiceMatching(b"AppleCLPC\0".as_ptr() as *const i8);
+        if matching.is_null() {
+            return out;
         }
-        let mut driver: u64 = 0;
-        let have_id = IORegistryEntryGetRegistryEntryID(entry, &mut driver) == 0;
-        let mut props = ptr::null_mut();
-        let mut bundle = None;
-        if IORegistryEntryCreateCFProperties(entry, &mut props, ptr::null(), 0) == 0
-            && !props.is_null()
-        {
-            let val = cf_utils::cfdict_get(props as CFDictionaryRef, "CFBundleIdentifier");
-            if !val.is_null()
-                && CFGetTypeID(val) == core_foundation_sys::string::CFStringGetTypeID()
+        let mut iter: u32 = 0;
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
+            return out;
+        }
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+            let mut driver: u64 = 0;
+            let have_id = IORegistryEntryGetRegistryEntryID(entry, &mut driver) == 0;
+            let mut props = ptr::null_mut();
+            let mut bundle = None;
+            if IORegistryEntryCreateCFProperties(entry, &mut props, ptr::null(), 0) == 0
+                && !props.is_null()
             {
-                bundle = cf_utils::cfstring_to_string(val as CFStringRef);
+                let val = cf_utils::cfdict_get(props as CFDictionaryRef, "CFBundleIdentifier");
+                if !val.is_null()
+                    && CFGetTypeID(val) == core_foundation_sys::string::CFStringGetTypeID()
+                {
+                    bundle = cf_utils::cfstring_to_string(val as CFStringRef);
+                }
+                cf_utils::cf_release(props as _);
             }
-            cf_utils::cf_release(props as _);
-        }
-        IOObjectRelease(entry);
-        if let (true, Some(bundle)) = (have_id, bundle) {
-            if let Some(reports) = clpc::energy_reports(&bundle, os_major) {
-                out.extend(reports.into_iter().map(|r| (driver, r)));
+            IOObjectRelease(entry);
+            if let (true, Some(bundle)) = (have_id, bundle) {
+                if let Some(reports) = clpc::energy_reports(&bundle, os_major) {
+                    out.extend(reports.into_iter().map(|r| (driver, r)));
+                }
             }
         }
+        IOObjectRelease(iter);
     }
-    IOObjectRelease(iter);
     out
 }
 
@@ -1291,6 +1340,10 @@ fn clpc_channel(driver: u64, report: &ClpcReport) -> CFMutableDictionary<CFStrin
 /// The values of a channel's raw IOReport elements (`IOReportElement`:
 /// 32 bytes of header, then four 64-bit values). Unused slots of an array
 /// report hold `i64::MIN` and are dropped.
+///
+/// # Safety
+/// `ch` must be null or a live CoreFoundation object (a channel dictionary
+/// of a sample that is still alive).
 unsafe fn raw_element_values(ch: CFDictionaryRef) -> Vec<i64> {
     const ELEMENT: usize = 64;
     const VALUES_AT: usize = 32;
@@ -1300,10 +1353,14 @@ unsafe fn raw_element_values(ch: CFDictionaryRef) -> Vec<i64> {
     }
     let data = raw as CFDataRef;
     let len = CFDataGetLength(data);
-    if len <= 0 {
+    let ptr = CFDataGetBytePtr(data);
+    if len <= 0 || ptr.is_null() {
         return Vec::new();
     }
-    let bytes = std::slice::from_raw_parts(CFDataGetBytePtr(data), len as usize);
+    // SAFETY: `raw` was just checked to be a CFData, whose byte pointer is
+    // valid for its length while the channel holding it is alive; the values
+    // are copied out of the slice before returning.
+    let bytes = std::slice::from_raw_parts(ptr, len as usize);
     let mut values = Vec::new();
     let mut element = 0;
     while element + ELEMENT <= bytes.len() {
@@ -1324,6 +1381,10 @@ unsafe fn raw_element_values(ch: CFDictionaryRef) -> Vec<i64> {
 
 /// Absolute values of the CLPC array report `id` in a sample. `hint` is the
 /// channel's position in the delta, which normally matches the sample's.
+///
+/// # Safety
+/// `sample` must be null or a live sample dictionary from
+/// `IOReportCreateSamples`.
 unsafe fn clpc_array_values(sample: CFDictionaryRef, id: u64, hint: isize) -> Option<Vec<i64>> {
     let arr = cf_utils::cfdict_get(sample, "IOReportChannels") as CFArrayRef;
     if arr.is_null() {
@@ -1352,6 +1413,14 @@ const PMP_GROUPS: &[&str] = &["PMP", "PMP0", "PMP1", "PMP2", "PMP3"];
 /// Subscribe to the legend channels macpow reads, plus the given CLPC reports
 /// (which aren't in any legend, so their descriptions are appended by hand)
 /// and, optionally, the PMP power histograms.
+///
+/// The caller owns both objects returned and has to release each.
+///
+/// # Safety
+/// Always safe to call as far as its arguments go; it is `unsafe` because
+/// what it returns are raw CoreFoundation references. Inside, every object
+/// from a `Copy`/`Create` call is released once on every path, and the
+/// borrowed `CFString` references outlive the calls they are passed to.
 unsafe fn subscribe(
     clpc_reports: &[(u64, ClpcReport)],
     with_pmp: bool,
@@ -1435,6 +1504,10 @@ unsafe fn subscribe(
 /// in a sample with as many values as described. Empty if none are, or if
 /// the samples can't be diffed — a report of another format than described
 /// makes `IOReportCreateSamplesDelta` fail for the whole subscription.
+///
+/// # Safety
+/// `sub` and `subd` must be the live pair returned by one call of
+/// [`subscribe`].
 unsafe fn probe_clpc(
     sub: IOReportSubscriptionRef,
     subd: CFMutableDictionaryRef,
@@ -1504,6 +1577,11 @@ pub struct IOReportSampler {
     clpc_reports: Vec<ClpcReport>,
 }
 
+// SAFETY: the subscription and its channel dictionary are owned by the
+// sampler alone (nothing else holds a reference) and are not tied to the
+// thread that created them: IOReport reads the drivers through its own Mach
+// port, and CoreFoundation reference counting is atomic. The type is not
+// `Sync`, so only one thread at a time can use them.
 unsafe impl Send for IOReportSampler {}
 
 impl IOReportSampler {
@@ -1511,6 +1589,11 @@ impl IOReportSampler {
     /// the CLPC energy reports and PMP power histograms where they are needed
     /// to replace a gated Energy Model.
     pub fn new() -> Result<Self> {
+        // SAFETY: each `(sub, subd)` pair comes from one `subscribe` call and
+        // is passed to `probe_clpc` while alive. A pair that is replaced is
+        // released first; the pair left at the end is moved into `Self`,
+        // whose `Drop` releases it. Nothing between `subscribe` and the
+        // construction of `Self` returns early.
         unsafe {
             let clpc_wanted = find_clpc_reports();
             let is_clusters = |r: &ClpcReport| r.kind == ClpcKind::Clusters;
@@ -1571,13 +1654,11 @@ impl IOReportSampler {
         SocEstimator::new(&self.topology)
     }
 
-    /// CPU topology as read from the device tree (empty if unavailable).
-    pub fn topology(&self) -> &CpuTopology {
-        &self.topology
-    }
-
     /// Take a single absolute sample snapshot.
     pub fn sample(&self) -> Result<Sample> {
+        // SAFETY: `subscription` and `subscribed_channels` were created in
+        // `new` and live as long as `self`. The sample returned is owned by
+        // the `Sample` built from it, which releases it on drop.
         unsafe {
             let s = IOReportCreateSamples(self.subscription, self.subscribed_channels, ptr::null());
             if s.is_null() {
@@ -1590,77 +1671,120 @@ impl IOReportSampler {
         }
     }
 
-    /// Dump all subscribed channel names for diagnostics.
-    pub fn dump_channels(&self) {
-        if let Ok(sample) = self.sample() {
-            unsafe {
-                let channels_arr =
-                    cf_utils::cfdict_get(sample.inner, "IOReportChannels") as CFArrayRef;
-                if channels_arr.is_null() {
-                    eprintln!("No IOReportChannels in sample");
-                    return;
-                }
-                let n = cf_utils::cfarray_len(channels_arr);
-                for i in 0..n {
-                    let ch = cf_utils::cfarray_get(channels_arr, i) as CFDictionaryRef;
-                    let group = cf_utils::cfstring_to_string(IOReportChannelGetGroup(ch))
-                        .unwrap_or_default();
-                    let subgroup = cf_utils::cfstring_to_string(IOReportChannelGetSubGroup(ch))
-                        .unwrap_or_default();
-                    let name = cf_utils::cfstring_to_string(IOReportChannelGetChannelName(ch))
-                        .unwrap_or_default();
-                    let unit = cf_utils::cfstring_to_string(IOReportChannelGetUnitLabel(ch))
-                        .unwrap_or_default();
-                    if group == clpc::GROUP {
-                        // Synthesized channels: print the report's raw values
-                        // (one for a scalar, one per cluster for the array).
-                        let count = self
-                            .clpc_reports
-                            .iter()
-                            .find(|r| r.id == IOReportChannelGetChannelID(ch))
-                            .map_or(1, |r| r.values as usize);
-                        let vals: Vec<String> = raw_element_values(ch)
-                            .iter()
-                            .take(count)
-                            .map(|v| v.to_string())
-                            .collect();
-                        println!(
-                            "{:<20} {:<40} {:<30} {:<8} {}",
-                            group,
-                            subgroup,
-                            name,
-                            unit,
-                            vals.join(" ")
-                        );
-                        continue;
-                    }
-                    let val = IOReportSimpleGetIntegerValue(ch, 0);
-                    println!(
-                        "{:<20} {:<40} {:<30} {:<8} {}",
-                        group, subgroup, name, unit, val
-                    );
-                }
-                println!("\n--- DVFS frequency tables ---");
-                println!("E-CPU freqs (MHz): {:?}", self.ecpu_freqs);
-                println!("P-CPU freqs (MHz): {:?}", self.pcpu_freqs);
-                println!("GPU freqs (MHz):   {:?}", self.gpu_freqs);
-                let mv = |t: &[DvfsState]| t.iter().map(|s| s.mv).collect::<Vec<_>>();
-                println!("E-CPU core mV:     {:?}", mv(&self.dvfs.ecpu));
-                println!("P-CPU core mV:     {:?}", mv(&self.dvfs.pcpu));
-                println!("\n--- CPU topology (device tree) ---");
-                println!("clusters: {:?}", self.topology.clusters());
-                println!(
-                    "tier names [low, high]: {:?}",
-                    crate::topology::tier_names()
-                );
-                println!(
-                    "CLPC reports delivered: {:?}",
-                    self.clpc_reports
-                        .iter()
-                        .map(|r| r.name())
-                        .collect::<Vec<_>>()
-                );
+    /// Writes one line per subscribed channel (group, subgroup, name, unit,
+    /// raw value), then the DVFS tables and the CPU topology, and returns
+    /// the number of channels written.
+    ///
+    /// Fails if no sample can be taken, and with the writer's own error
+    /// (an `std::io::Error` inside the `anyhow::Error`) if it refuses the
+    /// text, as a pipe does whose reader has gone (`macpow --dump | head`).
+    pub fn write_channels(&self, out: &mut impl std::io::Write) -> Result<usize> {
+        let sample = self.sample()?;
+        // SAFETY: `sample.inner` is the live sample dictionary owned by
+        // `sample`; the channel dictionaries read below are borrowed from it
+        // and used only while it is alive. The `IOReportState*` accessors
+        // get indexes below `IOReportStateGetCount` of the same channel.
+        unsafe {
+            let channels_arr = cf_utils::cfdict_get(sample.inner, "IOReportChannels") as CFArrayRef;
+            if channels_arr.is_null() {
+                bail!("IOReport: no channels in the sample");
             }
+            let n = cf_utils::cfarray_len(channels_arr);
+            for i in 0..n {
+                let ch = cf_utils::cfarray_get(channels_arr, i) as CFDictionaryRef;
+                let group =
+                    cf_utils::cfstring_to_string(IOReportChannelGetGroup(ch)).unwrap_or_default();
+                let subgroup = cf_utils::cfstring_to_string(IOReportChannelGetSubGroup(ch))
+                    .unwrap_or_default();
+                let name = cf_utils::cfstring_to_string(IOReportChannelGetChannelName(ch))
+                    .unwrap_or_default();
+                let unit = cf_utils::cfstring_to_string(IOReportChannelGetUnitLabel(ch))
+                    .unwrap_or_default();
+                if group == clpc::GROUP {
+                    // Synthesized channels: print the report's raw values
+                    // (one for a scalar, one per cluster for the array).
+                    let count = self
+                        .clpc_reports
+                        .iter()
+                        .find(|r| r.id == IOReportChannelGetChannelID(ch))
+                        .map_or(1, |r| r.values as usize);
+                    let vals: Vec<String> = raw_element_values(ch)
+                        .iter()
+                        .take(count)
+                        .map(|v| v.to_string())
+                        .collect();
+                    writeln!(
+                        out,
+                        "{:<20} {:<40} {:<30} {:<8} {}",
+                        group,
+                        subgroup,
+                        name,
+                        unit,
+                        vals.join(" ")
+                    )?;
+                    continue;
+                }
+                let val = IOReportSimpleGetIntegerValue(ch, 0);
+                // `i64::MIN` is IOReport's "not a simple value"
+                // (`kIOReportInvalidIntValue`): a state channel. Printed as
+                // a number it said nothing; its states are what a dump from
+                // another chip is asked for. Only for the groups `parse_raw`
+                // reads with the same accessors.
+                let has_states = val == i64::MIN
+                    && (group == "CPU Stats"
+                        || group == "GPU Stats"
+                        || parse_pmp_group(&group).is_some());
+                if has_states {
+                    let states: Vec<String> = (0..IOReportStateGetCount(ch))
+                        .map(|s| {
+                            let state =
+                                cf_utils::cfstring_to_string(IOReportStateGetNameForIndex(ch, s))
+                                    .unwrap_or_default();
+                            format!("{state}={}", IOReportStateGetResidency(ch, s))
+                        })
+                        .collect();
+                    writeln!(
+                        out,
+                        "{:<20} {:<40} {:<30} {:<8} states[{}]: {}",
+                        group,
+                        subgroup,
+                        name,
+                        unit,
+                        states.len(),
+                        states.join(" ")
+                    )?;
+                    continue;
+                }
+                writeln!(
+                    out,
+                    "{:<20} {:<40} {:<30} {:<8} {}",
+                    group, subgroup, name, unit, val
+                )?;
+            }
+            writeln!(out, "\n--- DVFS frequency tables ---")?;
+            writeln!(out, "E-CPU freqs (MHz): {:?}", self.ecpu_freqs)?;
+            writeln!(out, "P-CPU freqs (MHz): {:?}", self.pcpu_freqs)?;
+            writeln!(out, "GPU freqs (MHz):   {:?}", self.gpu_freqs)?;
+            let mv = |t: &[DvfsState]| t.iter().map(|s| s.mv).collect::<Vec<_>>();
+            writeln!(out, "E-CPU core mV:     {:?}", mv(&self.dvfs.ecpu))?;
+            writeln!(out, "P-CPU core mV:     {:?}", mv(&self.dvfs.pcpu))?;
+            writeln!(out, "\n--- CPU topology (device tree) ---")?;
+            writeln!(out, "clusters: {:?}", self.topology.clusters())?;
+            writeln!(
+                out,
+                "tier names [low, high]: {:?}",
+                crate::topology::tier_names()
+            )?;
+            writeln!(
+                out,
+                "CLPC reports delivered: {:?}",
+                self.clpc_reports
+                    .iter()
+                    .map(|r| r.name())
+                    .collect::<Vec<_>>()
+            )?;
+            out.flush()?;
+            Ok(usize::try_from(n).unwrap_or(0))
         }
     }
 
@@ -1671,6 +1795,10 @@ impl IOReportSampler {
     pub fn core_share_prior(&self, sample: &Sample) -> Vec<((bool, usize), f32)> {
         let mut cores: BTreeMap<ClusterKey, i64> = BTreeMap::new();
         let mut totals: BTreeMap<ClusterKey, i64> = BTreeMap::new();
+        // SAFETY: `sample.inner` is the live sample dictionary owned by
+        // `sample`; the channel dictionaries are borrowed from it and read
+        // only inside the loop. `cfarray_get` is called with indexes below
+        // `cfarray_len`, which is 0 for anything that isn't an array.
         unsafe {
             let arr = cf_utils::cfdict_get(sample.inner, "IOReportChannels") as CFArrayRef;
             if arr.is_null() {
@@ -1729,9 +1857,16 @@ impl IOReportSampler {
 
     /// Compute the delta between two samples and parse every power source in it.
     pub fn parse_raw(&self, prev: &Sample, cur: &Sample) -> Result<RawSoc> {
-        let dt_ms = cur.ts.duration_since(prev.ts).as_millis() as u64;
-        let dt_s = dt_ms.max(1) as f32 / 1000.0;
+        let dt = sample_dt_secs(prev.ts, cur.ts);
+        let dt_s = dt as f32;
 
+        // SAFETY: `prev.inner` and `cur.inner` are live sample dictionaries
+        // owned by their `Sample`s. The delta is owned here and released on
+        // both ways out of the block (nothing in between returns from the
+        // function); its channel dictionaries are borrowed from it and read
+        // only before that. `cfarray_get` is called with indexes below
+        // `cfarray_len`. The `IOReportState*` accessors are given indexes
+        // below `IOReportStateGetCount` of the same channel.
         unsafe {
             let delta = IOReportCreateSamplesDelta(prev.inner, cur.inner, ptr::null());
             if delta.is_null() {
@@ -1959,7 +2094,17 @@ impl IOReportSampler {
                 let unit = cf_utils::cfstring_to_string(IOReportChannelGetUnitLabel(ch))
                     .unwrap_or_default();
                 let val = IOReportSimpleGetIntegerValue(ch, 0);
-                let watts = energy_to_watts(val, &unit, dt_ms);
+                let Some(watts) = energy_to_watts(val, &unit, dt) else {
+                    // A unit this code does not know: the rail cannot be read.
+                    // Counting it as 0 W would show a measurement of nothing.
+                    raw.em_unknown_unit = true;
+                    continue;
+                };
+                if val < 0 {
+                    // An energy counter does not run backwards; a negative
+                    // delta is a reset or a torn read, not negative power.
+                    continue;
+                }
 
                 // Strip DIE_N_ prefix for CPU core channels; block channels use
                 // per-die suffixes (e.g. "ISP0_0") instead, handled by starts_with.
@@ -2159,6 +2304,9 @@ impl IOReportSampler {
     /// can read directly from the sample dictionary without computing a delta.
     pub fn parse_backlight(&self, cur: &Sample) -> BacklightSample {
         let mut bl = BacklightSample::default();
+        // SAFETY: `cur.inner` is the live sample dictionary owned by `cur`;
+        // the channel dictionaries are borrowed from it and read only inside
+        // the loop, at indexes below `cfarray_len`.
         unsafe {
             let channels_arr = cf_utils::cfdict_get(cur.inner, "IOReportChannels") as CFArrayRef;
             if channels_arr.is_null() {
@@ -2229,6 +2377,8 @@ impl BacklightSample {
 
 impl Drop for IOReportSampler {
     fn drop(&mut self) {
+        // SAFETY: both references were created for this sampler in `new`
+        // and are owned by it alone; they are released here once.
         unsafe {
             cf_utils::cf_release(self.subscription as _);
             cf_utils::cf_release(self.subscribed_channels as _);
@@ -2249,10 +2399,15 @@ impl Sample {
     }
 }
 
+// SAFETY: the dictionary is owned by the `Sample` alone and never changed
+// after `IOReportCreateSamples` returned it; an immutable CoreFoundation
+// object can be read and released from any thread.
 unsafe impl Send for Sample {}
 
 impl Drop for Sample {
     fn drop(&mut self) {
+        // SAFETY: `inner` is the reference `IOReportCreateSamples` returned
+        // to this `Sample`, released here once.
         unsafe {
             cf_utils::cf_release(self.inner as _);
         }
@@ -2262,6 +2417,7 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parses_modern_cpu_stats_names() {
@@ -2429,17 +2585,46 @@ mod tests {
 
     #[test]
     fn converts_energy_delta_to_watts_for_known_units() {
-        let mj = energy_to_watts(1000, "mJ", 1000);
-        let uj = energy_to_watts(1_000_000, "uJ", 1000);
-        let nj = energy_to_watts(1_000_000_000, "nJ", 1000);
+        let mj = energy_to_watts(1000, "mJ", 1.0).unwrap();
+        let uj = energy_to_watts(1_000_000, "uJ", 1.0).unwrap();
+        let nj = energy_to_watts(1_000_000_000, "nJ", 1.0).unwrap();
         assert!((mj - 1.0).abs() < 1e-6);
         assert!((uj - 1.0).abs() < 1e-6);
         assert!((nj - 1.0).abs() < 1e-6);
+        // The interval divides: the same energy in a quarter of the time.
+        assert!((energy_to_watts(1000, "mJ", 0.25).unwrap() - 4.0).abs() < 1e-6);
     }
 
     #[test]
-    fn converts_energy_delta_unknown_unit_to_zero() {
-        assert_eq!(energy_to_watts(123, "J", 1000), 0.0);
+    fn energy_in_an_unknown_unit_is_no_reading() {
+        // Not 0 W: that would be a measurement of an idle rail.
+        assert_eq!(energy_to_watts(123, "J", 1.0), None);
+        assert_eq!(energy_to_watts(123, "", 1.0), None);
+    }
+
+    #[test]
+    fn sample_interval_keeps_its_fraction_of_a_millisecond() {
+        let t0 = Instant::now();
+        let dt = sample_dt_secs(t0, t0 + Duration::from_micros(250_900));
+        assert!((dt - 0.2509).abs() < 1e-9, "{dt}");
+        // Watts over that interval, integrated over it again, give the
+        // energy back; a divisor of 250 ms would give 0.36 % too much.
+        let watts = energy_to_watts(1_000_000, "uJ", dt).unwrap() as f64;
+        assert!((watts * dt - 1.0).abs() < 1e-6, "{}", watts * dt);
+        // Samples at the same instant, or out of order, do not divide by zero.
+        assert_eq!(sample_dt_secs(t0, t0), 1e-3);
+        assert_eq!(sample_dt_secs(t0 + Duration::from_secs(1), t0), 1e-3);
+    }
+
+    #[test]
+    fn rails_in_an_unknown_unit_are_flagged_unavailable() {
+        let mut est = SocEstimator::new(&m5_max_topology());
+        let mut raw = raw_soc(4.0, [1.0; 6]);
+        assert!(!est.assemble(raw_soc(4.0, [1.0; 6])).rails_unavailable);
+        raw.em_unknown_unit = true;
+        let soc = est.assemble(raw);
+        assert!(!est.is_gated());
+        assert!(soc.rails_unavailable, "a rail was left out of the total");
     }
 
     // ── PMP histograms ───────────────────────────────────────────────────────
@@ -3087,7 +3272,7 @@ mod tests {
     }
 
     #[test]
-    fn clpc_without_package_keeps_ane_and_dram_live() {
+    fn clpc_without_package_flags_the_rails_it_cannot_cover() {
         let mut est = SocEstimator::new(&m5_max_topology());
         let mut raw = raw_soc(0.0, [1.0; 6]);
         raw.clpc = ClpcSample {
@@ -3098,9 +3283,42 @@ mod tests {
             ..Default::default()
         };
         let soc = est.assemble(raw);
-        assert!(!soc.rails_unavailable && !soc.rails_merged);
+        // GPU SRAM, ISP, display and media are zeroed and nothing stands in
+        // for them: they are unavailable, not merged and not 0 W.
+        assert!(soc.rails_unavailable && !soc.rails_merged);
+        // What CLPC did report is still there.
         assert!(approx(soc.ane_w, 0.5) && approx(soc.dram_w, 2.0) && approx(soc.fabric_w, 1.5));
         assert!(approx(soc.total_w, 10.0 + 1.0 + 0.5 + 2.0 + 1.5));
+    }
+
+    #[test]
+    fn clpc_with_every_report_flags_nothing() {
+        let mut est = SocEstimator::new(&m5_max_topology());
+        let mut raw = raw_soc(0.0, [1.0; 6]);
+        raw.clpc = ClpcSample {
+            cpu_w: Some(10.0),
+            gpu_w: Some(1.0),
+            ane_w: Some(0.5),
+            dram_w: Some(2.0),
+            dcs_w: Some(1.5),
+            package_w: Some(18.0),
+            ..Default::default()
+        };
+        let soc = est.assemble(raw);
+        assert!(!soc.rails_unavailable && soc.rails_merged);
+
+        // One report missing (the driver does not serve it): that rail has
+        // no reading, and its 0 W is flagged.
+        let mut raw = raw_soc(0.0, [1.0; 6]);
+        raw.clpc = ClpcSample {
+            cpu_w: Some(10.0),
+            gpu_w: Some(1.0),
+            dram_w: Some(2.0),
+            dcs_w: Some(1.5),
+            package_w: Some(18.0),
+            ..Default::default()
+        };
+        assert!(est.assemble(raw).rails_unavailable);
     }
 
     #[test]

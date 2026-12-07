@@ -21,8 +21,6 @@ pub const MAX_FAN_W: f32 = 1.0;
 pub const AUDIO_IDLE_W: f32 = 0.05;
 /// Max speaker power at full volume
 pub const MAX_SPEAKER_W: f32 = 1.0;
-/// BT audio device power (headphones, speakers)
-pub const BT_AUDIO_DEVICE_W: f32 = 0.05;
 /// BT peripheral power (keyboard, mouse, etc.)
 pub const BT_PERIPHERAL_W: f32 = 0.01;
 /// SSD idle power
@@ -68,11 +66,8 @@ struct CGSize {
     height: f64,
 }
 
-/// Cached DisplayServices function pointers (loaded once via dlopen).
+/// Cached DisplayServices function pointer (loaded once via dlopen).
 static DISPLAY_BRIGHTNESS_FN: std::sync::OnceLock<
-    Option<unsafe extern "C" fn(u32, *mut f32) -> i32>,
-> = std::sync::OnceLock::new();
-static DISPLAY_LINEAR_BRIGHTNESS_FN: std::sync::OnceLock<
     Option<unsafe extern "C" fn(u32, *mut f32) -> i32>,
 > = std::sync::OnceLock::new();
 
@@ -86,88 +81,60 @@ static CD_GET_ACTIVE_PRESET_FN: std::sync::OnceLock<Option<CoreDisplayGetActiveP
 static CD_COPY_PRESET_FN: std::sync::OnceLock<Option<CoreDisplayCopyPreset>> =
     std::sync::OnceLock::new();
 
-fn load_core_display_fn<T: Copy>(sym_name: &[u8]) -> Option<T> {
-    use std::ffi::CStr;
-    unsafe {
-        let path = CStr::from_bytes_with_nul_unchecked(
-            b"/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay\0",
-        );
-        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+const CORE_DISPLAY: &std::ffi::CStr =
+    c"/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay";
+const DISPLAY_SERVICES: &std::ffi::CStr =
+    c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices";
+
+/// The function `symbol` of the system library at `library`, as a function
+/// pointer of type `F`; `None` if the library or the symbol is missing.
+/// The library stays loaded for the life of the process, so the pointer
+/// never dangles.
+///
+/// # Safety
+/// `F` must be an `extern "C"` function pointer type with the signature the
+/// symbol really has. Nothing here can check that, and for these private
+/// functions no header states it: a wrong `F` is undefined behaviour at the
+/// first call.
+unsafe fn load_system_fn<F: Copy>(library: &std::ffi::CStr, symbol: &std::ffi::CStr) -> Option<F> {
+    // A function pointer and a data pointer are the same size on every
+    // target macOS runs on; anything else for `F` is a mistake, caught here
+    // at compile time rather than by reading past `sym` below.
+    const {
+        assert!(std::mem::size_of::<F>() == std::mem::size_of::<*mut libc::c_void>());
+    }
+    // SAFETY: both names are NUL-terminated `CStr`s.
+    let sym = unsafe {
+        let handle = libc::dlopen(library.as_ptr(), libc::RTLD_LAZY);
         if handle.is_null() {
             return None;
         }
-        let sym_cstr = CStr::from_bytes_with_nul_unchecked(sym_name);
-        let sym = libc::dlsym(handle, sym_cstr.as_ptr());
-        if sym.is_null() {
-            return None;
-        }
-        // Don't dlclose — keep the library loaded for the process lifetime
-        Some(*(&sym as *const *mut libc::c_void as *const T))
+        libc::dlsym(handle, symbol.as_ptr())
+    };
+    if sym.is_null() {
+        return None;
     }
+    // SAFETY: `F` is pointer-sized (asserted above) and, by this function's
+    // contract, a function pointer type; `sym` is the non-null address of
+    // that function.
+    Some(unsafe { std::mem::transmute_copy::<*mut libc::c_void, F>(&sym) })
 }
 
 fn load_display_brightness_fn() -> Option<unsafe extern "C" fn(u32, *mut f32) -> i32> {
-    load_display_services_fn(b"DisplayServicesGetBrightness\0")
-}
-
-fn load_display_linear_brightness_fn() -> Option<unsafe extern "C" fn(u32, *mut f32) -> i32> {
-    load_display_services_fn(b"DisplayServicesGetLinearBrightness\0")
-}
-
-fn load_display_services_fn(sym_name: &[u8]) -> Option<unsafe extern "C" fn(u32, *mut f32) -> i32> {
-    use std::ffi::CStr;
-    unsafe {
-        let path = CStr::from_bytes_with_nul_unchecked(
-            b"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices\0",
-        );
-        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
-        if handle.is_null() {
-            return None;
-        }
-        let sym_cstr = CStr::from_bytes_with_nul_unchecked(sym_name);
-        let sym = libc::dlsym(handle, sym_cstr.as_ptr());
-        if sym.is_null() {
-            return None;
-        }
-        // Don't dlclose — keep the library loaded for the process lifetime
-        Some(std::mem::transmute::<
-            *mut libc::c_void,
-            unsafe extern "C" fn(u32, *mut f32) -> i32,
-        >(sym))
-    }
+    // SAFETY: this private function has no header; the signature assumed,
+    // `int DisplayServicesGetBrightness(CGDirectDisplayID, float *)`, is
+    // borne out only by the levels it returns on the Macs macpow was run on.
+    unsafe { load_system_fn(DISPLAY_SERVICES, c"DisplayServicesGetBrightness") }
 }
 
 /// Read current display brightness (0.0–1.0) via DisplayServices private framework.
 pub fn read_display_brightness() -> Option<f32> {
     let get_brightness = (*DISPLAY_BRIGHTNESS_FN.get_or_init(load_display_brightness_fn))?;
-    unsafe {
-        let display = CGMainDisplayID();
-        let mut br: f32 = 0.0;
-        let ret = get_brightness(display, &mut br);
-        if ret == 0 {
-            Some(br.clamp(0.0, 1.0))
-        } else {
-            None
-        }
-    }
-}
-
-/// Read linear brightness (0.0–1.0) — proportional to actual light output (nits).
-/// Unlike GetBrightness (perceptual/gamma-corrected), this is linear:
-/// nits ≈ linear_brightness * max_nits_hdr.
-pub fn read_display_linear_brightness() -> Option<f32> {
-    let get_linear =
-        (*DISPLAY_LINEAR_BRIGHTNESS_FN.get_or_init(load_display_linear_brightness_fn))?;
-    unsafe {
-        let display = CGMainDisplayID();
-        let mut lbr: f32 = 0.0;
-        let ret = get_linear(display, &mut lbr);
-        if ret == 0 {
-            Some(lbr.max(0.0))
-        } else {
-            None
-        }
-    }
+    let mut br: f32 = 0.0;
+    // SAFETY: `CGMainDisplayID` takes nothing; `get_brightness` gets a
+    // display ID and a valid `float` to write the level into.
+    let ret = unsafe { get_brightness(CGMainDisplayID(), &mut br) };
+    (ret == 0).then(|| br.clamp(0.0, 1.0))
 }
 
 #[link(name = "IOKit", kind = "framework")]
@@ -300,6 +267,8 @@ pub fn classify_panel(max_nits: f32) -> PanelClass {
 /// Returns 0.0 if unavailable. Used to tag the display label as 60Hz / 120Hz
 /// or "ProMotion" when the panel supports variable refresh.
 pub fn read_display_refresh_hz() -> f32 {
+    // SAFETY: `CGDisplayCopyDisplayMode` returns null or a mode we own (Copy
+    // rule); it is null-checked, read once, and released once.
     unsafe {
         let display = CGMainDisplayID();
         let mode = CGDisplayCopyDisplayMode(display);
@@ -420,6 +389,9 @@ pub fn read_display_native_pixel_size() -> Option<(u32, u32)> {
 /// refresh rate above 119 Hz (M1 Pro/Max and newer XDR notebooks). Cached at
 /// startup since panel hardware doesn't change at runtime.
 pub fn read_supports_promotion() -> bool {
+    // SAFETY: `CGDisplayCopyAllDisplayModes` returns null or an array we own
+    // (Copy rule), released once after the loop. It is indexed below its own
+    // count, and its elements are display modes that live as long as it does.
     unsafe {
         let display = CGMainDisplayID();
         let arr = CGDisplayCopyAllDisplayModes(display, std::ptr::null());
@@ -458,10 +430,22 @@ pub struct DisplayPreset {
 /// Returns `None` if the framework or symbols can't be loaded (highly unlikely
 /// on Apple Silicon Macs, but kept defensive).
 pub fn read_display_preset() -> Option<DisplayPreset> {
-    let get_idx = (*CD_GET_ACTIVE_PRESET_FN
-        .get_or_init(|| load_core_display_fn(b"CoreDisplay_Display_GetActivePresetIndex\0")))?;
-    let copy_preset = (*CD_COPY_PRESET_FN
-        .get_or_init(|| load_core_display_fn(b"CoreDisplay_Display_CopyPreset\0")))?;
+    // These two private functions have no header. Their signatures
+    // (`CoreDisplayGetActivePresetIndex`, `CoreDisplayCopyPreset`) are
+    // assumed, and borne out only by what the calls return on the Macs
+    // macpow was run on: a small index, and a dictionary with the `Preset*`
+    // keys read below.
+    let get_idx = (*CD_GET_ACTIVE_PRESET_FN.get_or_init(|| {
+        // SAFETY: the type asked for is the signature assumed above.
+        unsafe { load_system_fn(CORE_DISPLAY, c"CoreDisplay_Display_GetActivePresetIndex") }
+    }))?;
+    let copy_preset = (*CD_COPY_PRESET_FN.get_or_init(|| {
+        // SAFETY: the type asked for is the signature assumed above.
+        unsafe { load_system_fn(CORE_DISPLAY, c"CoreDisplay_Display_CopyPreset") }
+    }))?;
+    // SAFETY: `copy_preset` returns null or a dictionary we own (Copy rule):
+    // it is null-checked, read through the type-checking `cf_utils` getters,
+    // and released once, after the last read.
     unsafe {
         let display = CGMainDisplayID();
         let idx = get_idx(display);
@@ -491,6 +475,11 @@ pub fn read_display_preset() -> Option<DisplayPreset> {
 
 /// Read max display nits from AppleARMBacklight (static, read once).
 fn read_display_max_nits() -> f32 {
+    // SAFETY: `IOServiceGetMatchingServices` consumes `matching`; the
+    // iterator and the service from it are each released once, on every
+    // path. The properties dictionary is owned here and released on every
+    // path after it was created; the nested dictionaries are borrowed from
+    // it and read (type-checked by `cf_utils`) only before that.
     unsafe {
         let matching = IOServiceMatching(b"AppleARMBacklight\0".as_ptr() as *const i8);
         if matching.is_null() {
@@ -537,6 +526,9 @@ const BACKLIGHT_VOLTAGE_V: f32 = 6.0;
 
 /// Read backlight calibration: max current in mA (static, read once).
 fn read_backlight_max_current_ma() -> f32 {
+    // SAFETY: as in `read_display_max_nits`: the iterator, the service and
+    // the properties dictionary are each released once on every path, and
+    // the nested dictionary is read only while the properties are alive.
     unsafe {
         let matching = IOServiceMatching(b"AppleARMBacklight\0".as_ptr() as *const i8);
         if matching.is_null() {
@@ -573,60 +565,17 @@ fn read_backlight_max_current_ma() -> f32 {
     }
 }
 
-/// Read real brightness and nits from AppleARMBacklight IODisplayParameters.
-/// Returns (brightness_value, brightness_max, millinits_value, millinits_max).
-/// More accurate than DisplayServicesGetBrightness: shows real nits after
-/// auto-brightness and Apple's SDR/HDR software clamp.
-pub fn read_backlight_brightness() -> Option<(i64, i64, i64, i64)> {
-    unsafe {
-        let matching = IOServiceMatching(b"AppleARMBacklight\0".as_ptr() as *const i8);
-        if matching.is_null() {
-            return None;
-        }
-        let mut iter: u32 = 0;
-        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-            return None;
-        }
-        let service = IOIteratorNext(iter);
-        if service == 0 {
-            IOObjectRelease(iter);
-            return None;
-        }
-        let mut props = std::ptr::null_mut();
-        let kr = IORegistryEntryCreateCFProperties(service, &mut props, std::ptr::null(), 0);
-        IOObjectRelease(service);
-        IOObjectRelease(iter);
-        if kr != 0 || props.is_null() {
-            return None;
-        }
-        let dict = props as core_foundation_sys::dictionary::CFDictionaryRef;
-        let params = cf_utils::cfdict_get(dict, "IODisplayParameters");
-        if params.is_null() {
-            cf_utils::cf_release(props as _);
-            return None;
-        }
-        let br = cf_utils::cfdict_get(params as _, "brightness");
-        let mn = cf_utils::cfdict_get(params as _, "BrightnessMilliNits");
-        let result = if !br.is_null() && !mn.is_null() {
-            let br_val = cf_utils::cfdict_get_i64(br as _, "value").unwrap_or(0);
-            let br_max = cf_utils::cfdict_get_i64(br as _, "max").unwrap_or(1);
-            let mn_val = cf_utils::cfdict_get_i64(mn as _, "value").unwrap_or(0);
-            let mn_max = cf_utils::cfdict_get_i64(mn as _, "max").unwrap_or(1);
-            Some((br_val, br_max, mn_val, mn_max))
-        } else {
-            None
-        };
-        cf_utils::cf_release(props as _);
-        result
-    }
-}
-
 /// Read current BrightnessMicroAmps from AppleARMBacklight IODisplayParameters.
 /// Returns (current_ua, max_ua) or None if unavailable.
 pub fn read_backlight_current() -> Option<(i64, i64)> {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
 
+    // SAFETY: `IOServiceGetMatchingService` consumes `matching`; the service
+    // is released once. `key` outlives the call it is passed to. The property
+    // is owned here (Create rule) and released once after the last read; its
+    // type is not assumed: the `cf_utils` getters check that it and the
+    // nested value are dictionaries.
     unsafe {
         let matching = IOServiceMatching(b"AppleARMBacklight\0".as_ptr() as *const i8);
         if matching.is_null() {
@@ -810,6 +759,12 @@ struct KeyboardBrightnessReader {
 
 impl KeyboardBrightnessReader {
     fn read(&mut self) -> Option<f32> {
+        // SAFETY: `IOServiceGetMatchingServices` consumes `matching`; the
+        // iterator is released after the loop and each service once, on
+        // every path through the body. `IORegistryEntryGetName` writes an
+        // `io_name_t` (128 bytes, NUL included) into a buffer of that size.
+        // The properties dictionary is owned here, read (type-checked by
+        // `cf_utils` and `read_pwm_table`) while alive, and released once.
         unsafe {
             let matching = IOServiceMatching(b"AppleARMPWMDevice\0".as_ptr() as *const i8);
             if matching.is_null() {
@@ -878,24 +833,35 @@ impl KeyboardBrightnessReader {
 
 /// Read nits-to-pwm-percentage-part1 table, scale entries to high-period space.
 /// Part1 covers the keyboard's usable brightness range.
-fn read_pwm_table(dict: CFDictionaryRef, total_period: f64) -> Vec<f32> {
+///
+/// # Safety
+/// `dict` must be null or point to a live CoreFoundation object.
+unsafe fn read_pwm_table(dict: CFDictionaryRef, total_period: f64) -> Vec<f32> {
+    use core_foundation_sys::data::{CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID};
+
     // Use part1 as the primary lookup table — it covers the normal brightness range.
     // Part2 extends to higher nits (different driver mode) and isn't used here.
-    let val = unsafe { cf_utils::cfdict_get(dict, "nits-to-pwm-percentage-part1") };
-    if val.is_null() {
-        return Vec::new();
-    }
-    let len = unsafe { core_foundation_sys::data::CFDataGetLength(val as _) };
-    let ptr = unsafe { core_foundation_sys::data::CFDataGetBytePtr(val as _) };
-    if ptr.is_null() || len < 4 {
-        return Vec::new();
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    let raw: Vec<u32> = bytes
-        .chunks(4)
-        .filter(|c| c.len() == 4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    // SAFETY: `cfdict_get` accepts any live object (the caller's contract).
+    // The value is borrowed from `dict` and is treated as a `CFData` only
+    // once its type says so: the registry is free to hold anything under
+    // this key. A `CFData`'s byte pointer is valid for its length while the
+    // dictionary is alive, and the bytes are copied out before returning.
+    let raw: Vec<u32> = unsafe {
+        let val = cf_utils::cfdict_get(dict, "nits-to-pwm-percentage-part1");
+        if val.is_null() || core_foundation_sys::base::CFGetTypeID(val) != CFDataGetTypeID() {
+            return Vec::new();
+        }
+        let len = CFDataGetLength(val as _);
+        let ptr = CFDataGetBytePtr(val as _);
+        if ptr.is_null() || len < 4 {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(ptr, len as usize)
+            .chunks(4)
+            .filter(|c| c.len() == 4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
 
     let max_raw = raw.iter().copied().max().unwrap_or(0);
     if max_raw == 0 {
@@ -965,6 +931,10 @@ const AUDIO_OBJECT_PROP_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
 const AUDIO_OBJECT_PROP_ELEMENT_MAIN: u32 = 0;
 
 pub fn read_audio_volume() -> (Option<f32>, bool) {
+    // SAFETY: each `AudioObjectGetPropertyData` call gets a valid property
+    // address, no qualifier, and a buffer whose size is passed with it:
+    // `AudioDeviceID` and the mute flag are `UInt32`, the volume scalar is
+    // `Float32`. The call writes at most the size it is given.
     unsafe {
         let addr = AudioObjectPropertyAddress {
             selector: AUDIO_HARDWARE_PROP_DEFAULT_OUTPUT,
@@ -1102,6 +1072,9 @@ fn read_gpu_core_count() -> u32 {
 /// `gpu-core-count` from the properties of one accelerator service. The value
 /// is whatever the driver published; `cfdict_get_i64` reads anything but a
 /// CFNumber as missing.
+///
+/// # Safety
+/// `props` must be null or point to a live CoreFoundation object.
 unsafe fn gpu_core_count_prop(props: CFDictionaryRef) -> Option<u32> {
     cf_utils::cfdict_get_i64(props, "gpu-core-count").and_then(|n| u32::try_from(n).ok())
 }
@@ -1160,6 +1133,10 @@ fn read_dram_gb() -> u32 {
 }
 
 fn read_ssd_model() -> String {
+    // SAFETY: `IOServiceGetMatchingServices` consumes `matching`; the
+    // iterator and the entry from it are each released once on every path.
+    // The properties dictionary is owned here; the two strings are copied
+    // out of it (type-checked by `cf_utils`) before it is released.
     unsafe {
         let matching = IOServiceMatching(b"IONVMeController\0".as_ptr() as *const i8);
         if matching.is_null() {
@@ -1257,6 +1234,9 @@ fn read_vm_snapshot() -> Option<(f32, u64, u64)> {
     let mut vm = VmStats64::default();
     let mut count = HOST_VM_INFO64_COUNT;
     let mut page_size: usize = 0;
+    // SAFETY: `vm` is `count` integers long (asserted at compile time above),
+    // and the kernel writes at most `count` of them; `page_size` is a valid
+    // `vm_size_t` to write to.
     let ok = unsafe {
         let host = mach_host_self();
         host_statistics64(
@@ -1291,15 +1271,21 @@ extern "C" {
 /// Reads system thermal pressure in ~5 ns via Darwin shared-memory notify token.
 pub fn read_thermal_pressure() -> ThermalPressure {
     static TOKEN: std::sync::OnceLock<Option<libc::c_int>> = std::sync::OnceLock::new();
-    let Some(token) = *TOKEN.get_or_init(|| unsafe {
+    let Some(token) = *TOKEN.get_or_init(|| {
         let mut tok: libc::c_int = 0;
-        let status =
-            notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok);
+        // SAFETY: the name is NUL-terminated and `tok` is a valid `int` for
+        // the token. The token is never cancelled: it is kept for the life
+        // of the process.
+        let status = unsafe {
+            notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok)
+        };
         (status == 0).then_some(tok)
     }) else {
         return ThermalPressure::Nominal;
     };
     let mut state: u64 = 0;
+    // SAFETY: `token` came from a successful registration and is still
+    // registered; `state` is a valid `uint64_t` to write to.
     if unsafe { notify_get_state(token, &mut state) } != 0 {
         return ThermalPressure::Nominal;
     }
@@ -1330,6 +1316,14 @@ pub fn read_gpu_utilization() -> (u32, u32, u32) {
     unsafe { try_gpu_util_class(b"IOAccelerator\0") }
 }
 
+/// The utilisation figures of the first service of the IOKit class
+/// `class_name`; zeros if there is none or it publishes none.
+///
+/// # Safety
+/// `class_name` must end with a NUL byte: it is passed to IOKit as a C
+/// string. (Inside, `IOServiceGetMatchingService` consumes the matching
+/// dictionary, the service is released once, and the property, owned under
+/// the Create rule, is released once after the last read from it.)
 unsafe fn try_gpu_util_class(class_name: &[u8]) -> (u32, u32, u32) {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
@@ -1485,46 +1479,68 @@ const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
 const CPU_STATE_USER: usize = 0;
 const CPU_STATE_SYSTEM: usize = 1;
 const CPU_STATE_IDLE: usize = 2;
-// const CPU_STATE_NICE: usize = 3;
+const CPU_STATE_NICE: usize = 3;
 const CPU_LOAD_FIELDS: usize = 4;
 
+/// `(used, total)` ticks of each logical CPU since boot.
+///
+/// The kernel's counters are 32-bit (`natural_t`) and are widened without a
+/// sign: read as `i32` they turned into numbers near 2^64 once a counter
+/// passed 2^31, which the idle one does after 248 days of uptime.
 pub fn read_cpu_ticks() -> Vec<(u64, u64)> {
-    unsafe {
-        let mut ncpu: u32 = 0;
-        let mut info: *mut i32 = std::ptr::null_mut();
-        let mut count: u32 = 0;
-        if host_processor_info(
+    let mut ncpu: u32 = 0;
+    let mut info: *mut i32 = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    // SAFETY: the three out-pointers are valid for the call. On success the
+    // kernel maps an array of `count` integers into this task and stores its
+    // address in `info`.
+    let kr = unsafe {
+        host_processor_info(
             mach_host_self(),
             PROCESSOR_CPU_LOAD_INFO,
             &mut ncpu,
             &mut info,
             &mut count,
-        ) != 0
-        {
-            return Vec::new();
-        }
-        if info.is_null() || ncpu == 0 {
-            return Vec::new();
-        }
-        let result: Vec<(u64, u64)> = (0..ncpu as usize)
-            .map(|i| {
-                let base = i * CPU_LOAD_FIELDS;
-                let user = *info.add(base + CPU_STATE_USER) as u64;
-                let sys = *info.add(base + CPU_STATE_SYSTEM) as u64;
-                let idle = *info.add(base + CPU_STATE_IDLE) as u64;
-                let nice = *info.add(base + 3) as u64;
-                let total = user + sys + idle + nice;
-                let used = user + sys;
-                (used, total)
-            })
-            .collect();
+        )
+    };
+    if kr != 0 || info.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `info` points to `count` integers (see above), which stay
+    // mapped until the `vm_deallocate` below; the slice is not used after it.
+    // The array is ours to unmap: it is passed its own address and its size
+    // in bytes, once, on the only way out from here.
+    unsafe {
+        let result = cpu_ticks_from_load_info(
+            std::slice::from_raw_parts(info, count as usize),
+            ncpu as usize,
+        );
         vm_deallocate(
             crate::iokit_ffi::mach_task_self(),
             info as usize,
-            count as usize * 4,
+            count as usize * std::mem::size_of::<i32>(),
         );
         result
     }
+}
+
+/// `(used, total)` per CPU from a `PROCESSOR_CPU_LOAD_INFO` array: four
+/// counters per CPU, for at most `ncpu` CPUs and never past the end of
+/// `info`, whatever `ncpu` claims.
+fn cpu_ticks_from_load_info(info: &[i32], ncpu: usize) -> Vec<(u64, u64)> {
+    info.as_chunks::<CPU_LOAD_FIELDS>()
+        .0
+        .iter()
+        .take(ncpu)
+        .map(|cpu| {
+            // The counters are unsigned in the kernel; the array is only
+            // declared as `integer_t`.
+            let state = |i: usize| u64::from(cpu[i] as u32);
+            let used = state(CPU_STATE_USER) + state(CPU_STATE_SYSTEM);
+            let total = used + state(CPU_STATE_IDLE) + state(CPU_STATE_NICE);
+            (used, total)
+        })
+        .collect()
 }
 
 fn compute_cpu_usage(prev: &[(u64, u64)], cur: &[(u64, u64)]) -> Vec<f32> {
@@ -1647,6 +1663,78 @@ fn sampling_period(interval_ms: u64) -> Duration {
     Duration::from_millis(interval_ms.max(MIN_INTERVAL_MS))
 }
 
+/// The longest time between two reads of the interface byte counters.
+///
+/// `getifaddrs` reports them as 32-bit numbers, which start over every
+/// 4 GiB. The difference of two reads is right as long as less than 4 GiB
+/// moved between them; beyond that, whole multiples of 4 GiB are missing
+/// from the totals and the rates. Read once per `--interval 60000` that
+/// takes a sustained 573 Mbit/s. Read twice a second it takes 69 Gbit/s
+/// (the fastest Ethernet a Mac ships with is 10 Gbit/s).
+const NET_COUNTERS_POLL: Duration = Duration::from_millis(500);
+
+/// How often the interface counters are read for a sampling period of `dt`:
+/// once per period, but at least every [`NET_COUNTERS_POLL`].
+fn net_counters_poll_period(dt: Duration) -> Duration {
+    dt.min(NET_COUNTERS_POLL)
+}
+
+/// Bytes in and out, added up over the reads of one sampling interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NetBytes {
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl NetBytes {
+    fn add(&mut self, (bytes_in, bytes_out): (u64, u64)) {
+        self.bytes_in += bytes_in;
+        self.bytes_out += bytes_out;
+    }
+
+    /// The average rates over the `dt_s` seconds the bytes were gathered in.
+    fn rates(&self, dt_s: f64) -> NetworkInfo {
+        if dt_s <= 0.0 {
+            return NetworkInfo::default();
+        }
+        NetworkInfo {
+            bytes_in_per_sec: self.bytes_in as f64 / dt_s,
+            bytes_out_per_sec: self.bytes_out as f64 / dt_s,
+        }
+    }
+}
+
+/// What the interface counters moved by since the last publication: all
+/// interfaces, and the Ethernet and Wi-Fi ones on their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NetByteWindow {
+    all: NetBytes,
+    eth: NetBytes,
+    wifi: NetBytes,
+}
+
+impl NetByteWindow {
+    /// Adds what the counters moved by between two consecutive reads.
+    /// `eth_iface` and `wifi_iface` name the two interfaces (empty: none).
+    fn add(
+        &mut self,
+        prev: &io_counters::NetCounters,
+        cur: &io_counters::NetCounters,
+        eth_iface: &str,
+        wifi_iface: &str,
+    ) {
+        self.all.add(io_counters::compute_net_deltas(prev, cur));
+        if !eth_iface.is_empty() {
+            self.eth
+                .add(io_counters::compute_net_deltas_iface(prev, cur, eth_iface));
+        }
+        if !wifi_iface.is_empty() {
+            self.wifi
+                .add(io_counters::compute_net_deltas_iface(prev, cur, wifi_iface));
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct StaticSnapshot {
     gpu_cores: u32,
@@ -1691,6 +1779,17 @@ pub struct SamplerOptions {
     /// by default for `--json`; off in the TUI, which only needs the two audio
     /// playback booleans.
     pub full_power_assertions: bool,
+    /// Break each process's network traffic down by remote host
+    /// (`ProcessPower::net_endpoints`). On by default, like every reading.
+    ///
+    /// Naming the hosts is the one thing a sampler does that leaves the
+    /// machine: reverse DNS lookups for the public addresses processes are
+    /// connected to and forward lookups for host names on their command
+    /// lines, both through the system resolver. It also costs a scan of the
+    /// sockets of every active process per sample. `--json` turns it off: the
+    /// breakdown is not part of its output, so the lookups would be made for
+    /// nothing. Per-process byte totals do not depend on it.
+    pub process_net_endpoints: bool,
 }
 
 impl Default for SamplerOptions {
@@ -1699,6 +1798,7 @@ impl Default for SamplerOptions {
             uncategorized_temps: true,
             wifi_ssid: true,
             full_power_assertions: true,
+            process_net_endpoints: true,
         }
     }
 }
@@ -1794,24 +1894,36 @@ impl Sampler {
                                     c.ecpu_wh += soc.ecpu_total_w() as f64 * sample_dt_h;
                                     c.pcpu_wh += soc.pcpu_total_w() as f64 * sample_dt_h;
                                     c.cpu_wh += soc.cpu_w as f64 * sample_dt_h;
-                                    let e_cores: Vec<f32> = soc
+                                    // Per-item totals only grow: a sample
+                                    // that lists fewer items (no ANE parts
+                                    // while the Energy Model is gated) must
+                                    // not drop what the others accumulated.
+                                    let e_cores = soc
                                         .ecpu_clusters
                                         .iter()
-                                        .flat_map(|cl| cl.cores.iter().map(|core| core.watts))
-                                        .collect();
-                                    c.ecpu_cores_wh.resize(e_cores.len(), 0.0);
-                                    for (i, w) in e_cores.into_iter().enumerate() {
-                                        c.ecpu_cores_wh[i] += w as f64 * sample_dt_h;
+                                        .flat_map(|cl| cl.cores.iter().map(|core| core.watts));
+                                    for (i, w) in e_cores.enumerate() {
+                                        CumulativeTotals::add_to_slot(
+                                            &mut c.ecpu_cores_wh,
+                                            i,
+                                            w as f64 * sample_dt_h,
+                                        );
                                     }
-                                    c.pcpu_cores_wh.resize(soc.pcpu_cluster.cores.len(), 0.0);
                                     for (i, core) in soc.pcpu_cluster.cores.iter().enumerate() {
-                                        c.pcpu_cores_wh[i] += core.watts as f64 * sample_dt_h;
+                                        CumulativeTotals::add_to_slot(
+                                            &mut c.pcpu_cores_wh,
+                                            i,
+                                            core.watts as f64 * sample_dt_h,
+                                        );
                                     }
                                     c.gpu_wh += soc.gpu_w as f64 * sample_dt_h;
                                     c.ane_wh += soc.ane_w as f64 * sample_dt_h;
-                                    c.ane_parts_wh.resize(soc.ane_parts.len(), 0.0);
                                     for (i, (_, w)) in soc.ane_parts.iter().enumerate() {
-                                        c.ane_parts_wh[i] += *w as f64 * sample_dt_h;
+                                        CumulativeTotals::add_to_slot(
+                                            &mut c.ane_parts_wh,
+                                            i,
+                                            *w as f64 * sample_dt_h,
+                                        );
                                     }
                                     c.dram_wh += soc.dram_w as f64 * sample_dt_h;
                                     c.gpu_sram_wh += soc.gpu_sram_w as f64 * sample_dt_h;
@@ -1842,11 +1954,24 @@ impl Sampler {
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 let Some(mut smc) = SmcConnection::open().ok() else {
+                    // No SMC (a virtual machine, a sandbox): nothing will
+                    // ever be read. Say so, or a front end keeps waiting for
+                    // the first temperatures and fans.
+                    if let Ok(mut mg) = m.lock() {
+                        mg.smc = SmcSensors {
+                            sampled: true,
+                            temps_discovered: true,
+                            unavailable: true,
+                            ..SmcSensors::default()
+                        };
+                    }
                     return;
                 };
                 smc.set_uncategorized_temps(options.uncategorized_temps);
                 let mut disc_handle = Some(smc.start_temp_discovery());
                 let mut last_at: Option<Instant> = None;
+                // SoC energy total at the previous sample, for `vrm_soc_wh`.
+                let mut last_soc_all_wh: Option<f64> = None;
                 let mut cached_temps = Vec::new();
                 let mut cached_fans = Vec::new();
                 let mut last_thermal_at: Option<Instant> = None;
@@ -1868,14 +1993,29 @@ impl Sampler {
                         cached_fans = smc.read_fans();
                         last_thermal_at = Some(pre_now);
                     }
-                    let sys_power = smc.read_system_power();
-                    let backlight_power = smc
-                        .read_f32_opt("PBwo")
-                        .or_else(|| smc.read_f32_opt("PDBR"))
-                        .unwrap_or(0.0);
-                    let adapter_power = smc.read_f32_opt("PDTR").unwrap_or(0.0);
-                    let wifi_power = smc.read_f32_opt("wiPm").unwrap_or(0.0);
-                    let usb_power_smc = smc.read_f32_opt("PUSB").unwrap_or(0.0);
+                    // Which sensors exist is a fact of the key table, apart
+                    // from what they read: a backlight that is off reads 0 W
+                    // and is still measured. The answers are cached after the
+                    // first lookup of each key.
+                    let sensors = SmcSensors {
+                        sampled: true,
+                        temps_discovered: smc.temps_discovered(),
+                        unavailable: false,
+                        system: smc.has_key("PSTR"),
+                        backlight: smc.has_key("PBwo") || smc.has_key("PDBR"),
+                        adapter: smc.has_key("PDTR"),
+                        wifi: smc.has_key("wiPm"),
+                        usb: smc.has_key("PUSB"),
+                        ssd: smc.has_ssd_rail(),
+                    };
+                    // `None`: no such key, or this one read failed.
+                    let pstr = smc.read_power_opt("PSTR");
+                    let backlight = smc
+                        .read_power_opt("PBwo")
+                        .or_else(|| smc.read_power_opt("PDBR"));
+                    let adapter = smc.read_power_opt("PDTR");
+                    let wifi = smc.read_power_opt("wiPm");
+                    let usb = smc.read_power_opt("PUSB");
                     let rails = smc.read_power_rails();
                     let now = Instant::now();
                     let dt_h = last_at
@@ -1887,60 +2027,85 @@ impl Sampler {
                         mg.temperatures.clone_from(&cached_temps);
                         mg.fans.clone_from(&cached_fans);
                         mg.smc_rails = rails;
-                        let eff_sys = sys_power.max(mg.soc.total_w);
-                        let vrm_loss_w = mg.vrm_loss_w();
+                        mg.smc = sensors;
+                        // A read that failed keeps the value before it, so
+                        // one missed call is not a sample of 0 W. A sensor
+                        // this Mac lacks never had a value and stays at 0.
+                        let backlight_power = backlight.unwrap_or(mg.backlight_power_w);
+                        let adapter_power = adapter.unwrap_or(mg.adapter_power_w);
+                        let wifi_power = wifi.unwrap_or(mg.wifi_power_w);
+                        let usb_power_smc = usb.unwrap_or(mg.usb_power_smc_w);
+                        // The system total is `PSTR` as read. Only a Mac
+                        // without that key falls back to the SoC total. (The
+                        // larger of the two per sample would not be `PSTR`:
+                        // the two are sampled by different threads, and
+                        // taking the maximum adds their phase lag as energy.)
+                        let sys_power = if sensors.system {
+                            pstr.unwrap_or(mg.sys_power_w)
+                        } else {
+                            mg.soc.total_w
+                        };
+                        let vrm_known = mg.vrm_loss_known();
                         let rail_5v_io_w = mg.rail_5v_io_w();
                         let (fans_eff_w, fans_measured) = mg.effective_fans_w();
+                        let soc_all_wh = mg.cumulative.soc_all_wh();
+                        let soc_gained_wh = last_soc_all_wh.map_or(0.0, |last| soc_all_wh - last);
+                        last_soc_all_wh = Some(soc_all_wh);
                         if dt_h > 0.0 {
                             let sr = mg.smc_rails.clone();
-                            let fan_est_sum: f64 =
-                                mg.fans.iter().map(|f| f.estimated_power_w as f64).sum();
-                            let fan_est_vec: Vec<f64> =
-                                mg.fans.iter().map(|f| f.estimated_power_w as f64).collect();
-                            let fan_smc_vec: Vec<f64> = mg
+                            // (id, modelled W, measured-or-modelled W) per fan
+                            let fans: Vec<(usize, f64, f64)> = mg
                                 .fans
                                 .iter()
-                                .map(|f| f.smc_power_w.unwrap_or(f.estimated_power_w) as f64)
+                                .map(|f| {
+                                    let modelled = f.estimated_power_w as f64;
+                                    let effective = f.smc_power_w.map_or(modelled, f64::from);
+                                    (f.id as usize, modelled, effective)
+                                })
                                 .collect();
                             let c = &mut mg.cumulative;
-                            c.sys_wh += eff_sys as f64 * dt_h;
+                            c.sys_wh += sys_power as f64 * dt_h;
                             c.backlight_wh += backlight_power as f64 * dt_h;
                             c.adapter_smc_wh += adapter_power as f64 * dt_h;
                             c.wifi_smc_wh += wifi_power as f64 * dt_h;
                             c.usb_smc_wh += usb_power_smc as f64 * dt_h;
-                            c.fans_wh += fan_est_sum * dt_h;
-                            c.per_fan_wh.resize(fan_est_vec.len(), 0.0);
-                            for (i, w) in fan_est_vec.iter().enumerate() {
-                                c.per_fan_wh[i] += w * dt_h;
+                            // Per fan by its id, not by its place in the
+                            // list: a fan whose read failed is missing from
+                            // one sample and must find its own total again.
+                            for &(id, modelled, effective) in &fans {
+                                c.fans_wh += modelled * dt_h;
+                                CumulativeTotals::add_to_slot(
+                                    &mut c.per_fan_wh,
+                                    id,
+                                    modelled * dt_h,
+                                );
+                                if fans_measured {
+                                    CumulativeTotals::add_to_slot(
+                                        &mut c.per_fan_smc_wh,
+                                        id,
+                                        effective * dt_h,
+                                    );
+                                }
                             }
                             if fans_measured {
                                 c.fans_smc_wh += fans_eff_w as f64 * dt_h;
-                                c.per_fan_smc_wh.resize(fan_smc_vec.len(), 0.0);
-                                for (i, w) in fan_smc_vec.iter().enumerate() {
-                                    c.per_fan_smc_wh[i] += w * dt_h;
-                                }
                             }
-                            let soc_ready =
-                                mg.soc.total_w > 0.0 || !mg.soc.ecpu_clusters.is_empty();
-                            let loss_share = if soc_ready && sr.vrm_input_w > 0.0 {
-                                (vrm_loss_w / sr.vrm_input_w) as f64
-                            } else {
-                                0.0
-                            };
-                            if soc_ready && sr.vrm_input_w > 0.0 {
-                                mg.cumulative.vrm_input_wh += sr.vrm_input_w as f64 * dt_h;
+                            // VRM loss = input energy − SoC energy over the
+                            // same time. Both sides run only while the loss
+                            // is known, so a period without all SoC rails
+                            // adds to neither and cannot turn into "loss".
+                            if vrm_known && sr.vrm_input_w > 0.0 {
+                                c.vrm_input_wh += sr.vrm_input_w as f64 * dt_h;
+                                c.vrm_soc_wh += soc_gained_wh.max(0.0);
+                                c.vrm_psvr_wh += sr.soc_vrm_w as f64 * dt_h;
+                                c.vrm_3v8_wh += sr.mvr_3v8_w as f64 * dt_h;
+                                c.vrm_ppmc_wh += sr.pmic_master_w as f64 * dt_h;
+                                c.vrm_ppsc_wh += sr.pmic_slave_w as f64 * dt_h;
                             }
-                            let c = &mut mg.cumulative;
-                            c.vrm_psvr_wh += sr.soc_vrm_w as f64 * loss_share * dt_h;
-                            c.vrm_3v8_wh += sr.mvr_3v8_w as f64 * loss_share * dt_h;
-                            c.vrm_ppmc_wh += sr.pmic_master_w as f64 * loss_share * dt_h;
-                            c.vrm_ppsc_wh += sr.pmic_slave_w as f64 * loss_share * dt_h;
                             c.rail_5v_io_wh += rail_5v_io_w as f64 * dt_h;
-                            if sr.ssd_rail_w > 0.0 {
-                                c.ssd_smc_wh += sr.ssd_rail_w as f64 * dt_h;
-                                c.ssd_bank0_wh += sr.ssd_bank0_w as f64 * dt_h;
-                                c.ssd_bank1_wh += sr.ssd_bank1_w as f64 * dt_h;
-                            }
+                            c.ssd_smc_wh += sr.ssd_rail_w as f64 * dt_h;
+                            c.ssd_bank0_wh += sr.ssd_bank0_w as f64 * dt_h;
+                            c.ssd_bank1_wh += sr.ssd_bank1_w as f64 * dt_h;
                             if let Some(kw) = sr.keyboard_rail_w {
                                 c.keyboard_smc_wh += kw as f64 * dt_h;
                             }
@@ -1948,7 +2113,7 @@ impl Sampler {
                                 c.audio_smc_wh += aw as f64 * dt_h;
                             }
                         }
-                        mg.sys_power_w = eff_sys;
+                        mg.sys_power_w = sys_power;
                         mg.backlight_power_w = backlight_power;
                         mg.adapter_power_w = adapter_power;
                         mg.wifi_power_w = wifi_power;
@@ -1996,6 +2161,8 @@ impl Sampler {
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
                 let mut power_sma = crate::sma::TimeSma::new(300.0);
+                // Direction of the last non-zero battery current.
+                let mut was_charging: Option<bool> = None;
                 let mut last_port_w: std::collections::HashMap<u32, (f32, Instant)> =
                     std::collections::HashMap::new();
                 const PORT_W_GRACE: Duration = Duration::from_secs(8);
@@ -2023,39 +2190,58 @@ impl Sampler {
                         }
                     }
 
-                    if let Ok(mg) = m.lock() {
-                        if b.present && !b.external_connected && mg.sys_power_w > 0.0 {
-                            b.drain_w = mg.sys_power_w as f64;
-                        }
-                    }
+                    // `b.drain_w` stays what the gauge measured (V × I): it is
+                    // what `--json` documents and what the session energy
+                    // integrates. The sign of the current is the direction of
+                    // the flow; an attached adapter does not imply charging.
+                    let charging = if b.drain_w < 0.0 {
+                        Some(true)
+                    } else if b.drain_w > 0.0 {
+                        Some(false)
+                    } else {
+                        None
+                    };
                     if b.present {
+                        if let Some(now_charging) = charging {
+                            // The average of the other direction says nothing
+                            // about how fast this one empties or fills.
+                            if was_charging.is_some_and(|was| was != now_charging) {
+                                power_sma.clear();
+                            }
+                            was_charging = Some(now_charging);
+                        }
                         power_sma.push(b.drain_w.abs() as f32);
                     }
                     if b.present && b.time_remaining_min <= 0 && b.capacity_wh > 0.0 {
                         let avg_power = power_sma.get() as f64;
                         if avg_power > 0.5 {
                             let remaining_wh = b.capacity_wh * b.percent / 100.0;
-                            b.time_remaining_min = if b.external_connected {
-                                let full_wh = b.capacity_wh - remaining_wh;
-                                (full_wh / avg_power * 60.0) as i64
-                            } else {
-                                (remaining_wh / avg_power * 60.0) as i64
-                            };
+                            match charging {
+                                Some(true) => {
+                                    let to_full_wh = b.capacity_wh - remaining_wh;
+                                    b.time_remaining_min = (to_full_wh / avg_power * 60.0) as i64;
+                                }
+                                Some(false) => {
+                                    b.time_remaining_min = (remaining_wh / avg_power * 60.0) as i64;
+                                }
+                                None => {}
+                            }
                         }
                     }
 
                     if let Ok(mut mg) = m.lock() {
                         if dt_h > 0.0 && b.present {
-                            mg.cumulative.battery_net_wh += b.drain_w * dt_h;
-                            if b.external_connected && b.drain_w < 0.0 {
+                            if b.drain_w < 0.0 {
                                 mg.cumulative.battery_charged_wh += (-b.drain_w) * dt_h;
-                            } else if !b.external_connected && b.drain_w > 0.0 {
+                            } else if b.drain_w > 0.0 {
                                 mg.cumulative.battery_drained_wh += b.drain_w * dt_h;
                             }
                         }
                         mg.battery = b;
                         mg.adapter = adapter;
-                        mg.usb_power_out_w = usb_ports.iter().fold(0.0, |w, p| w + p.power_w);
+                        let usb_out_w = usb_ports.iter().fold(0.0, |w, p| w + p.power_w);
+                        mg.cumulative.usb_out_wh += usb_out_w as f64 * dt_h;
+                        mg.usb_power_out_w = usb_out_w;
                         mg.usb_power_per_port = usb_ports;
                     }
                     if !stop.wait(dt) {
@@ -2096,11 +2282,14 @@ impl Sampler {
                             fresh
                         }
                     };
+                    // SAFETY: takes no arguments and returns an ID.
                     let display_id = unsafe { CGMainDisplayID() };
                     let (pixel_size, diag_inches) = match cached_geom {
                         Some((id, px, diag)) if id == display_id && px != (0, 0) => (px, diag),
                         _ => {
                             let px = read_display_native_pixel_size().unwrap_or_default();
+                            // SAFETY: takes a display ID by value and returns
+                            // a `CGSize` (zeros for an ID it doesn't know).
                             let size_mm = unsafe { CGDisplayScreenSize(display_id) };
                             let diag_mm = (size_mm.width.powi(2) + size_mm.height.powi(2)).sqrt();
                             let diag = (diag_mm / 25.4 * 10.0).round() as f32 / 10.0;
@@ -2115,6 +2304,7 @@ impl Sampler {
                     last_at = Some(now);
 
                     if let Ok(mut mg) = m.lock() {
+                        mg.published.display = true;
                         mg.display.panel_nits = panel_nits;
                         if let Some(br) = brightness {
                             mg.display.available = true;
@@ -2184,9 +2374,12 @@ impl Sampler {
                     .map(|t| now.duration_since(t).as_secs_f64() / 3600.0)
                     .unwrap_or(0.0);
                 last_at = Some(now);
-                if let Some(kbd_level) = kbd_reader.read() {
-                    let est_w = kbd_level * MAX_KEYBOARD_W;
-                    if let Ok(mut mg) = m.lock() {
+                // `None`: this Mac has no keyboard backlight to read.
+                let kbd_level = kbd_reader.read();
+                if let Ok(mut mg) = m.lock() {
+                    mg.published.keyboard = true;
+                    if let Some(kbd_level) = kbd_level {
+                        let est_w = kbd_level * MAX_KEYBOARD_W;
                         mg.keyboard.brightness_pct = kbd_level * 100.0;
                         mg.keyboard.estimated_power_w = est_w;
                         if dt_h > 0.0 {
@@ -2226,6 +2419,7 @@ impl Sampler {
                     if dt_h > 0.0 {
                         mg.cumulative.audio_wh += audio.estimated_power_w as f64 * dt_h;
                     }
+                    mg.published.audio = true;
                     mg.audio = audio;
                     if let Some(sa) = sleep_asserts {
                         mg.power_assertions = sa;
@@ -2239,15 +2433,18 @@ impl Sampler {
             let m = shared.clone();
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
-                let mut prev: Option<(Instant, io_counters::NetCounters)> = None;
+                // The counters are read every `poll`, however long the
+                // sampling interval is (see `NET_COUNTERS_POLL`); what the
+                // reads add up to is published once per interval, so the
+                // rates are still averages over the interval.
+                let poll = net_counters_poll_period(dt);
+                let mut prev: Option<io_counters::NetCounters> = None;
+                let mut window = NetByteWindow::default();
+                let mut window_started = Instant::now();
                 while stop.is_running() {
                     let cur = io_counters::read_net_counters();
                     let now = Instant::now();
-                    if let Some((prev_time, ref prev_counters)) = prev {
-                        let dt_s = now.duration_since(prev_time).as_secs_f64();
-                        let (net_in, net_out) =
-                            io_counters::compute_net_deltas(prev_counters, &cur);
-                        let net = io_counters::compute_net_rates(prev_counters, &cur, dt_s);
+                    if let Some(ref prev_counters) = prev {
                         let (eth_iface, wifi_iface) = m
                             .lock()
                             .map(|mg| {
@@ -2257,52 +2454,32 @@ impl Sampler {
                                 )
                             })
                             .unwrap_or_default();
-                        let (eth_in, eth_out, eth_net) = if !eth_iface.is_empty() {
-                            let (bi, bo) = io_counters::compute_net_deltas_iface(
-                                prev_counters,
-                                &cur,
-                                &eth_iface,
-                            );
-                            let r = io_counters::compute_net_rates_iface(
-                                prev_counters,
-                                &cur,
-                                dt_s,
-                                &eth_iface,
-                            );
-                            (bi, bo, r)
-                        } else {
-                            (0, 0, Default::default())
-                        };
-                        let (wifi_in, wifi_out, wifi_net) = if !wifi_iface.is_empty() {
-                            let (bi, bo) = io_counters::compute_net_deltas_iface(
-                                prev_counters,
-                                &cur,
-                                &wifi_iface,
-                            );
-                            let r = io_counters::compute_net_rates_iface(
-                                prev_counters,
-                                &cur,
-                                dt_s,
-                                &wifi_iface,
-                            );
-                            (bi, bo, r)
-                        } else {
-                            (0, 0, Default::default())
-                        };
-                        if let Ok(mut mg) = m.lock() {
-                            mg.network = net;
-                            mg.eth_network = eth_net;
-                            mg.wifi_network = wifi_net;
-                            mg.cumulative.net_down_bytes += net_in;
-                            mg.cumulative.net_up_bytes += net_out;
-                            mg.cumulative.eth_down_bytes += eth_in;
-                            mg.cumulative.eth_up_bytes += eth_out;
-                            mg.cumulative.wifi_down_bytes += wifi_in;
-                            mg.cumulative.wifi_up_bytes += wifi_out;
-                        }
+                        window.add(prev_counters, &cur, &eth_iface, &wifi_iface);
+                    } else {
+                        window_started = now;
                     }
-                    prev = Some((now, cur));
-                    if !stop.wait(dt) {
+                    prev = Some(cur);
+
+                    let elapsed = now.duration_since(window_started);
+                    // Half a poll of slack: the sleeps are not exact, and the
+                    // read that completes an interval must not be put off to
+                    // the next poll for arriving a millisecond early.
+                    if elapsed + poll / 2 >= dt {
+                        let dt_s = elapsed.as_secs_f64();
+                        if let Ok(mut mg) = m.lock() {
+                            mg.network = window.all.rates(dt_s);
+                            mg.eth_network = window.eth.rates(dt_s);
+                            mg.wifi_network = window.wifi.rates(dt_s);
+                            let c = &mut mg.cumulative;
+                            c.eth_down_bytes += window.eth.bytes_in;
+                            c.eth_up_bytes += window.eth.bytes_out;
+                            c.wifi_down_bytes += window.wifi.bytes_in;
+                            c.wifi_up_bytes += window.wifi.bytes_out;
+                        }
+                        window = NetByteWindow::default();
+                        window_started = now;
+                    }
+                    if !stop.wait(poll) {
                         break;
                     }
                 }
@@ -2493,8 +2670,14 @@ impl Sampler {
                         }
                         slow_iter = slow_iter.wrapping_add(1);
                         if let Ok(mut guard) = slow_out.lock() {
-                            guard.net_snap = fresh_snap;
-                            guard.net_read_at = Some(fresh_stamp);
+                            // A `nettop` run that failed publishes nothing:
+                            // the last good snapshot and its time stand, so
+                            // the tracker sees no new reading rather than a
+                            // reading in which every connection has closed.
+                            if let Some(snap) = fresh_snap {
+                                guard.net_snap = snap;
+                                guard.net_read_at = Some(fresh_stamp);
+                            }
                             guard.win_ctx.clone_from(&cached_win);
                         }
                         if !stop_slow.wait(slow_period) {
@@ -2509,13 +2692,19 @@ impl Sampler {
             handles.push(std::thread::spawn(move || {
                 let mut scanner = ProcessScanner::default();
                 let mut tracker = ProcessTracker::default();
-                let dns = io_counters::DnsResolver::global();
+                // The resolver starts its worker thread, and with it the DNS
+                // lookups, on first use: it is not touched without endpoints.
+                let endpoints = options.process_net_endpoints;
+                let dns = endpoints.then(io_counters::DnsResolver::global);
 
                 while stop.is_running() {
                     let (scan, unreadable) = scanner.scan();
-                    let fast_pids = tracker.fast_socket_candidate_pids(&scan);
-                    let fast_sockets =
-                        io_counters::read_fast_sockets_for_pids(&fast_pids, Some(dns));
+                    let fast_sockets = if endpoints {
+                        let fast_pids = tracker.fast_socket_candidate_pids(&scan);
+                        io_counters::read_fast_sockets_for_pids(&fast_pids, dns)
+                    } else {
+                        std::collections::HashMap::new()
+                    };
                     let gpu_clients = read_gpu_clients();
                     let now = Instant::now();
                     let SlowProcSnapshot {
@@ -2545,16 +2734,20 @@ impl Sampler {
                         })
                         .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0));
 
+                    // Until the first `nettop` run has answered there is no
+                    // snapshot (`net_read_at` is `None`, the totals are
+                    // empty); `with_net_snapshot` then passes no socket list
+                    // either, so that the tracker does not take "not read
+                    // yet" for "no traffic so far".
                     let report = tracker.update_full(
                         &scan,
                         &net_snap.totals,
                         ProcessHwContext {
                             gpu_clients: Some(&gpu_clients),
                             windows: Some(&win_ctx),
-                            net_sockets: Some(&net_snap.sockets),
-                            fast_sockets: Some(&fast_sockets),
-                            net_stamp: net_read_at,
-                            dns: Some(dns),
+                            fast_sockets: endpoints.then_some(&fast_sockets),
+                            dns,
+                            skip_net_endpoints: !endpoints,
                             soc_cpu_w,
                             soc_gpu_w,
                             soc_dram_w,
@@ -2562,7 +2755,9 @@ impl Sampler {
                             total_busy_cores,
                             mem_used_bytes,
                             unreadable_count: unreadable,
-                        },
+                            ..Default::default()
+                        }
+                        .with_net_snapshot(&net_snap, net_read_at, endpoints),
                         now,
                     );
 
@@ -2634,6 +2829,103 @@ mod tests {
         assert_eq!(sampling_period(99), Duration::from_millis(MIN_INTERVAL_MS));
         assert_eq!(sampling_period(100), Duration::from_millis(100));
         assert_eq!(sampling_period(1000), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn interface_counters_are_read_at_least_twice_a_second() {
+        let ms = Duration::from_millis;
+        assert_eq!(net_counters_poll_period(ms(100)), ms(100));
+        assert_eq!(net_counters_poll_period(ms(250)), ms(250));
+        assert_eq!(net_counters_poll_period(ms(500)), ms(500));
+        assert_eq!(net_counters_poll_period(ms(1000)), ms(500));
+        assert_eq!(net_counters_poll_period(ms(60_000)), ms(500));
+    }
+
+    /// Counters of `en0` (in, out) and of `en7` (in) after `bytes` each,
+    /// as the 32-bit numbers the kernel reports.
+    fn wrapped_counters(
+        en0_in: u64,
+        en0_out: u64,
+        en7_in: u64,
+        packets: u32,
+    ) -> io_counters::NetCounters {
+        let counters = |bytes_in: u64, bytes_out: u64| io_counters::IfCounters {
+            bytes_in: bytes_in as u32,
+            bytes_out: bytes_out as u32,
+            packets_in: packets,
+            packets_out: packets,
+        };
+        [
+            ("en0".to_string(), counters(en0_in, en0_out)),
+            ("en7".to_string(), counters(en7_in, 0)),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn a_fast_link_over_a_long_interval_is_counted_in_full() {
+        // 10 Gbit/s down for one `--interval 60000`: 75 GB, more than 17
+        // times around a 32-bit counter. Read every half second, each step
+        // is 625 MB and nothing is lost.
+        const STEP: u64 = 625_000_000;
+        const READS: u64 = 120;
+        let mut window = NetByteWindow::default();
+        let first = wrapped_counters(0, 0, 0, 0);
+        let mut prev = first.clone();
+        for read in 1..=READS {
+            let cur = wrapped_counters(read * STEP, read * 1_000, read * 10, read as u32);
+            window.add(&prev, &cur, "en7", "en0");
+            prev = cur;
+        }
+        assert_eq!(
+            window.wifi,
+            NetBytes {
+                bytes_in: READS * STEP,
+                bytes_out: 120_000
+            }
+        );
+        assert_eq!(
+            window.eth,
+            NetBytes {
+                bytes_in: 1_200,
+                bytes_out: 0
+            }
+        );
+        assert_eq!(window.all.bytes_in, READS * STEP + 1_200);
+        let rates = window.wifi.rates(60.0);
+        assert_eq!(rates.bytes_in_per_sec, 1_250_000_000.0);
+        assert_eq!(rates.bytes_out_per_sec, 2_000.0);
+
+        // The same minute from its two ends alone: all but the remainder of
+        // the division by 4 GiB is gone.
+        let (ends_only, _) = io_counters::compute_net_deltas_iface(&first, &prev, "en0");
+        assert_eq!(ends_only, (READS * STEP) % (1 << 32));
+        assert!(ends_only < READS * STEP / 17);
+    }
+
+    #[test]
+    fn interfaces_that_are_not_named_add_to_the_total_only() {
+        let mut window = NetByteWindow::default();
+        window.add(
+            &wrapped_counters(0, 0, 0, 0),
+            &wrapped_counters(500, 300, 70, 1),
+            "",
+            "",
+        );
+        assert_eq!(
+            window.all,
+            NetBytes {
+                bytes_in: 570,
+                bytes_out: 300
+            }
+        );
+        assert_eq!(
+            (window.eth, window.wifi),
+            (NetBytes::default(), NetBytes::default())
+        );
+        // No time, no rate.
+        assert_eq!(window.all.rates(0.0).bytes_in_per_sec, 0.0);
     }
 
     #[test]
@@ -2744,6 +3036,34 @@ mod tests {
             .iter()
             .all(|pct| (0.0..=100.0).contains(pct)));
         assert!(second.mem_used_gb > 0.0);
+    }
+
+    #[test]
+    fn cpu_ticks_are_unsigned_and_stay_inside_the_array() {
+        // user, system, idle, nice. The idle counter of the second CPU is
+        // past 2^31 (248 days at 100 ticks a second): the kernel's
+        // `integer_t` array shows it as a negative number.
+        let idle: u32 = 0x8000_0010;
+        let info = [10, 20, 70, 0, 1, 2, idle as i32, 3];
+        assert_eq!(
+            cpu_ticks_from_load_info(&info, 2),
+            vec![(30, 100), (3, 3 + u64::from(idle) + 3)]
+        );
+
+        // A step across 2^31 is an ordinary step, not a jump.
+        let before = cpu_ticks_from_load_info(&[5, 5, i32::MAX, 0], 1);
+        let after = cpu_ticks_from_load_info(&[10, 10, i32::MIN, 0], 1);
+        assert_eq!(after[0].1 - before[0].1, 11);
+        assert_eq!(
+            compute_cpu_usage(&before, &after),
+            vec![10.0 / 11.0 * 100.0]
+        );
+
+        // Never more CPUs than asked for, nor than the array holds: a short
+        // array gives the whole CPUs in it and nothing for the rest.
+        assert_eq!(cpu_ticks_from_load_info(&info, 1).len(), 1);
+        assert_eq!(cpu_ticks_from_load_info(&info[..6], 2), vec![(30, 100)]);
+        assert!(cpu_ticks_from_load_info(&[], 8).is_empty());
     }
 
     #[test]

@@ -5,6 +5,9 @@
 //! The situation is produced here with `sandbox-exec` and a profile that
 //! denies nothing but `IOReportUserClient`.
 
+// The `macpow` binary exists only with the `cli` feature; see tests/cli.rs.
+#![cfg(feature = "cli")]
+
 use std::io::BufReader;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};

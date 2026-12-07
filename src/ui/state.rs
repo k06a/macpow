@@ -3,7 +3,6 @@ use crate::process_power::is_session_boundary;
 use crate::sma::TimeSma;
 use crate::types::*;
 use crate::ui::format::{app_group_name, strip_control_chars, PowerPrefix, HISTORY_LEN};
-use crate::ui::temp_map::{selected_cpu_core_temps, temps_by_category};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -133,18 +132,34 @@ pub fn soc_core_watts(soc: &SocPower) -> f32 {
     (soc.total_w - soc.display_soc_w - soc.display_ext_w - soc.pcie_w).max(0.0)
 }
 
+/// Total USB power and whether it is measured: the `PUSB` rail, else what the
+/// USB-C port controllers report they source, else the sum of what the
+/// attached devices declare they may draw (`bMaxPower`), which is an upper
+/// bound and not a reading.
 pub fn total_usb_watts(m: &Metrics) -> (f32, bool) {
-    let descriptor_sum: f32 = m
-        .usb_devices
-        .iter()
-        .map(|d| d.power_ma.unwrap_or(0) as f32 * 5.0 / 1000.0)
-        .sum();
-    if m.usb_power_smc_w > 0.0 {
+    if m.usb_rail_measured() {
         (m.usb_power_smc_w, true)
-    } else if m.usb_power_out_w > 0.0 {
+    } else if m.usb_power_out_w > 0.0 || !m.usb_power_per_port.is_empty() {
+        // A port that sources power is listed even while it reads 0 W.
         (m.usb_power_out_w, true)
     } else {
+        let descriptor_sum: f32 = m
+            .usb_devices
+            .iter()
+            .map(|d| d.power_ma.unwrap_or(0) as f32 * 5.0 / 1000.0)
+            .sum();
         (descriptor_sum, false)
+    }
+}
+
+/// The USB power that counts against the system total: the measured value.
+/// A declared maximum is what a device may draw, not what it draws; taking it
+/// out of the measured system power would hide that much real consumption
+/// from "Rest of System".
+pub fn accounted_usb_watts(m: &Metrics) -> f32 {
+    match total_usb_watts(m) {
+        (watts, true) => watts,
+        (_, false) => 0.0,
     }
 }
 
@@ -154,7 +169,6 @@ macro_rules! sma_fields {
         impl MetricsSma {
             pub fn new(w: f64) -> Self { Self { $( $f: TimeSma::new(w), )* } }
             pub fn set_all_windows(&mut self, s: f64) { $( self.$f.set_window(s); )* }
-            pub fn clear_all(&mut self) { $( self.$f.clear(); )* }
         }
     }
 }
@@ -233,7 +247,7 @@ impl MetricsSma {
         self.ssd_b0.push(m.smc_rails.ssd_bank0_w);
         self.ssd_b1.push(m.smc_rails.ssd_bank1_w);
         self.display.push(m.display.estimated_power_w);
-        self.backlight.push(if m.backlight_power_w > 0.0 {
+        self.backlight.push(if m.backlight_measured() {
             m.backlight_power_w
         } else {
             m.display.estimated_power_w
@@ -245,7 +259,7 @@ impl MetricsSma {
         let (fans_eff, _) = m.effective_fans_w();
         self.fan_total.push(fans_eff);
         self.rail_5v.push(m.rail_5v_io_w());
-        self.wifi.push(if m.wifi_power_w > 0.0 {
+        self.wifi.push(if m.wifi_measured() {
             m.wifi_power_w
         } else {
             m.wifi.estimated_power_w
@@ -254,7 +268,7 @@ impl MetricsSma {
         let (usb_w, _) = total_usb_watts(m);
         self.usb.push(usb_w);
         self.sys.push(m.sys_power_w);
-        self.battery.push(m.battery.drain_w as f32);
+        self.battery.push(m.battery_flow_w().0);
 
         let disp_w = self.backlight.get() + self.display_soc.get() + self.display_ext.get();
         let periph_w = self.wifi.get() + self.bluetooth.get() + self.pcie.get() + self.usb.get();
@@ -468,7 +482,6 @@ pub struct SessionState {
     pub adapter_pdo_wh: BTreeMap<(u32, u32), f64>,
     adapter_pdo_keys: HashMap<(u32, u32), &'static str>,
     last_ingest_at: Option<Instant>,
-    pub temp_bounds: BTreeMap<String, (f32, f32)>,
     screen_max_cap: usize,
     max_history_len: usize,
     pub history: HashMap<&'static str, HistoryBuf>,
@@ -507,6 +520,17 @@ pub struct SessionState {
     pub proc_base_net: HashMap<i32, (u64, u64)>,
     pub proc_base_endpoints: HashMap<(i32, String), (u64, u64)>,
     pub proc_base_wakeups: HashMap<i32, u64>,
+    /// Per process: package wake-ups and page-ins at the last reset. The rows
+    /// that show them sit under rows that are counted from the reset, and
+    /// must not show more than their parent.
+    pub proc_base_pkg_wakeups: HashMap<i32, u64>,
+    pub proc_base_pageins: HashMap<i32, u64>,
+    /// Per USB device (by location id): bytes read and written at the last
+    /// reset.
+    pub usb_base_bytes: HashMap<u32, (u64, u64)>,
+    /// The parent row of every row and chart key built so far. Lets the tree
+    /// find the folded ancestors of a pinned chart, to build its row anyway.
+    parent_of: HashMap<&'static str, &'static str>,
 }
 
 impl Default for SessionState {
@@ -526,7 +550,6 @@ impl SessionState {
             adapter_pdo_wh: BTreeMap::new(),
             adapter_pdo_keys: HashMap::new(),
             last_ingest_at: None,
-            temp_bounds: BTreeMap::new(),
             screen_max_cap: screen_cap,
             max_history_len: screen_cap,
             history: HashMap::with_capacity(256),
@@ -564,7 +587,42 @@ impl SessionState {
             proc_base_net: HashMap::new(),
             proc_base_endpoints: HashMap::new(),
             proc_base_wakeups: HashMap::new(),
+            proc_base_pkg_wakeups: HashMap::new(),
+            proc_base_pageins: HashMap::new(),
+            usb_base_bytes: HashMap::new(),
+            parent_of: HashMap::new(),
         }
+    }
+
+    /// Records that the row or chart `key` sits under the row `parent`.
+    pub fn note_parent(&mut self, key: &'static str, parent: &'static str) {
+        if key != parent {
+            self.parent_of.insert(key, parent);
+        }
+    }
+
+    /// The rows above `key` that are in `folded`, nearest first: what hides
+    /// the row of `key` from the tree. Empty if the row is in view, or if
+    /// `key` has never been built.
+    pub fn folded_ancestors(
+        &self,
+        key: &'static str,
+        folded: &HashSet<&'static str>,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut cur = key;
+        // Trees are a handful of levels deep; the bound only guards against
+        // a cycle left behind by recycled keys.
+        for _ in 0..16 {
+            let Some(&parent) = self.parent_of.get(cur) else {
+                break;
+            };
+            if folded.contains(parent) && !out.contains(&parent) {
+                out.push(parent);
+            }
+            cur = parent;
+        }
+        out
     }
 
     #[cfg(test)]
@@ -668,7 +726,14 @@ impl SessionState {
         }
     }
 
-    pub fn reset(&mut self, m: &Metrics, sma: &mut MetricsSma) {
+    /// Starts the session over: totals and the timer count from `m`, the
+    /// latest sample, and the charts start empty.
+    ///
+    /// The smoothed power readings are left as they are. They are not
+    /// totals of the session, and clearing them would show every hardware
+    /// row at 0 W until the next sample arrives (up to a minute at
+    /// `--interval 60000`).
+    pub fn reset(&mut self, m: &Metrics) {
         self.started_at = Instant::now();
         self.baseline = m.cumulative.clone();
         self.tick_seq = 0;
@@ -676,9 +741,8 @@ impl SessionState {
         self.adapter_est_wh = 0.0;
         self.prev_adapter_smc_wh = Some(m.cumulative.adapter_smc_wh);
         self.adapter_pdo_wh.clear();
-        sma.clear_all();
-        self.temp_bounds.clear();
         self.history.clear();
+        self.sub_last_seq.clear();
         self.current_by_key.clear();
         self.prefix_by_key.clear();
         self.inspector_by_key.clear();
@@ -745,6 +809,17 @@ impl SessionState {
             })
             .collect();
         self.proc_base_wakeups = procs.iter().map(|p| (p.pid, p.session_wakeups)).collect();
+        self.proc_base_pkg_wakeups = procs
+            .iter()
+            .map(|p| (p.pid, p.session_pkg_wakeups))
+            .collect();
+        self.proc_base_pageins = procs.iter().map(|p| (p.pid, p.session_pageins)).collect();
+        self.usb_base_bytes = m
+            .usb_devices
+            .iter()
+            .filter(|d| d.location_id != 0)
+            .map(|d| (d.location_id, (d.bytes_read, d.bytes_written)))
+            .collect();
         self.proc_total_baseline = m.all_procs_energy_mj;
         self.proc_disk_total_baseline = m.all_procs_disk_bytes;
         self.proc_net_total_baseline = m.all_procs_net_bytes;
@@ -767,7 +842,7 @@ impl SessionState {
         if let Some(prev) = self.last_ingest_at {
             let dt_h = now.duration_since(prev).as_secs_f64() / 3600.0;
             if m.adapter.connected {
-                let delta_wh = if m.adapter_power_w > 0.0 {
+                let delta_wh = if m.adapter_measured() {
                     self.prev_adapter_smc_wh
                         .map(|prev_smc| (m.cumulative.adapter_smc_wh - prev_smc).max(0.0))
                         .unwrap_or(0.0)
@@ -785,7 +860,7 @@ impl SessionState {
         self.last_ingest_at = Some(now);
 
         let cur_adapter_w = if m.adapter.connected {
-            if m.adapter_power_w > 0.0 {
+            if m.adapter_measured() {
                 m.adapter_power_w as f64
             } else {
                 sma.adapter.get() as f64
@@ -870,7 +945,7 @@ impl SessionState {
         self.push_history("ssd_b0", m.smc_rails.ssd_bank0_w as f64);
         self.push_history("ssd_b1", m.smc_rails.ssd_bank1_w as f64);
 
-        let bl_raw = if m.backlight_power_w > 0.0 {
+        let bl_raw = if m.backlight_measured() {
             m.backlight_power_w
         } else {
             m.display.estimated_power_w
@@ -918,7 +993,7 @@ impl SessionState {
             }
         }
 
-        let wifi_raw = if m.wifi_power_w > 0.0 {
+        let wifi_raw = if m.wifi_measured() {
             m.wifi_power_w
         } else {
             m.wifi.estimated_power_w
@@ -932,7 +1007,10 @@ impl SessionState {
         self.push_history("disk_read", m.disk.read_bytes_per_sec);
         self.push_history("disk_write", m.disk.write_bytes_per_sec);
 
-        let periph_raw = wifi_raw + m.bluetooth_power_w + m.soc.pcie_w + usb_total_w + rail_5v_raw;
+        // As in the tree: only measured USB power is part of this total and
+        // of what is taken out of the system power below.
+        let periph_raw =
+            wifi_raw + m.bluetooth_power_w + m.soc.pcie_w + accounted_usb_watts(m) + rail_5v_raw;
         self.push_history("peripherals", periph_raw as f64);
         let human_io_raw = kbd_raw + aud_raw + fans_raw;
         self.push_history("human_io", human_io_raw as f64);
@@ -943,10 +1021,10 @@ impl SessionState {
         self.push_history("rest_of_sys", rest_raw as f64);
 
         self.push_history("system", m.sys_power_w as f64);
-        self.push_history("battery", m.battery.drain_w.abs());
+        self.push_history("battery", m.battery_flow_w().0.abs() as f64);
         self.push_history(
             "adapter",
-            if m.adapter_power_w > 0.0 {
+            if m.adapter_measured() {
                 m.adapter_power_w as f64
             } else {
                 sma.adapter.get() as f64
@@ -991,6 +1069,8 @@ impl SessionState {
                         self.proc_base_endpoints
                             .retain(|(ep_pid, _), _| *ep_pid != p.pid);
                         self.proc_base_wakeups.remove(&p.pid);
+                        self.proc_base_pkg_wakeups.remove(&p.pid);
+                        self.proc_base_pageins.remove(&p.pid);
                         if let Some(&slot) = self.proc_slot_by_pid.get(&p.pid) {
                             let main_k = self.proc_slots[slot as usize].main_key;
                             let io_ks = self.proc_slots[slot as usize].io_keys;
@@ -1172,6 +1252,8 @@ impl SessionState {
                 self.proc_base_endpoints
                     .retain(|(ep_pid, _), _| *ep_pid != pid);
                 self.proc_base_wakeups.remove(&pid);
+                self.proc_base_pkg_wakeups.remove(&pid);
+                self.proc_base_pageins.remove(&pid);
                 if let Some(slot) = slot_opt {
                     self.proc_slot_by_pid.remove(&pid);
                     self.free_proc_slots.push(slot);
@@ -1191,32 +1273,6 @@ impl SessionState {
         if self.tick_seq.is_multiple_of(64) {
             self.sweep_stale_dynamic_slots(pinned, collapsed);
         }
-
-        let e_count: usize = m.soc.ecpu_clusters.iter().map(|c| c.cores.len()).sum();
-        let p_count = m.soc.pcpu_cluster.cores.len();
-        let (e_temps, p_temps) = selected_cpu_core_temps(&m.temperatures, e_count, p_count);
-        let mut cat_now = temps_by_category(&m.temperatures);
-        let cpu_vals: Vec<f32> = e_temps
-            .iter()
-            .chain(p_temps.iter())
-            .map(|(v, _)| *v)
-            .collect();
-        if !cpu_vals.is_empty() {
-            cat_now.insert("CPU".to_string(), cpu_vals);
-        }
-        for (cat, vals) in &cat_now {
-            if vals.is_empty() {
-                continue;
-            }
-            let cur_min = vals.iter().copied().fold(f32::INFINITY, f32::min);
-            let cur_max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let entry = self
-                .temp_bounds
-                .entry(cat.clone())
-                .or_insert((cur_min, cur_max));
-            entry.0 = entry.0.min(cur_min);
-            entry.1 = entry.1.max(cur_max);
-        }
     }
 
     fn clear_series_key(&mut self, k: &'static str, collapsed: &mut HashSet<&'static str>) {
@@ -1228,6 +1284,7 @@ impl SessionState {
         self.labels.remove(k);
         self.inspector_by_key.remove(k);
         self.sub_last_seq.remove(k);
+        self.parent_of.remove(k);
     }
 
     fn sweep_stale_dynamic_slots(
@@ -1236,8 +1293,11 @@ impl SessionState {
         collapsed: &mut HashSet<&'static str>,
     ) {
         let cur_seq = self.tick_seq;
+        // A series that was last fed longer ago than the history is long has
+        // no sample left that a gap could be measured against.
+        let history_ticks = self.max_history_len as u64;
         self.sub_last_seq
-            .retain(|_, &mut seq| cur_seq.wrapping_sub(seq) <= 8);
+            .retain(|_, &mut seq| cur_seq.wrapping_sub(seq) <= history_ticks);
 
         let stale_subs: Vec<(i32, u32)> = self
             .sub_slot_by_id
@@ -1301,6 +1361,15 @@ impl SessionState {
         };
         self.proc_slot_by_pid.insert(pid, slot);
         slot
+    }
+
+    /// The row key process `pid` holds at the moment, if any. Unlike
+    /// [`Self::proc_key_for`] this assigns nothing: a process that has been
+    /// forgotten has no key, whoever uses its old one now.
+    pub fn proc_key_of(&self, pid: i32) -> Option<&'static str> {
+        self.proc_slot_by_pid
+            .get(&pid)
+            .map(|&slot| self.proc_slots[slot as usize].main_key)
     }
 
     pub fn proc_key_for(&mut self, pid: i32) -> &'static str {
@@ -1460,11 +1529,18 @@ impl SessionState {
         }
     }
 
+    /// Appends this tick's value of a series that is fed from outside the
+    /// per-sample loop over the hardware keys: by the tree builder for
+    /// sub-folder rows, and per network endpoint. At most one value per tick.
+    ///
+    /// Every series shares one time axis: sample `n` from the end is `n`
+    /// ticks ago. A series that was not fed for some ticks (its row sat
+    /// under a folded parent, or its endpoint carried nothing) therefore
+    /// first gets a zero for each tick it missed. Without them the samples
+    /// from before and after the gap would stand side by side, and the chart
+    /// would show them against a time scale that is wrong for both.
     pub fn record_sub_once_per_tick(&mut self, key: &'static str, val: f64) {
-        if self.sub_last_seq.get(key).copied() != Some(self.tick_seq) {
-            self.sub_last_seq.insert(key, self.tick_seq);
-            self.push_history_sparse(key, val);
-        }
+        self.record_tick(key, val, false);
     }
 
     fn record_sub_once_per_tick_sparse(
@@ -1473,10 +1549,38 @@ impl SessionState {
         val: f64,
         pinned: &[&'static str],
     ) {
-        if self.sub_last_seq.get(key).copied() != Some(self.tick_seq) {
-            self.sub_last_seq.insert(key, self.tick_seq);
-            self.push_history_sparse_inner(key, val, pinned.contains(&key));
+        self.record_tick(key, val, pinned.contains(&key));
+    }
+
+    fn record_tick(&mut self, key: &'static str, val: f64, is_pinned: bool) {
+        let now = self.tick_seq;
+        let last = self.sub_last_seq.insert(key, now);
+        if last == Some(now) {
+            return;
         }
+        let cap = self.max_history_len;
+        match last {
+            Some(last) => {
+                let missed = now.wrapping_sub(last).saturating_sub(1).min(cap as u64);
+                if missed > 0 {
+                    if let Some(buf) = self.history.get_mut(key) {
+                        let mut all_zero = false;
+                        for _ in 0..missed {
+                            all_zero = buf.push(0.0, cap);
+                        }
+                        if all_zero && !is_pinned {
+                            self.history.remove(key);
+                        }
+                    }
+                }
+            }
+            // Not fed within the length of the history (see the sweep): what
+            // is left of the series is older than anything a chart shows.
+            None => {
+                self.history.remove(key);
+            }
+        }
+        self.push_history_sparse_inner(key, val, is_pinned);
     }
 
     #[cfg(test)]
@@ -1504,25 +1608,34 @@ impl SessionState {
     /// Phase-lag-free VRM/PMIC conversion loss energy: difference between integrated
     /// SMC VRM input rails and integrated SoC package counters over the session window.
     /// Returns `0.0` when SoC rails are incomplete (`rails_unavailable` / `cpu_unavailable`).
+    /// VRM / PMIC loss energy of the session: the energy into the regulators
+    /// minus the energy of the SoC rails they feed, each integrated first.
+    /// (Integrating `max(0, in − soc)` sample by sample instead would count
+    /// the phase lag between the two sources as loss.)
+    ///
+    /// The sampler integrates both sides over the same time, namely while
+    /// the loss can be told at all (`Metrics::vrm_loss_known`), so the result
+    /// does not depend on what the flags say at this moment and never
+    /// includes the energy of rails that were not measured.
     pub fn vrm_loss_wh(&self, m: &Metrics) -> f64 {
-        if m.soc.rails_unavailable || m.soc.cpu_unavailable {
-            return 0.0;
-        }
         let c = &m.cumulative;
         let b = &self.baseline;
         let vrm_in = self.wh_diff(c.vrm_input_wh, b.vrm_input_wh);
-        let soc_all = self.wh_diff(c.cpu_wh, b.cpu_wh)
-            + self.wh_diff(c.gpu_wh, b.gpu_wh)
-            + self.wh_diff(c.ane_wh, b.ane_wh)
-            + self.wh_diff(c.dram_wh, b.dram_wh)
-            + self.wh_diff(c.gpu_sram_wh, b.gpu_sram_wh)
-            + self.wh_diff(c.isp_wh, b.isp_wh)
-            + self.wh_diff(c.media_wh, b.media_wh)
-            + self.wh_diff(c.fabric_wh, b.fabric_wh)
-            + self.wh_diff(c.display_soc_wh, b.display_soc_wh)
-            + self.wh_diff(c.display_ext_wh, b.display_ext_wh)
-            + self.wh_diff(c.pcie_wh, b.pcie_wh);
-        (vrm_in - soc_all).max(0.0)
+        let soc = self.wh_diff(c.vrm_soc_wh, b.vrm_soc_wh);
+        (vrm_in - soc).max(0.0)
+    }
+
+    /// The share of [`Self::vrm_loss_wh`] modelled for one stage: the loss
+    /// split by how much of the input energy went through that stage. The
+    /// stages therefore add up to the loss exactly. `stage_wh` picks the
+    /// stage's input energy out of the totals.
+    pub fn vrm_stage_loss_wh(&self, m: &Metrics, stage_wh: fn(&CumulativeTotals) -> f64) -> f64 {
+        let vrm_in = self.wh_diff(m.cumulative.vrm_input_wh, self.baseline.vrm_input_wh);
+        if vrm_in <= 0.0 {
+            return 0.0;
+        }
+        let stage_in = self.wh_diff(stage_wh(&m.cumulative), stage_wh(&self.baseline));
+        self.vrm_loss_wh(m) * (stage_in / vrm_in).clamp(0.0, 1.0)
     }
 
     pub fn bytes_diff(&self, cur: u64, base: u64) -> f64 {

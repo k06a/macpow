@@ -212,12 +212,19 @@ fn bench_net_and_sma(c: &mut Criterion) {
         });
     });
 
+    // One sample every 250 ms of a clock of its own, as the sampler feeds
+    // it: the 10 s window then holds 40 samples. Pushed with the real clock
+    // instead, the millions of iterations of a benchmark all fall inside the
+    // window, nothing is ever trimmed, and what gets measured is a walk over
+    // a buffer that grows for as long as the benchmark runs.
     let mut sma = TimeSma::new(10.0);
     let mut v = 1.0f32;
+    let mut at = std::time::Instant::now();
     c.bench_function("time_sma_sliding_window", |b| {
         b.iter(|| {
             v = (v * 1.013) % 50.0 + 0.5;
-            sma.push(black_box(v));
+            at += std::time::Duration::from_millis(250);
+            sma.push_at(at, black_box(v));
             black_box(sma.get());
         });
     });

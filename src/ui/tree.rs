@@ -3,7 +3,7 @@ use crate::metrics::assign_usb_port_power;
 use crate::types::*;
 use crate::ui::format::*;
 use crate::ui::state::*;
-use crate::ui::temp_map::{selected_cpu_core_temps, temps_by_category};
+use crate::ui::temp_map::{selected_cpu_core_temps, temps_by_category, CategoryTemps};
 use ratatui::style::{Color, Modifier, Style};
 use std::collections::{HashMap, HashSet};
 
@@ -241,6 +241,29 @@ impl TreeRow {
         self.has_children = has_children;
         self
     }
+
+    /// Turns a power row into one whose power has no source: `n/a` instead of
+    /// a number, no energy, no share. A row that keeps its place and its
+    /// other columns (usage, frequency, temperature) but must not show 0 W as
+    /// if that had been measured.
+    pub fn power_unavailable(mut self) -> Self {
+        self.current = "n/a".into();
+        self.total.clear();
+        self.pct.clear();
+        self.wh_for_pct = None;
+        self.current_style = DIM;
+        self.power_prefix = None;
+        self
+    }
+
+    /// [`Self::power_unavailable`] if `unavailable`, else the row as it is.
+    pub fn power_unavailable_if(self, unavailable: bool) -> Self {
+        if unavailable {
+            self.power_unavailable()
+        } else {
+            self
+        }
+    }
 }
 
 pub fn split_usage_by_tier(
@@ -284,18 +307,39 @@ pub fn tier_label(name: Option<&str>, fallback: &str) -> String {
     }
 }
 
-fn format_temp_envelope(vals: &[f32], _bounds: Option<(f32, f32)>) -> String {
+/// The range of a group of temperature readings, "62–64°C", or the one value
+/// they round to. `stale`: some of the readings are not from this sample
+/// (their sensors could not be read and their last readings stand in); the
+/// result is then marked with `~`, as a stale reading of a single core is.
+fn format_temp_envelope(vals: &[f32], stale: bool) -> String {
     if vals.is_empty() {
         return String::new();
     }
+    let mark = if stale { "~" } else { "" };
     let lo = vals.iter().copied().fold(f32::INFINITY, f32::min);
     let hi = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if (lo.round() as i32) < (hi.round() as i32) {
-        format!("{:.0}–{:.0}°C", lo, hi)
+        format!("{mark}{:.0}–{:.0}°C", lo, hi)
     } else {
         let avg = vals.iter().sum::<f32>() / vals.len() as f32;
-        format!("{:.0}°C", avg)
+        format!("{mark}{:.0}°C", avg)
     }
+}
+
+/// [`format_temp_envelope`] of the readings of `sensors`.
+fn sensors_envelope<'a>(sensors: impl IntoIterator<Item = &'a TempSensor>) -> String {
+    let mut values = Vec::new();
+    let mut stale = false;
+    for sensor in sensors {
+        values.push(sensor.value_celsius);
+        stale |= sensor.stale;
+    }
+    format_temp_envelope(&values, stale)
+}
+
+/// The reading of one sensor: "64°C", or "~64°C" when it is a stale one.
+fn sensor_temp(sensor: &TempSensor) -> String {
+    format_temp_envelope(&[sensor.value_celsius], sensor.stale)
 }
 
 fn is_generic_helper_context(ctx: &str) -> bool {
@@ -337,6 +381,9 @@ struct ProcMetrics<'a> {
     session_tx: u64,
     adj_endpoints: Vec<NetEndpoint>,
     session_wk: u64,
+    /// Package wake-ups and page-ins since the last reset, like `session_wk`.
+    session_pkg_wk: u64,
+    session_pageins: u64,
     disk_bps: f64,
     net_rx_bps: f64,
     net_tx_bps: f64,
@@ -437,6 +484,11 @@ pub fn build_visible_rows(
     let mut forced_keep_used = false;
     let is_open =
         |key: &str, collapsed: &HashSet<&'static str>| -> bool { !collapsed.contains(key) };
+    // The value a chart title shows is the one its row computed in this
+    // build. A key whose row is not built this time (filtered out, or shown
+    // in another tab) must not keep the value of an earlier build: the chart
+    // then falls back to the latest sample of the series.
+    session.current_by_key.clear();
 
     let c = &m.cumulative;
     let b = session.baseline.clone();
@@ -446,20 +498,22 @@ pub fn build_visible_rows(
     let p_count = m.soc.pcpu_cluster.cores.len();
     let (e_temps, p_temps) = selected_cpu_core_temps(&m.temperatures, e_count, p_count);
     let mut temp_groups = temps_by_category(&m.temperatures);
-    let cpu_display_temps: Vec<f32> = e_temps
-        .iter()
-        .chain(p_temps.iter())
-        .map(|(v, _)| *v)
-        .collect();
-    if !cpu_display_temps.is_empty() {
+    // The CPU row shows the per-core temperatures chosen above, not every
+    // sensor of the category.
+    let cpu_display_temps = CategoryTemps {
+        values: e_temps.iter().chain(&p_temps).map(|(v, _)| *v).collect(),
+        stale: e_temps.iter().chain(&p_temps).any(|(_, stale)| *stale),
+    };
+    if !cpu_display_temps.values.is_empty() {
         temp_groups.insert("CPU".to_string(), cpu_display_temps);
     }
-    let temps_pending = m.temperatures.is_empty();
-    let temp_bounds = session.temp_bounds.clone();
+    // No temperatures yet is "pending" only while the search for sensors is
+    // still running; a Mac without an SMC will never have any.
+    let temps_pending = m.temperatures.is_empty() && !m.smc.temps_discovered;
     let temp_info = |cat: &str| -> String {
         temp_groups
             .get(cat)
-            .map(|v| format_temp_envelope(v, temp_bounds.get(cat).copied()))
+            .map(|temps| format_temp_envelope(&temps.values, temps.stale))
             .unwrap_or_else(|| {
                 if temps_pending {
                     "pending…".into()
@@ -479,7 +533,7 @@ pub fn build_visible_rows(
 
     // ── Power Adapter & USB-PD Power Modes
     if has_adapter_session {
-        let has_pdtr = m.adapter_power_w > 0.0;
+        let has_pdtr = m.adapter_measured();
         let (adapter_w, adapter_wh) = if m.adapter.connected {
             if has_pdtr {
                 (
@@ -683,33 +737,40 @@ pub fn build_visible_rows(
         );
         let t = m.battery.time_remaining_min;
         let has_time = t > 0;
-        let effectively_charging = m.battery.external_connected && m.battery.drain_w < 0.0;
+        // The direction of the flow decides the sign, the colour and which
+        // session total is shown. Whether an adapter is attached only words
+        // the status: a battery can discharge on its adapter.
+        let (flow_w, flow_measured) = m.battery_flow_w();
+        let on_adapter = m.battery.external_connected;
+        let discharging = m.battery_discharging();
         let charged_wh = session.wh_diff(c.battery_charged_wh, b.battery_charged_wh);
         let drained_wh = session.wh_diff(c.battery_drained_wh, b.battery_drained_wh);
-        let (display_w, display_wh, charge_status, batt_style) = if m.battery.external_connected {
-            let status = if effectively_charging && has_time {
-                format!("full in {}h {:02}m", t / 60, t % 60)
-            } else if effectively_charging {
-                "charging…".into()
+        let charge_status = if !on_adapter {
+            if has_time {
+                format!("{}h {:02}m remaining", t / 60, t % 60)
             } else {
-                "on power".into()
-            };
-            (
-                batt_w.abs(),
-                charged_wh,
-                status,
-                Style::default().fg(LOW_POWER_GREEN),
-            )
+                "estimating…".into()
+            }
+        } else if flow_w > 0.0 {
+            "discharging on power".into()
+        } else if flow_w < 0.0 && has_time {
+            format!("full in {}h {:02}m", t / 60, t % 60)
+        } else if flow_w < 0.0 {
+            "charging…".into()
         } else {
+            "on power".into()
+        };
+        let (display_w, display_wh, batt_style) = if discharging {
             (
                 -batt_w.abs(),
                 -drained_wh,
-                if has_time {
-                    format!("{}h {:02}m remaining", t / 60, t % 60)
-                } else {
-                    "estimating…".into()
-                },
                 Style::default().fg(power_color(batt_w.abs())),
+            )
+        } else {
+            (
+                batt_w.abs(),
+                charged_wh,
+                Style::default().fg(LOW_POWER_GREEN),
             )
         };
         let health_str = if m.battery.health_pct > 0.0 && m.battery.health_pct < 100.0 {
@@ -741,6 +802,12 @@ pub fn build_visible_rows(
             batt_style,
         )
         .sensors("", &temp_info("Battery"));
+        if !flow_measured {
+            // The power follows the system rail while on battery (see
+            // `Metrics::battery_flow_w`); the energy stays the gauge's.
+            r.current = format!("≈{:.3} W", display_w + 0.0);
+            r.power_prefix = Some(PowerPrefix::Estimated);
+        }
         r.wh_for_pct = None;
         r.pct = fmt_pct(m.battery.percent as f32);
         rows.push(r);
@@ -774,7 +841,7 @@ pub fn build_visible_rows(
     let vrm_in_w = s.vrm_input.get();
     let vrm_loss_wh = session.vrm_loss_wh(m);
 
-    let has_pdbr = m.backlight_power_w > 0.0;
+    let has_pdbr = m.backlight_measured();
     let bl_w = if has_pdbr {
         s.backlight.get()
     } else {
@@ -806,7 +873,10 @@ pub fn build_visible_rows(
     } else {
         session.wh_diff(c.audio_wh, b.audio_wh)
     };
+    // `fans_measured` (some fan has a power reading) picks the session total
+    // the sum went into; `fans_exact` (no fan is modelled) picks the prefix.
     let (_, fans_measured) = m.effective_fans_w();
+    let fans_exact = m.fans_all_measured();
     let fans_w = s.fan_total.get();
     let fans_wh = if fans_measured {
         session.wh_diff(c.fans_smc_wh, b.fans_smc_wh)
@@ -817,13 +887,13 @@ pub fn build_visible_rows(
     let rail_5v_wh = session.wh_diff(c.rail_5v_io_wh, b.rail_5v_io_wh);
 
     let (usb_total_w, usb_is_measured) = total_usb_watts(m);
-    let usb_devs_wh: f64 = m
-        .usb_devices
+    // Every device of the session, attached or not: a device that is
+    // unplugged keeps the energy it used.
+    let usb_devs_wh: f64 = c
+        .usb_device_wh
         .iter()
-        .filter(|d| d.location_id != 0)
-        .map(|d| {
-            let cur = c.usb_device_wh.get(&d.location_id).copied().unwrap_or(0.0);
-            let base = b.usb_device_wh.get(&d.location_id).copied().unwrap_or(0.0);
+        .map(|(location_id, &cur)| {
+            let base = b.usb_device_wh.get(location_id).copied().unwrap_or(0.0);
             session.wh_diff(cur, base)
         })
         .sum();
@@ -835,13 +905,26 @@ pub fn build_visible_rows(
             session.wh_diff(cur, base)
         })
         .sum();
-    let usb_total_wh = if m.usb_power_smc_w > 0.0 {
+    // What was measured (the `PUSB` rail, else the port controllers), and
+    // what the USB row shows: that, or the declared maxima when nothing
+    // measures the ports.
+    let usb_measured_wh = if m.usb_rail_measured() {
         session.wh_diff(c.usb_smc_wh, b.usb_smc_wh)
+    } else {
+        session.wh_diff(c.usb_out_wh, b.usb_out_wh)
+    };
+    let usb_total_wh = if usb_is_measured {
+        usb_measured_wh
     } else {
         usb_devs_wh + usb_orphans_wh
     };
+    // Only measured USB power is part of the Connectivity total and is taken
+    // out of the system total. A declared maximum is what a device may draw,
+    // not what it draws: subtracting it would hide that much of "Rest of
+    // System". Its own row still shows it, marked as an upper bound.
+    let usb_accounted_w = accounted_usb_watts(m);
 
-    let has_wipm = m.wifi_power_w > 0.0;
+    let has_wipm = m.wifi_measured();
     let wifi_w = s.wifi.get();
     let wifi_wh = if has_wipm {
         session.wh_diff(c.wifi_smc_wh, b.wifi_smc_wh)
@@ -853,15 +936,17 @@ pub fn build_visible_rows(
     let pcie_w = s.pcie.get();
     let pcie_wh = session.wh_diff(c.pcie_wh, b.pcie_wh);
 
-    let conn_w = wifi_w + bt_w + pcie_w + usb_total_w + rail_5v_w;
-    let conn_wh = wifi_wh + bt_wh + pcie_wh + usb_total_wh + rail_5v_wh;
+    let conn_w = wifi_w + bt_w + pcie_w + usb_accounted_w + rail_5v_w;
+    let conn_wh = wifi_wh + bt_wh + pcie_wh + usb_measured_wh + rail_5v_wh;
     let human_io_w = kbd_w + audio_w + fans_w;
     let human_io_wh = kbd_wh + audio_wh + fans_wh;
     let human_io_exact = (kbd_measured || kbd_w == 0.0)
         && (audio_measured || audio_w == 0.0)
-        && (fans_measured || fans_w == 0.0);
-    let conn_exact =
-        (has_wipm || wifi_w == 0.0) && bt_w == 0.0 && (usb_is_measured || usb_total_w == 0.0);
+        && (fans_exact || fans_w == 0.0);
+    // The 5 V row is its rail minus fans and keyboard, so it is as exact as
+    // those two are; a parent is exact only if all it adds up is.
+    let r5_exact = (fans_exact || fans_w == 0.0) && (kbd_measured || kbd_w == 0.0);
+    let conn_exact = (has_wipm || wifi_w == 0.0) && bt_w == 0.0 && (rail_5v_w == 0.0 || r5_exact);
 
     let sys_w = s.sys.get();
     let sys_wh = session.wh_diff(c.sys_wh, b.sys_wh);
@@ -955,7 +1040,9 @@ pub fn build_visible_rows(
     if sys_wh > 0.0 || sys_w > 0.0 {
         sys_row.pct = "100%".into();
     }
-    rows.push(sys_row);
+    // Without an SMC (a virtual machine, a sandbox) nothing measures the
+    // system: `n/a`, not a total of 0 W.
+    rows.push(sys_row.power_unavailable_if(m.smc.unavailable));
 
     if is_open("system", collapsed) {
         let vrm_temps: Vec<&TempSensor> = m
@@ -967,7 +1054,11 @@ pub fn build_visible_rows(
             vrm_loss_w >= 0.02 || (!cfg.quiet && vrm_in_w > 0.0 && !vrm_temps.is_empty());
         let show_kbd = !cfg.quiet || kbd_w >= 0.01;
         let show_audio = !cfg.quiet || audio_w >= 0.01 || m.audio.playing;
-        let show_fans = !cfg.quiet || fans_w >= 0.01 || m.fans.iter().any(|f| f.actual_rpm > 0.0);
+        // An empty fan list after the SMC has been read is a Mac without fans
+        // (or without an SMC): there is no row to show, pending or otherwise.
+        let no_fans = m.fans.is_empty() && m.smc.sampled;
+        let show_fans =
+            !no_fans && (!cfg.quiet || fans_w >= 0.01 || m.fans.iter().any(|f| f.actual_rpm > 0.0));
         let show_rail_5v = m.smc_rails.rail_5v_w > 0.0 && (!cfg.quiet || rail_5v_w >= 0.01);
         let tp_temps: Vec<&TempSensor> = m
             .temperatures
@@ -1007,8 +1098,22 @@ pub fn build_visible_rows(
         };
 
         // ── SoC
-        let soc_pending = m.soc.total_w == 0.0 && m.soc.ecpu_clusters.is_empty();
-        if soc_pending {
+        // Nothing published yet. That is "pending" only while a first sample
+        // can still come: with no IOReport at all (a virtual machine, a
+        // sandbox) the sampler flags both the CPU and the rails as without a
+        // source, and the row says so instead of waiting for ever.
+        let soc_empty = m.soc.total_w == 0.0 && m.soc.ecpu_clusters.is_empty();
+        if soc_empty && m.soc.cpu_unavailable && m.soc.rails_unavailable {
+            rows.push(TreeRow::info(
+                Some("soc"),
+                Some("system"),
+                t("soc"),
+                "SoC (no power source on this system)",
+                "n/a",
+                "",
+                DIM,
+            ));
+        } else if soc_empty {
             rows.push(TreeRow::pw(
                 "soc",
                 Some("system"),
@@ -1099,11 +1204,11 @@ pub fn build_visible_rows(
                 } else {
                     cpu_usage.iter().take(total_cores).sum::<f32>() / total_cores as f32
                 };
-                let cpu_note = if m.soc.cpu_unavailable {
-                    ", power n/a"
-                } else {
-                    ""
-                };
+                // No live source for CPU power: its rows keep usage, frequency
+                // and temperature, and show `n/a` where 0 W would read as a
+                // measurement.
+                let cpu_na = m.soc.cpu_unavailable;
+                let cpu_note = if cpu_na { ", power n/a" } else { "" };
 
                 let cpu_w = s.cpu.get();
                 session.current_by_key.insert("cpu", cpu_w as f64);
@@ -1133,14 +1238,17 @@ pub fn build_visible_rows(
                         Style::default(),
                     )
                     .sensors("", &temp_info("CPU"))
-                    .with_children(total_cores > 0),
+                    .with_children(total_cores > 0)
+                    .power_unavailable_if(cpu_na),
                 );
 
                 if is_open("cpu", collapsed) {
-                    let e_vals: Vec<f32> = e_temps.iter().map(|(v, _)| *v).collect();
-                    let p_vals: Vec<f32> = p_temps.iter().map(|(v, _)| *v).collect();
-                    let e_avg_temp = format_temp_envelope(&e_vals, None);
-                    let p_avg_temp = format_temp_envelope(&p_vals, None);
+                    let cores_envelope = |cores: &[(f32, bool)]| {
+                        let vals: Vec<f32> = cores.iter().map(|(v, _)| *v).collect();
+                        format_temp_envelope(&vals, cores.iter().any(|(_, stale)| *stale))
+                    };
+                    let e_avg_temp = cores_envelope(&e_temps);
+                    let p_avg_temp = cores_envelope(&p_temps);
 
                     let ecpu_w = s.ecpu.get();
                     session.current_by_key.insert("ecpu", ecpu_w as f64);
@@ -1155,7 +1263,8 @@ pub fn build_visible_rows(
                             Style::default(),
                         )
                         .sensors(&fmt_freq(s.ecpu_freq.get()), &e_avg_temp)
-                        .with_children(e_count > 0),
+                        .with_children(e_count > 0)
+                        .power_unavailable_if(cpu_na),
                     );
 
                     if is_open("ecpu", collapsed) {
@@ -1205,7 +1314,7 @@ pub fn build_visible_rows(
                             if m.soc.cores_estimated {
                                 row.total.clear();
                             }
-                            rows.push(row);
+                            rows.push(row.power_unavailable_if(cpu_na));
                         }
                     }
 
@@ -1222,7 +1331,8 @@ pub fn build_visible_rows(
                             Style::default(),
                         )
                         .sensors(&fmt_freq(s.pcpu_freq.get()), &p_avg_temp)
-                        .with_children(p_count > 0),
+                        .with_children(p_count > 0)
+                        .power_unavailable_if(cpu_na),
                     );
 
                     if is_open("pcpu", collapsed) {
@@ -1266,7 +1376,7 @@ pub fn build_visible_rows(
                             if m.soc.cores_estimated {
                                 row.total.clear();
                             }
-                            rows.push(row);
+                            rows.push(row.power_unavailable_if(cpu_na));
                         }
                     }
                 }
@@ -1533,31 +1643,42 @@ pub fn build_visible_rows(
 
         // ── Power Regulators (VRM / PMIC conversion & SoC board rails)
         if show_vrm {
-            let vrm_vals: Vec<f32> = vrm_temps.iter().map(|t| t.value_celsius).collect();
-            let vrm_temp_str = format_temp_envelope(&vrm_vals, temp_bounds.get("VRM").copied());
-            let eff_pct = if vrm_in_w > 0.1 {
+            let vrm_temp_str = sensors_envelope(vrm_temps.iter().copied());
+            // Loss and efficiency compare the regulators' input with the SoC
+            // total. While that total lacks rails (no source for ANE, DRAM
+            // or fabric, or for the CPU) the difference is not a loss, and
+            // neither figure is shown.
+            let vrm_known = m.vrm_loss_known();
+            let eff_pct = if vrm_known && vrm_in_w > 0.1 {
                 ((m.soc.total_w / vrm_in_w).clamp(0.0, 1.0) * 100.0).round() as u32
             } else {
                 0
             };
-            let vrm_base = if eff_pct > 0 {
+            let vrm_label = if eff_pct > 0 {
                 format!("VRM / PMIC ({eff_pct}% eff)")
+            } else if vrm_known {
+                "VRM / PMIC".to_string()
             } else {
-                "VRM / PMIC".into()
+                "VRM / PMIC (loss n/a)".to_string()
             };
-            let vrm_label = vrm_base;
+            let vrm_inputs = format!(
+                "In {:.2}W (PSVR {:.2}W + 3.8V {:.2}W + PPSC {:.2}W + PPMC {:.2}W)",
+                vrm_in_w,
+                s.vrm_psvr.get(),
+                s.vrm_3v8.get(),
+                s.vrm_ppsc.get(),
+                s.vrm_ppmc.get(),
+            );
             session.inspector_by_key.insert(
                 "vrm",
-                format!(
-                    "In {:.2}W (PSVR {:.2}W + 3.8V {:.2}W + PPSC {:.2}W + PPMC {:.2}W) − SoC {:.2}W = {:.2}W loss",
-                    vrm_in_w,
-                    s.vrm_psvr.get(),
-                    s.vrm_3v8.get(),
-                    s.vrm_ppsc.get(),
-                    s.vrm_ppmc.get(),
-                    m.soc.total_w,
-                    vrm_loss_w
-                ),
+                if vrm_known {
+                    format!(
+                        "{vrm_inputs} − SoC {:.2}W = {:.2}W loss",
+                        m.soc.total_w, vrm_loss_w
+                    )
+                } else {
+                    format!("{vrm_inputs} · loss n/a: not every SoC rail is measured")
+                },
             );
 
             let psvr_w = s.vrm_psvr.get();
@@ -1577,32 +1698,19 @@ pub fn build_visible_rows(
                     BOLD,
                 )
                 .sensors("", &vrm_temp_str)
-                .with_children(has_vrm_children),
+                .with_children(has_vrm_children)
+                .power_unavailable_if(!vrm_known),
             );
 
             if has_vrm_children && is_open("vrm", collapsed) {
                 let vc = cont_of("vrm");
-                let tmvr_t = vrm_temps
-                    .iter()
-                    .find(|t| t.key == "TMVR")
-                    .or_else(|| vrm_temps.iter().find(|t| t.key == "TVMR"))
-                    .map(|t| format!("{:.0}°C", t.value_celsius))
-                    .unwrap_or_default();
-                let tpmp_t = vrm_temps
-                    .iter()
-                    .find(|t| t.key == "TPMP")
-                    .map(|t| format!("{:.0}°C", t.value_celsius))
-                    .unwrap_or_default();
-                let tpsp_t = vrm_temps
-                    .iter()
-                    .find(|t| t.key == "TPSP")
-                    .map(|t| format!("{:.0}°C", t.value_celsius))
-                    .unwrap_or_default();
-                let tvmr_t = vrm_temps
-                    .iter()
-                    .find(|t| t.key == "TVMR")
-                    .map(|t| format!("{:.0}°C", t.value_celsius))
-                    .unwrap_or_default();
+                let vrm_sensor = |key: &str| vrm_temps.iter().copied().find(|t| t.key == key);
+                let temp_of =
+                    |sensor: Option<&TempSensor>| sensor.map(sensor_temp).unwrap_or_default();
+                let tmvr_t = temp_of(vrm_sensor("TMVR").or_else(|| vrm_sensor("TVMR")));
+                let tpmp_t = temp_of(vrm_sensor("TPMP"));
+                let tpsp_t = temp_of(vrm_sensor("TPSP"));
+                let tvmr_t = temp_of(vrm_sensor("TVMR"));
 
                 let mut sub: Vec<(&'static str, String, f32, f32, f64, String)> = Vec::new();
                 if psvr_w > 0.0 {
@@ -1611,7 +1719,7 @@ pub fn build_visible_rows(
                         format!("SoC Buck VRM (PSVR · {psvr_w:.1}W in)"),
                         psvr_w,
                         psvr_w * vrm_share,
-                        session.wh_diff(c.vrm_psvr_wh, b.vrm_psvr_wh),
+                        session.vrm_stage_loss_wh(m, |c| c.vrm_psvr_wh),
                         tvmr_t,
                     ));
                 }
@@ -1621,7 +1729,7 @@ pub fn build_visible_rows(
                         format!("3.8V Feeder ({r3v8_w:.1}W in)"),
                         r3v8_w,
                         r3v8_w * vrm_share,
-                        session.wh_diff(c.vrm_3v8_wh, b.vrm_3v8_wh),
+                        session.vrm_stage_loss_wh(m, |c| c.vrm_3v8_wh),
                         tmvr_t,
                     ));
                 }
@@ -1631,7 +1739,7 @@ pub fn build_visible_rows(
                         format!("Primary PMIC (PPMC · {ppmc_w:.1}W in)"),
                         ppmc_w,
                         ppmc_w * vrm_share,
-                        session.wh_diff(c.vrm_ppmc_wh, b.vrm_ppmc_wh),
+                        session.vrm_stage_loss_wh(m, |c| c.vrm_ppmc_wh),
                         tpmp_t,
                     ));
                 }
@@ -1641,7 +1749,7 @@ pub fn build_visible_rows(
                         format!("Secondary PMIC (PPSC · {ppsc_w:.1}W in)"),
                         ppsc_w,
                         ppsc_w * vrm_share,
-                        session.wh_diff(c.vrm_ppsc_wh, b.vrm_ppsc_wh),
+                        session.vrm_stage_loss_wh(m, |c| c.vrm_ppsc_wh),
                         tpsp_t,
                     ));
                 }
@@ -1654,11 +1762,17 @@ pub fn build_visible_rows(
                     };
                     session.inspector_by_key.insert(
                         skey,
-                        format!(
-                            "SMC input rail {:.2}W · Stage conversion loss ≈{:.2}W ({:.0}% eff)",
-                            in_w, loss_w, eff_pct
-                        ),
+                        if vrm_known {
+                            format!(
+                                "SMC input rail {:.2}W · Stage conversion loss ≈{:.2}W ({:.0}% eff)",
+                                in_w, loss_w, eff_pct
+                            )
+                        } else {
+                            format!("SMC input rail {in_w:.2}W · loss n/a")
+                        },
                     );
+                    // A stage has no loss sensor: its loss is its share of
+                    // the input applied to the measured total, an estimate.
                     rows.push(
                         TreeRow::pw_est(
                             skey,
@@ -1669,7 +1783,8 @@ pub fn build_visible_rows(
                             swh,
                             Style::default(),
                         )
-                        .sensors("", &stemp),
+                        .sensors("", &stemp)
+                        .power_unavailable_if(!vrm_known),
                     );
                 }
             }
@@ -1835,21 +1950,20 @@ pub fn build_visible_rows(
         } else {
             raw_ssd_temps
         };
-        let ctrl_temps: Vec<f32> = ssd_temps
+        let ctrl_temps: Vec<&TempSensor> = ssd_temps
             .iter()
+            .copied()
             .filter(|t| t.key.starts_with("TH") || t.key.ends_with('P'))
-            .map(|t| t.value_celsius)
             .collect();
-        let nand_temps: Vec<f32> = ssd_temps
+        let nand_temps: Vec<&TempSensor> = ssd_temps
             .iter()
+            .copied()
             .filter(|t| {
                 t.key.starts_with("TN") || (!t.key.starts_with("TH") && !t.key.ends_with('P'))
             })
-            .map(|t| t.value_celsius)
             .collect();
-        let all_ssd_vals: Vec<f32> = ssd_temps.iter().map(|t| t.value_celsius).collect();
-        let ssd_temp_str = if !all_ssd_vals.is_empty() {
-            format_temp_envelope(&all_ssd_vals, None)
+        let ssd_temp_str = if !ssd_temps.is_empty() {
+            sensors_envelope(ssd_temps.iter().copied())
         } else {
             temp_info("SSD")
         };
@@ -1901,16 +2015,14 @@ pub fn build_visible_rows(
             let b0_w = s.ssd_b0.get();
             let b1_w = s.ssd_b1.get();
             if ssd_measured && (b0_w > 0.0 || b1_w > 0.0) {
-                let b0_temps: Vec<f32> = ssd_temps
-                    .iter()
-                    .filter(|t| t.key.starts_with("TH0"))
-                    .map(|t| t.value_celsius)
-                    .collect();
-                let b1_temps: Vec<f32> = ssd_temps
-                    .iter()
-                    .filter(|t| t.key.starts_with("TH1"))
-                    .map(|t| t.value_celsius)
-                    .collect();
+                let bank_temps = |prefix: &str| {
+                    sensors_envelope(
+                        ssd_temps
+                            .iter()
+                            .copied()
+                            .filter(|t| t.key.starts_with(prefix)),
+                    )
+                };
                 if b0_w > 0.0 {
                     rows.push(
                         TreeRow::pw(
@@ -1922,7 +2034,7 @@ pub fn build_visible_rows(
                             session.wh_diff(c.ssd_bank0_wh, b.ssd_bank0_wh),
                             Style::default(),
                         )
-                        .sensors("", &format_temp_envelope(&b0_temps, None)),
+                        .sensors("", &bank_temps("TH0")),
                     );
                 }
                 if b1_w > 0.0 {
@@ -1936,7 +2048,7 @@ pub fn build_visible_rows(
                             session.wh_diff(c.ssd_bank1_wh, b.ssd_bank1_wh),
                             Style::default(),
                         )
-                        .sensors("", &format_temp_envelope(&b1_temps, None)),
+                        .sensors("", &bank_temps("TH1")),
                     );
                 }
             } else if !ctrl_temps.is_empty() {
@@ -1949,7 +2061,7 @@ pub fn build_visible_rows(
                     "",
                     Style::default().fg(LOW_POWER_GREEN),
                 );
-                r.temp = format_temp_envelope(&ctrl_temps, None);
+                r.temp = sensors_envelope(ctrl_temps.iter().copied());
                 rows.push(r);
             }
             session
@@ -1967,7 +2079,7 @@ pub fn build_visible_rows(
                 &human_bytes(session.bytes_diff(c.disk_read_bytes, b.disk_read_bytes)),
                 DATA_STYLE,
             );
-            rr.temp = format_temp_envelope(&nand_temps, None);
+            rr.temp = sensors_envelope(nand_temps.iter().copied());
             rows.push(rr);
 
             let wr = TreeRow::info(
@@ -2030,16 +2142,11 @@ pub fn build_visible_rows(
                     } else {
                         format!("{clean_eth_iface}, ")
                     };
-                    let eth_label = if m.ethernet.link_speed_mbps >= 1000 {
+                    let eth_label = if m.ethernet.link_speed_mbps > 0 {
                         format!(
-                            "Ethernet ({}{} Gbps)",
+                            "Ethernet ({}{})",
                             eth_iface,
-                            m.ethernet.link_speed_mbps / 1000
-                        )
-                    } else if m.ethernet.link_speed_mbps > 0 {
-                        format!(
-                            "Ethernet ({}{} Mbps)",
-                            eth_iface, m.ethernet.link_speed_mbps
+                            fmt_link_speed(m.ethernet.link_speed_mbps)
                         )
                     } else if !clean_eth_iface.is_empty() {
                         format!("Ethernet ({clean_eth_iface})")
@@ -2425,6 +2532,27 @@ pub fn build_visible_rows(
                                 } else {
                                     TreeRow::pw_max
                                 };
+                                // Bytes since the last reset, like every
+                                // other total of the session. (The rows are
+                                // kept for a device that has moved data
+                                // before, so that they do not vanish on `r`.)
+                                let (base_read, base_written) = session
+                                    .usb_base_bytes
+                                    .get(&d.location_id)
+                                    .copied()
+                                    .unwrap_or((0, 0));
+                                // A counter below its base has started over
+                                // (the device was plugged in again): all of
+                                // it is new.
+                                let since = |now: u64, base: u64| {
+                                    if now >= base {
+                                        now - base
+                                    } else {
+                                        now
+                                    }
+                                };
+                                let session_read = since(d.bytes_read, base_read);
+                                let session_written = since(d.bytes_written, base_written);
                                 let has_io = d.bytes_read > 0 || d.bytes_written > 0;
                                 let kids = children_of.get(&d.location_id);
                                 let dev_has_children =
@@ -2471,7 +2599,7 @@ pub fn build_visible_rows(
                                             &format!("{cont}├─ "),
                                             "Read",
                                             &human_rate(rate_r),
-                                            &human_bytes(d.bytes_read as f64),
+                                            &human_bytes(session_read as f64),
                                             DATA_STYLE,
                                         );
                                         rows.push(rr);
@@ -2482,7 +2610,7 @@ pub fn build_visible_rows(
                                             &w_pfx,
                                             "Write",
                                             &human_rate(rate_w),
-                                            &human_bytes(d.bytes_written as f64),
+                                            &human_bytes(session_written as f64),
                                             DATA_STYLE,
                                         );
                                         rows.push(wr);
@@ -2544,8 +2672,6 @@ pub fn build_visible_rows(
                     } else {
                         format!("{pc}└─ ")
                     };
-                    let r5_exact =
-                        (fans_measured || fans_w == 0.0) && (kbd_measured || kbd_w == 0.0);
                     let r5_fn = if r5_exact {
                         TreeRow::pw
                     } else {
@@ -2631,7 +2757,7 @@ pub fn build_visible_rows(
                             PENDING,
                         ));
                     } else {
-                        let fans_fn = if fans_measured {
+                        let fans_fn = if fans_exact {
                             TreeRow::pw
                         } else {
                             TreeRow::pw_est
@@ -2658,15 +2784,19 @@ pub fn build_visible_rows(
                                 let fkey = fan_key(i);
                                 let fw = fan.smc_power_w.unwrap_or(fan.estimated_power_w);
                                 session.current_by_key.insert(fkey, fw as f64);
+                                // Totals are kept per fan id, which stays
+                                // the fan's own when another is missing
+                                // from a sample.
+                                let id = fan.id as usize;
                                 let fan_wh_val = if fan.smc_power_w.is_some() {
                                     session.wh_diff(
-                                        c.per_fan_smc_wh.get(i).copied().unwrap_or(0.0),
-                                        b.per_fan_smc_wh.get(i).copied().unwrap_or(0.0),
+                                        c.per_fan_smc_wh.get(id).copied().unwrap_or(0.0),
+                                        b.per_fan_smc_wh.get(id).copied().unwrap_or(0.0),
                                     )
                                 } else {
                                     session.wh_diff(
-                                        c.per_fan_wh.get(i).copied().unwrap_or(0.0),
-                                        b.per_fan_wh.get(i).copied().unwrap_or(0.0),
+                                        c.per_fan_wh.get(id).copied().unwrap_or(0.0),
+                                        b.per_fan_wh.get(id).copied().unwrap_or(0.0),
                                     )
                                 };
                                 let fan_fn = if fan.smc_power_w.is_some() {
@@ -2748,9 +2878,7 @@ pub fn build_visible_rows(
                 }
 
                 if show_trackpad {
-                    let all_vals: Vec<f32> = tp_temps.iter().map(|t| t.value_celsius).collect();
-                    let tp_temp =
-                        format_temp_envelope(&all_vals, temp_bounds.get("Trackpad").copied());
+                    let tp_temp = sensors_envelope(tp_temps.iter().copied());
                     let palm_l = tp_temps.iter().find(|t| t.key == "Ts0P");
                     let palm_r = tp_temps.iter().find(|t| t.key == "Ts1P");
                     let has_tp_children = palm_l.is_some() && palm_r.is_some();
@@ -2780,7 +2908,7 @@ pub fn build_visible_rows(
                                 "",
                                 Style::default().fg(LOW_POWER_GREEN),
                             );
-                            r.temp = format!("{:.0}°C", l_temp.value_celsius);
+                            r.temp = sensor_temp(l_temp);
                             rows.push(r);
                         }
                         if let Some(r_temp) = palm_r {
@@ -2793,7 +2921,7 @@ pub fn build_visible_rows(
                                 "",
                                 Style::default().fg(LOW_POWER_GREEN),
                             );
-                            r.temp = format!("{:.0}°C", r_temp.value_celsius);
+                            r.temp = sensor_temp(r_temp);
                             rows.push(r);
                         }
                     }
@@ -3235,6 +3363,16 @@ pub fn build_visible_rows(
                         session_tx,
                         adj_endpoints,
                         session_wk: p.session_wakeups.saturating_sub(base_wk),
+                        session_pkg_wk: p.session_pkg_wakeups.saturating_sub(
+                            session
+                                .proc_base_pkg_wakeups
+                                .get(&p.pid)
+                                .copied()
+                                .unwrap_or(0),
+                        ),
+                        session_pageins: p.session_pageins.saturating_sub(
+                            session.proc_base_pageins.get(&p.pid).copied().unwrap_or(0),
+                        ),
                         disk_bps: p.disk_read_bps + p.disk_write_bps,
                         net_rx_bps,
                         net_tx_bps,
@@ -3307,15 +3445,15 @@ pub fn build_visible_rows(
                         let any_alive = omitted_pms
                             .iter()
                             .any(|pm| pm.root_pid == kr && pm.p.alive && matches_needle(pm));
-                        for pm in omitted_pms {
-                            if pm.root_pid == kr
-                                && matches_needle(&pm)
-                                && (!any_alive || pm.p.alive)
-                            {
-                                forced_keep_used = true;
-                                filtered_procs.push(pm);
-                            }
-                        }
+                        let (kept, rest): (Vec<_>, Vec<_>) =
+                            omitted_pms.into_iter().partition(|pm| {
+                                pm.root_pid == kr
+                                    && matches_needle(pm)
+                                    && (!any_alive || pm.p.alive)
+                            });
+                        forced_keep_used |= !kept.is_empty();
+                        filtered_procs.extend(kept);
+                        omitted_pms = rest;
                     } else if let Some(pos) = omitted_pms
                         .iter()
                         .position(|pm| pm.p.pid == kr && matches_needle(pm))
@@ -3401,11 +3539,23 @@ pub fn build_visible_rows(
                     any_self: bool,
                     any_no_sleep: bool,
                     window_pid: Option<i32>,
+                    /// All processes of the app, listed below it or not.
+                    proc_count: usize,
                 }
 
                 let mut by_group: HashMap<i32, Vec<&ProcMetrics>> = HashMap::new();
                 for pm in &filtered_procs {
                     by_group.entry(pm.root_pid).or_default().push(pm);
+                }
+                // Members that are not listed (nothing to show in this tab,
+                // or hidden by quiet mode) still belong to their app. Its
+                // totals are those of all its processes that the search
+                // matches, so that they do not change with the tab or with
+                // quiet mode, and agree with the app's charts, which are fed
+                // from all of its processes.
+                let mut unlisted_by_group: HashMap<i32, Vec<&ProcMetrics>> = HashMap::new();
+                for pm in omitted_pms.iter().filter(|pm| matches_needle(pm)) {
+                    unlisted_by_group.entry(pm.root_pid).or_default().push(pm);
                 }
 
                 let mut groups: Vec<AppGroup> = by_group
@@ -3513,8 +3663,13 @@ pub fn build_visible_rows(
                             any_no_sleep: false,
                             window_pid: None,
                             members: Vec::new(),
+                            proc_count: 0,
                         };
-                        for m_it in &members {
+                        let unlisted = unlisted_by_group
+                            .get(&root_pid)
+                            .map_or(&[][..], Vec::as_slice);
+                        g.proc_count = members.len() + unlisted.len();
+                        for m_it in members.iter().chain(unlisted) {
                             let (mr, mt) = m_it.mode_pair(cfg.sw_mode);
                             g.rate += mr;
                             g.total += mt;
@@ -3627,21 +3782,12 @@ pub fn build_visible_rows(
                     let glabel = if g.root_pid > 0 {
                         format!(
                             "{}{} (pid {}, {} procs){}{}",
-                            g.name,
-                            g.ctx_summary,
-                            g.root_pid,
-                            g.members.len(),
-                            sleep_tag,
-                            dead_tag
+                            g.name, g.ctx_summary, g.root_pid, g.proc_count, sleep_tag, dead_tag
                         )
                     } else {
                         format!(
                             "{}{} ({} procs){}{}",
-                            g.name,
-                            g.ctx_summary,
-                            g.members.len(),
-                            sleep_tag,
-                            dead_tag
+                            g.name, g.ctx_summary, g.proc_count, sleep_tag, dead_tag
                         )
                     };
 
@@ -4010,9 +4156,44 @@ pub fn build_visible_rows(
         if let (Some(ck), Some(pfx)) = (r.chart_key.or(r.key), r.power_prefix) {
             session.prefix_by_key.insert(ck, pfx);
         }
+        if let Some(parent) = r.parent {
+            if let Some(key) = r.key {
+                session.note_parent(key, parent);
+            }
+            if let Some(ck) = r.chart_key {
+                session.note_parent(ck, parent);
+            }
+        }
     }
 
     (rows, forced_keep_used)
+}
+
+/// Removes the rows that sit under one of the rows `folded`: what
+/// [`build_visible_rows`] produced beyond the tree in view when it was asked
+/// to build the rows of pinned charts under folded parents.
+pub fn drop_rows_under(rows: &mut Vec<TreeRow>, folded: &[&'static str]) {
+    if folded.is_empty() {
+        return;
+    }
+    let parent_of: HashMap<&'static str, &'static str> = rows
+        .iter()
+        .filter_map(|r| Some((r.key?, r.parent?)))
+        .collect();
+    rows.retain(|r| {
+        let mut parent = r.parent;
+        // The bound guards against a cycle; trees are a few levels deep.
+        for _ in 0..16 {
+            let Some(p) = parent else {
+                return true;
+            };
+            if folded.contains(&p) {
+                return false;
+            }
+            parent = parent_of.get(p).copied();
+        }
+        true
+    });
 }
 
 #[derive(Clone, Copy, Default)]
@@ -4200,9 +4381,24 @@ impl<'a> SubNode<'a> {
     }
 }
 
-fn fnv_sub_id(tag: &str, name: &str, depth: usize) -> u32 {
+/// The id of a sub-folder within its app: a hash of what kind of folder it
+/// is (`tag`), its name, its depth and `parent`, which identifies the row it
+/// sits under (0 at the top of the app, the id of the folder above, or the
+/// pid of the process above).
+///
+/// The id selects the folder's row key, and with it its fold state, its
+/// charts and where the cursor finds it again. Without the parent, folders
+/// of the same name under different parents (a `node` folder in each of two
+/// workspaces) were one row to all of that: they folded together and pulled
+/// the cursor from one to the other.
+fn fnv_sub_id(tag: &str, name: &str, depth: usize, parent: u32) -> u32 {
     let mut h: u32 = 0x811c_9dc5 ^ (depth as u32);
-    for &b in tag.as_bytes().iter().chain(name.as_bytes()) {
+    for b in parent
+        .to_le_bytes()
+        .into_iter()
+        .chain(tag.bytes())
+        .chain(name.bytes())
+    {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
@@ -4252,11 +4448,14 @@ fn primary_scope_of(node: &SubNode<'_>) -> Option<String> {
     Some(seg.to_string())
 }
 
+/// Groups leaf processes of the same name into role folders. `parent`
+/// identifies the row the nodes sit under (see [`fnv_sub_id`]).
 fn cluster_leaf_buckets<'a>(
     nodes: Vec<SubNode<'a>>,
     sw_mode: SoftwareMode,
     proc_slice: ProcessSlice,
     depth: usize,
+    parent: u32,
 ) -> Vec<SubNode<'a>> {
     if nodes.len() < 3 || depth > 5 {
         let mut v = nodes;
@@ -4300,7 +4499,7 @@ fn cluster_leaf_buckets<'a>(
             };
         }
         out.push(SubNode::Folder {
-            sub_id: fnv_sub_id("role:", &bname, depth),
+            sub_id: fnv_sub_id("role:", &bname, depth, parent),
             title: bname,
             strip_scope: None,
             items,
@@ -4312,12 +4511,15 @@ fn cluster_leaf_buckets<'a>(
     out
 }
 
+/// Groups the nodes under one row into scope and role folders. `parent`
+/// identifies that row (see [`fnv_sub_id`]).
 fn cluster_subnodes<'a>(
     nodes: Vec<SubNode<'a>>,
     sw_mode: SoftwareMode,
     proc_slice: ProcessSlice,
     depth: usize,
     allow_scopes: bool,
+    parent: u32,
 ) -> Vec<SubNode<'a>> {
     if nodes.len() < 3 || depth > 5 {
         let mut v = nodes;
@@ -4325,7 +4527,7 @@ fn cluster_subnodes<'a>(
         return v;
     }
     if !allow_scopes {
-        return cluster_leaf_buckets(nodes, sw_mode, proc_slice, depth);
+        return cluster_leaf_buckets(nodes, sw_mode, proc_slice, depth, parent);
     }
 
     let mut scope_counts: HashMap<String, (usize, String)> = HashMap::new();
@@ -4351,13 +4553,14 @@ fn cluster_subnodes<'a>(
         remaining.push(n);
     }
 
-    let mut out = cluster_leaf_buckets(remaining, sw_mode, proc_slice, depth);
+    let mut out = cluster_leaf_buckets(remaining, sw_mode, proc_slice, depth, parent);
     for (low, raw_items) in scope_groups {
         let display = scope_counts
             .remove(&low)
             .map(|(_, d)| d)
             .unwrap_or_else(|| low.clone());
-        let items = cluster_leaf_buckets(raw_items, sw_mode, proc_slice, depth + 1);
+        let scope_id = fnv_sub_id("scope:", &low, depth, parent);
+        let items = cluster_leaf_buckets(raw_items, sw_mode, proc_slice, depth + 1, scope_id);
         let mut agg = SubAgg::default();
         let mut proc_count = 0usize;
         for it in &items {
@@ -4367,7 +4570,7 @@ fn cluster_subnodes<'a>(
             };
         }
         out.push(SubNode::Folder {
-            sub_id: fnv_sub_id("scope:", &low, depth),
+            sub_id: scope_id,
             title: display.clone(),
             strip_scope: Some(display),
             items,
@@ -4466,7 +4669,16 @@ fn build_group_hierarchy<'a>(
                     }
                 };
             }
-            cluster_subnodes(raw_kids, sw_mode, proc_slice, depth + 1, false)
+            // The folders among a process's children are told apart from
+            // those of its siblings by its pid.
+            cluster_subnodes(
+                raw_kids,
+                sw_mode,
+                proc_slice,
+                depth + 1,
+                false,
+                pm.p.pid as u32,
+            )
         } else {
             Vec::new()
         };
@@ -4483,7 +4695,7 @@ fn build_group_hierarchy<'a>(
         .into_iter()
         .map(|i| build_proc_node(i, &rest, &kids_of, sw_mode, proc_slice, self_pid, 0))
         .collect();
-    let mut top = cluster_subnodes(raw_top, sw_mode, proc_slice, 0, true);
+    let mut top = cluster_subnodes(raw_top, sw_mode, proc_slice, 0, true, 0);
     if let Some(m_pm) = main_pm {
         top.push(SubNode::Proc {
             pm: m_pm,
@@ -5377,7 +5589,7 @@ fn emit_single_process_row_ext(
         || pm.adj_dram_mj > 0.1
         || pm.adj_ssd_mj > 0.1;
     let has_mem_details =
-        !dead && (p.peak_mem_bytes > 0 || p.phys_mem_bytes > 0 || p.session_pageins > 0);
+        !dead && (p.peak_mem_bytes > 0 || p.phys_mem_bytes > 0 || pm.session_pageins > 0);
     let has_disk = pm.session_dr > 0 || pm.session_dw > 0 || pm.disk_bps > 0.0;
     let has_net =
         pm.session_rx > 0 || pm.session_tx > 0 || pm.net_bps > 0.0 || !pm.adj_endpoints.is_empty();
@@ -5608,7 +5820,7 @@ fn emit_single_process_row_ext(
                 }
             }
             SoftwareMode::Memory => {
-                let has_pageins = p.session_pageins > 0;
+                let has_pageins = pm.session_pageins > 0;
                 let pk_pfx = if has_pageins {
                     format!("{cont}├─ ")
                 } else {
@@ -5634,7 +5846,7 @@ fn emit_single_process_row_ext(
                         &format!("{cont}└─ "),
                         "VM Page-ins",
                         "",
-                        &fmt_count(p.session_pageins),
+                        &fmt_count(pm.session_pageins),
                         MEM_STYLE,
                     );
                     pgir.chart_key = Some(mkey);
@@ -5758,7 +5970,7 @@ fn emit_single_process_row_ext(
                     &format!("{cont}└─ "),
                     "Package Deep-Idle Exits",
                     &fmt_wakeups_rate(p.pkg_wakeups_per_sec),
-                    &fmt_count(p.session_pkg_wakeups),
+                    &fmt_count(pm.session_pkg_wk),
                     WAKEUP_STYLE,
                 );
                 pr.chart_key = Some(wkkey);

@@ -74,6 +74,30 @@ fn dump_integers_match_independent_sources() {
     }
 }
 
+/// A key the SMC does not have is absent, not a sensor that reads zero. The
+/// kernel reports success for such a call and the SMC answers "not found" in
+/// the result byte, with an all-zero payload that would decode as 0 W.
+#[test]
+fn a_key_the_smc_does_not_have_is_absent_not_zero() {
+    let mut smc = SmcConnection::open().expect("SMC should open on Apple Silicon");
+    for key in ["ZZZZ", "Pxyz"] {
+        assert!(!smc.has_key(key), "{key}");
+        assert_eq!(smc.read_f32_opt(key), None, "{key}");
+        assert_eq!(smc.read_power_opt(key), None, "{key}");
+        assert!(smc.read_key_raw(key).is_err(), "{key}");
+    }
+    // Asking about a missing key twice gives the same answer, and does not
+    // disturb a key that exists.
+    assert!(!smc.has_key("ZZZZ"));
+    assert!(smc.has_key("#KEY"));
+    // Every key the dump lists is one the SMC said it has.
+    let entries = smc.dump_all();
+    assert!(!entries.is_empty());
+    for entry in entries.iter().take(200) {
+        assert!(smc.has_key(&entry.key), "{} is in the dump", entry.key);
+    }
+}
+
 /// The wireless sensor is spelt `TW0P` (upper-case W) and belongs to the
 /// "Wireless" category, not to "Other".
 #[test]

@@ -61,8 +61,11 @@ fn main() -> Result<()> {
                  This Mac may not support the required IOReport channels."
             )
         })?;
-        ior.dump_channels();
-        return Ok(());
+        let mut out = io::BufWriter::new(stdout().lock());
+        return dump_result(
+            ior.write_channels(&mut out),
+            "IOReport: no channels to dump",
+        );
     }
 
     if args.dump_smc {
@@ -106,8 +109,17 @@ fn run_json(interval_ms: u64) -> Result<()> {
     // default disposition (die at once, even while blocked on a slow reader)
     // is what we want. A handler that calls `process::exit` is not
     // async-signal-safe: it aborts when it interrupts a write to stdout.
-    // Everything the sampler can read: the JSON lists every sensor.
-    let sampler = start_sampler(interval_ms, SamplerOptions::default());
+    // Everything the sampler can read that the JSON carries: it lists every
+    // sensor, but not the per-host breakdown of process traffic
+    // (`net_endpoints` is not serialised), and working that out is what sends
+    // DNS lookups. A stream of numbers into a pipe should not do that.
+    let sampler = start_sampler(
+        interval_ms,
+        SamplerOptions {
+            process_net_endpoints: false,
+            ..SamplerOptions::default()
+        },
+    );
     let mut out = stdout().lock();
     loop {
         std::thread::sleep(Duration::from_millis(interval_ms));
@@ -284,6 +296,7 @@ fn wait_for_terminal(fd: libc::c_int, timeout: Duration) -> io::Result<TerminalI
         // On macOS XNU PTYs, `ptmx_close` can wake `poll(POLLIN)` at EOF a few
         // microseconds before `POLLHUP` is visible (`POLLIN` set with 0 readable
         // bytes). Detect EOF via `FIONREAD == 0` so crossterm never spins on `read() == 0`.
+        // SAFETY: `FIONREAD` writes one `int`, and `avail` is one.
         if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) } == 0 && avail == 0 {
             return Ok(TerminalInput::Gone);
         }
@@ -441,29 +454,19 @@ impl<W: Write> Backend for FastTtyBackend<W> {
     }
 
     fn size(&self) -> io::Result<Size> {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
-            && ws.ws_col > 0
-            && ws.ws_row > 0
-        {
-            Ok(Size::new(ws.ws_col, ws.ws_row))
-        } else {
-            self.inner.size()
+        match stdout_winsize() {
+            Some(ws) => Ok(Size::new(ws.ws_col, ws.ws_row)),
+            None => self.inner.size(),
         }
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
-            && ws.ws_col > 0
-            && ws.ws_row > 0
-        {
-            Ok(WindowSize {
+        match stdout_winsize() {
+            Some(ws) => Ok(WindowSize {
                 columns_rows: Size::new(ws.ws_col, ws.ws_row),
                 pixels: Size::new(ws.ws_xpixel, ws.ws_ypixel),
-            })
-        } else {
-            self.inner.window_size()
+            }),
+            None => self.inner.window_size(),
         }
     }
 
@@ -473,7 +476,18 @@ impl<W: Write> Backend for FastTtyBackend<W> {
     }
 }
 
+/// The size of the terminal on stdout, from one `ioctl`; `None` if stdout is
+/// not a terminal or reports no rows or columns.
+fn stdout_winsize() -> Option<libc::winsize> {
+    // SAFETY: `winsize` is four `u16`; all zeros is a valid value of it.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `TIOCGWINSZ` writes one `winsize`, and `ws` is one.
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    (ok && ws.ws_col > 0 && ws.ws_row > 0).then_some(ws)
+}
+
 fn run_tui(interval_ms: u64) -> Result<()> {
+    // SAFETY: `isatty` only looks at the descriptor number it is given.
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 0 {
         anyhow::bail!("TUI requires a real terminal. Use --json for piped output.");
     }
@@ -539,7 +553,7 @@ fn run_tui(interval_ms: u64) -> Result<()> {
                         return true;
                     }
                     Event::Mouse(mouse) => app.handle_mouse(mouse),
-                    Event::Resize(_, _) => app.mark_dirty(),
+                    Event::Resize(_, _) => app.on_resize(),
                     _ => {}
                 }
                 false
@@ -571,23 +585,56 @@ fn run_dump_smc() -> Result<()> {
     let mut smc =
         macpow::smc::SmcConnection::open().map_err(|e| anyhow::anyhow!("SMC open failed: {e}"))?;
     let entries = smc.dump_all();
-    if entries.is_empty() {
-        eprintln!("SMC: no keys returned (kernel may have refused enumeration)");
-        return Ok(());
-    }
-    for e in &entries {
+    let mut out = io::BufWriter::new(stdout().lock());
+    dump_result(
+        write_smc_entries(&mut out, &entries).map_err(Into::into),
+        "SMC: no keys returned (the kernel may have refused the enumeration)",
+    )
+}
+
+/// Writes one line per SMC key and returns how many were written.
+fn write_smc_entries(
+    out: &mut impl Write,
+    entries: &[macpow::smc::RawSmcEntry],
+) -> io::Result<usize> {
+    for e in entries {
         let hex = e.bytes_hex();
         let decoded = e.decoded();
         if decoded.is_empty() {
-            println!("  {}  [{:<4}]  (bytes {})", e.key, e.data_type, hex);
+            writeln!(out, "  {}  [{:<4}]  (bytes {})", e.key, e.data_type, hex)?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "  {}  [{:<4}]  {} (bytes {})",
                 e.key, e.data_type, decoded, hex
-            );
+            )?;
         }
     }
-    Ok(())
+    out.flush()?;
+    Ok(entries.len())
+}
+
+/// How a `--dump` or `--dump-smc` run ends, given how many entries were
+/// written.
+///
+/// * A reader that closed the pipe before the end (`macpow --dump | head`)
+///   is a normal way to stop, as it is for `--json`. (`println!` panics on
+///   such a pipe, which is why the dumps are written with `writeln!`.)
+/// * A dump without a single entry is a failure, with `empty` as its
+///   message: a script collecting diagnostics must not take an empty file
+///   for a dump.
+fn dump_result(written: Result<usize>, empty: &str) -> Result<()> {
+    match written {
+        Ok(0) => Err(anyhow::anyhow!("{empty}")),
+        Ok(_) => Ok(()),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -606,6 +653,57 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn smc_entry(key: &str, data_type: &str, payload: &[u8]) -> macpow::smc::RawSmcEntry {
+        let mut bytes = [0u8; 32];
+        bytes[..payload.len()].copy_from_slice(payload);
+        macpow::smc::RawSmcEntry {
+            key: key.into(),
+            data_type: data_type.into(),
+            data_size: payload.len() as u32,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn smc_dump_writes_one_line_per_key() {
+        let entries = [
+            smc_entry("B0CT", "ui16", &[0xf1, 0x00]),
+            // A type the dump cannot decode is listed by its bytes alone.
+            smc_entry("zzzz", "ch8*", &[0x41, 0x42]),
+        ];
+        let mut out = Vec::new();
+        assert_eq!(write_smc_entries(&mut out, &entries).unwrap(), 2);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  B0CT  [ui16]  241 (bytes f1 00)\n  zzzz  [ch8*]  (bytes 41 42)\n"
+        );
+    }
+
+    #[test]
+    fn a_dump_whose_reader_has_closed_the_pipe_ends_normally() {
+        // `macpow --dump-smc | head -1`: `println!` panicked here (exit 101).
+        let entries = [smc_entry("B0CT", "ui16", &[0xf1, 0x00])];
+        let written = write_smc_entries(&mut ClosedPipe, &entries);
+        assert_eq!(
+            written.as_ref().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(dump_result(written.map_err(Into::into), "empty").is_ok());
+    }
+
+    #[test]
+    fn an_empty_dump_and_any_other_error_are_failures() {
+        // Nothing written: not a dump, whatever the exit of the writes.
+        let empty = write_smc_entries(&mut Vec::new(), &[]).map_err(Into::into);
+        let error = dump_result(empty, "SMC: no keys returned").unwrap_err();
+        assert_eq!(error.to_string(), "SMC: no keys returned");
+        // Only a closed pipe is a normal end.
+        let denied: io::Error = io::ErrorKind::PermissionDenied.into();
+        assert!(dump_result(Err(denied.into()), "empty").is_err());
+        assert!(dump_result(Err(anyhow::anyhow!("sampling failed")), "empty").is_err());
+        assert!(dump_result(Ok(1), "empty").is_ok());
     }
 
     /// A pseudo-terminal: the terminal emulator's end, then the end a program

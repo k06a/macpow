@@ -203,6 +203,61 @@ fn json_is_one_object_per_line_and_a_closed_pipe_ends_cleanly() {
     assert_eq!(status.code(), Some(0), "status: {status:?}");
 }
 
+/// `macpow --dump-smc | head -1` and `macpow --dump | head -1`: a reader that
+/// has seen enough is a normal way for a dump to end, as it is for `--json`.
+/// Both used to panic in `println!` (exit 101).
+#[test]
+fn dumps_end_cleanly_when_their_reader_closes_the_pipe() {
+    for flag in ["--dump-smc", "--dump"] {
+        let mut child = spawn(&[flag]);
+        let line = first_line_then_close(&mut child);
+        let status = wait(&mut child);
+        let stderr = stderr_of(&mut child);
+        if line.is_empty() {
+            // No SMC or no IOReport here (a virtual machine): the dump fails
+            // before it writes a line, and says so.
+            assert_eq!(status.code(), Some(1), "{flag}: {stderr}");
+            assert!(!stderr.contains("panicked"), "{flag}: {stderr}");
+            eprintln!("skipped {flag}: {}", stderr.trim());
+            continue;
+        }
+        assert!(!stderr.contains("panicked"), "{flag}: {stderr}");
+        assert_eq!(status.code(), Some(0), "{flag}: {status:?} {stderr}");
+    }
+}
+
+/// A complete dump is far more than a pipe buffer holds, and every line of
+/// it arrives.
+#[test]
+fn smc_dump_lists_every_key_once() {
+    let mut child = spawn(&["--dump-smc"]);
+    let mut text = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout is piped")
+        .read_to_string(&mut text)
+        .expect("the dump is UTF-8");
+    let status = wait(&mut child);
+    let stderr = stderr_of(&mut child);
+    if status.code() == Some(1) && text.is_empty() {
+        eprintln!("skipped: {}", stderr.trim());
+        return;
+    }
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let keys: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert!(keys.len() > 100, "{} keys", keys.len());
+    assert_eq!(keys.len(), text.lines().count(), "a line without a key");
+    assert!(keys.contains(&"#KEY"), "the key count is one of the keys");
+    let mut unique = keys.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), keys.len(), "a key is listed twice");
+}
+
 const LEAVE_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049l";
 const MOUSE_REPORTING_OFF: &[u8] = b"\x1b[?1000l";
 

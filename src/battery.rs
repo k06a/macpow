@@ -10,21 +10,13 @@ pub fn read_battery() -> BatteryInfo {
         .unwrap_or_default()
 }
 
-pub fn read_adapter() -> AdapterInfo {
-    unsafe {
-        let Some(dict) = copy_service_properties(c"AppleSmartBattery") else {
-            return AdapterInfo::default();
-        };
-        let info = adapter_from_dict(dict);
-        cf_utils::cf_release(dict as _);
-        info
-    }
-}
-
 /// Reads battery, power adapter, and per-port USB power-out from a single
 /// `AppleSmartBattery` registry snapshot instead of copying that dictionary
 /// three separate times per tick.
 pub fn read_power_delivery_snapshot() -> (BatteryInfo, AdapterInfo, Vec<UsbPortPower>) {
+    // SAFETY: each dictionary returned by `copy_service_properties` is owned
+    // by this function and released exactly once below; the readers borrow
+    // it only for the duration of their call.
     unsafe {
         let Some(battery_dict) = copy_service_properties(c"AppleSmartBattery") else {
             return Default::default();
@@ -113,8 +105,13 @@ fn battery_info(r: &BatteryReadings) -> BatteryInfo {
         0.0
     };
 
-    let power_w = voltage_mv * amperage_ma.abs() / 1_000_000.0;
-    let drain_w = if external { -power_w } else { power_w };
+    // The gauge reports the current as negative while the battery discharges,
+    // so the sign of the current is the direction; whether an adapter is
+    // attached is not. A battery can discharge on its adapter (a charger
+    // weaker than the load, or the trickle of a full battery: -62 mA at 100 %
+    // was read on an M5 Max on its charger). Adding 0.0 turns the -0.0 of a
+    // current of zero into +0.0, which is what JSON readers expect of "none".
+    let drain_w = -(voltage_mv * amperage_ma) / 1_000_000.0 + 0.0;
     let percent = if max_cap > 0 {
         (current_cap as f64 / max_cap as f64) * 100.0
     } else {
@@ -241,6 +238,11 @@ unsafe fn gauge_values(dict: Option<CFDictionaryRef>) -> GaugeValues {
     }
 }
 
+/// The power adapter as the properties of `AppleSmartBattery` describe it;
+/// the default (not connected) when none is attached.
+///
+/// # Safety
+/// `dict` must be a valid `CFDictionary` for the duration of the call.
 unsafe fn adapter_from_dict(dict: CFDictionaryRef) -> AdapterInfo {
     let external = cf_utils::cfdict_get_bool(dict, "ExternalConnected").unwrap_or(false);
     if !external {
@@ -295,18 +297,11 @@ unsafe fn adapter_from_dict(dict: CFDictionaryRef) -> AdapterInfo {
     }
 }
 
-/// Read USB power output per port from PowerOutDetails in AppleSmartBattery.
-pub fn read_usb_power_out_per_port() -> Vec<UsbPortPower> {
-    unsafe {
-        let Some(dict) = copy_service_properties(c"AppleSmartBattery") else {
-            return Vec::new();
-        };
-        let ports = usb_ports_from_dict(dict);
-        cf_utils::cf_release(dict as _);
-        ports
-    }
-}
-
+/// The USB-C ports the Mac sources power out of, in port order, with the
+/// power each one delivers, from the properties of `AppleSmartBattery`.
+///
+/// # Safety
+/// `dict` must be a valid `CFDictionary` for the duration of the call.
 unsafe fn usb_ports_from_dict(dict: CFDictionaryRef) -> Vec<UsbPortPower> {
     use core_foundation_sys::array::CFArrayRef;
 
@@ -343,7 +338,6 @@ unsafe fn usb_ports_from_dict(dict: CFDictionaryRef) -> Vec<UsbPortPower> {
     // is the reliable "a device is charging here" signal independent of the
     // PowerOutDetails prioritization. Index in this array == PortIndex above.
     let mut ports: Vec<UsbPortPower> = Vec::new();
-    let mut sourced_indices: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let pci_ref = cf_utils::cfdict_get(dict, "PortControllerInfo");
     if !pci_ref.is_null() {
         let pci = pci_ref as CFArrayRef;
@@ -359,7 +353,6 @@ unsafe fn usb_ports_from_dict(dict: CFDictionaryRef) -> Vec<UsbPortPower> {
                 continue; // not sourcing power out of this port
             }
             let idx = i as u32;
-            sourced_indices.insert(idx);
             let (power_w, location_id) = watts_by_port.get(&idx).copied().unwrap_or((0.0, 0));
             ports.push(UsbPortPower {
                 port_index: idx,
@@ -368,21 +361,26 @@ unsafe fn usb_ports_from_dict(dict: CFDictionaryRef) -> Vec<UsbPortPower> {
                 sourcing: true,
             });
         }
+    } else {
+        // No PortControllerInfo (older Macs): PowerOutDetails is all there
+        // is, so its ports are taken as sourcing. Where the controllers do
+        // report, they decide: a port they do not show as sourcing is not
+        // listed, whatever PowerOutDetails still says about it.
+        ports.extend(
+            watts_by_port
+                .into_iter()
+                .map(|(port_index, (power_w, location_id))| UsbPortPower {
+                    port_index,
+                    power_w,
+                    location_id,
+                    sourcing: true,
+                }),
+        );
     }
 
-    // Defensive fallback: if PortControllerInfo is unavailable (older Macs),
-    // fall back to whatever PowerOutDetails reported so we don't regress.
-    for (idx, (power_w, location_id)) in watts_by_port {
-        if !sourced_indices.contains(&idx) {
-            ports.push(UsbPortPower {
-                port_index: idx,
-                power_w,
-                location_id,
-                sourcing: true,
-            });
-        }
-    }
-
+    // A fixed order: the rows of the ports must not swap places from one
+    // sample to the next (the map above has no order of its own).
+    ports.sort_by_key(|port| port.port_index);
     ports
 }
 
@@ -508,6 +506,43 @@ mod tests {
         assert_eq!(r.gauge(|g| g.design_capacity_mah), None);
     }
 
+    #[test]
+    fn drain_follows_the_sign_of_the_current_not_the_adapter() {
+        let watts = 12014.0 * 1759.0 / 1_000_000.0;
+        // Discharging with the adapter attached: still a drain.
+        let on_weak_charger = BatteryReadings {
+            external_connected: Some(true),
+            ..macos_27()
+        };
+        assert_close(battery_info(&on_weak_charger).drain_w, watts);
+        // A positive current charges the battery, with or without the flag.
+        for external in [Some(true), Some(false), None] {
+            let charging = BatteryReadings {
+                amperage_ma: Some(1759.0),
+                external_connected: external,
+                ..macos_27()
+            };
+            assert_close(battery_info(&charging).drain_w, -watts);
+        }
+    }
+
+    #[test]
+    fn no_current_is_positive_zero() {
+        for external in [true, false] {
+            let idle = BatteryReadings {
+                amperage_ma: Some(0.0),
+                external_connected: Some(external),
+                ..macos_27()
+            };
+            let drain_w = battery_info(&idle).drain_w;
+            assert_eq!(drain_w, 0.0);
+            assert!(
+                drain_w.is_sign_positive(),
+                "-0.0 prints as \"-0.0\" in JSON"
+            );
+        }
+    }
+
     /// Desktop Macs can expose a phantom AppleSmartBattery whose values are
     /// all zero (see the battery row in app.rs, which recognises it by
     /// `max_capacity == 0`). Nothing else may look like a reading either.
@@ -609,6 +644,67 @@ mod tests {
             .map(|(key, value)| (CFString::new(key), value.clone()))
             .collect();
         CFDictionary::from_CFType_pairs(&pairs)
+    }
+
+    fn cf_array(items: &[CFType]) -> CFType {
+        core_foundation::array::CFArray::from_CFTypes(items).as_CFType()
+    }
+
+    /// One entry of "PowerOutDetails".
+    fn power_out(port: i64, milliwatts: i64) -> CFType {
+        cf_dict(&[
+            ("PortIndex", CFNumber::from(port).as_CFType()),
+            ("Watts", CFNumber::from(milliwatts).as_CFType()),
+            (
+                "LocationID",
+                CFNumber::from(0x0100_0000 * (port + 1)).as_CFType(),
+            ),
+        ])
+        .as_CFType()
+    }
+
+    /// One entry of "PortControllerInfo"; its place in the array is the port.
+    fn controller(sourcing: bool) -> CFType {
+        let fet = if sourcing { 0x80i64 } else { 0x00 };
+        cf_dict(&[("PortControllerFetStatus", CFNumber::from(fet).as_CFType())]).as_CFType()
+    }
+
+    fn ports_of(dict: &CFDictionary<CFString, CFType>) -> Vec<(u32, f32)> {
+        // SAFETY: the dictionary is valid and outlives the call.
+        unsafe { usb_ports_from_dict(dict.as_concrete_TypeRef()) }
+            .iter()
+            .map(|port| (port.port_index, port.power_w))
+            .collect()
+    }
+
+    #[test]
+    fn port_controllers_decide_which_ports_source_power() {
+        let dict = cf_dict(&[
+            // Port 2 is still listed here although its controller says it
+            // no longer sources power; port 0 sources without an entry.
+            (
+                "PowerOutDetails",
+                cf_array(&[power_out(2, 7500), power_out(1, 4500)]),
+            ),
+            (
+                "PortControllerInfo",
+                cf_array(&[controller(true), controller(true), controller(false)]),
+            ),
+        ]);
+        assert_eq!(ports_of(&dict), [(0, 0.0), (1, 4.5)]);
+    }
+
+    #[test]
+    fn without_port_controllers_power_out_details_is_used_in_port_order() {
+        let details = [
+            power_out(3, 2500),
+            power_out(0, 900),
+            power_out(2, 15000),
+            power_out(1, 100),
+        ];
+        let dict = cf_dict(&[("PowerOutDetails", cf_array(&details))]);
+        assert_eq!(ports_of(&dict), [(0, 0.9), (1, 0.1), (2, 15.0), (3, 2.5)]);
+        assert!(ports_of(&cf_dict(&[])).is_empty());
     }
 
     #[test]

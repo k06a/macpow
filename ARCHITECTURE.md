@@ -12,7 +12,7 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
 - **Locked Lint & Dependency Policy**: `[lints.clippy]` in `Cargo.toml` applies identically in editors, local builds, and CI (`cargo clippy --all-targets --locked -- -D warnings`). Every dependency version in `Cargo.lock` must pass a 7-day supply-chain cooldown check (`.github/scripts/lock-age.py`).
 
 ### 1.2 Strict `unsafe` Quarantine (`#![forbid(unsafe_code)]`)
-`unsafe` is permitted **strictly and exclusively** at direct OS C / Objective-C FFI boundaries where macOS kernel or framework APIs (`IOKit`, `IOReport`, `CoreFoundation`, `CoreGraphics`, `CoreWLAN`, `SkyLight`, `Carbon`, `libproc`, POSIX TTY `poll`/`ioctl`/`sigaction`) expose no safe Rust interface.
+`unsafe` is permitted **strictly and exclusively** at direct OS C / Objective-C FFI boundaries where macOS kernel or framework APIs (`IOKit`, `IOReport`, `CoreFoundation`, `CoreGraphics`, `CoreWLAN`, `SkyLight`, `Carbon`, `libproc`, POSIX TTY `poll`/`ioctl`/`signal`) expose no safe Rust interface.
 
 1. **Compiler-Enforced Pure Safe Layer (`#![forbid(unsafe_code)]`)**:
    - `src/types.rs` (all telemetry data structures and Kirchhoff helpers)
@@ -24,6 +24,7 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
 2. **Quarantined FFI Boundary Rules**:
    - Never use `unsafe` for slice indexing (`get_unchecked`), UTF-8 conversion (`from_utf8_unchecked`), pointer-to-slice casts replaceable by safe iteration, or redundant `unsafe impl Send`/`Sync` when fields are already auto-`Send`.
    - Every `unsafe` block in the FFI layer (`cf_utils`, `iokit_ffi`, `ioreport`, `smc`, `battery`, `topology`, `peripherals`, `io_counters`, `metrics`, `process_power`, `process_utils`, `main`) must wrap the smallest possible FFI surface, validate null/length/type-ID returns (`CFGetTypeID`) before dereferencing, release owned CoreFoundation/IOKit handles (`CFRelease` / `IOObjectRelease`) on all paths, and document its preconditions.
+   - The documentation is checked, not left to review: every `unsafe` block and `unsafe impl` carries a `// SAFETY:` comment saying why it is sound, and every `unsafe fn` a `# Safety` section stating what its caller must guarantee. `clippy::undocumented_unsafe_blocks` (enabled in `[lints.clippy]`) and `clippy::missing_safety_doc` (clippy's default, no longer allowed away) turn a missing one into a failure of step 3 of the release pipeline. A comment says what was verified; where a private function's signature is only assumed (`DisplayServices`, `CoreDisplay`, `SkyLight`), it says so.
 
 ---
 
@@ -45,19 +46,23 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
 │  • `src/ui/render.rs`: Sticky headers, sparklines, bar charts, Inspector   │
 │  • `src/ui/format.rs` & `temp_map.rs`: Adaptive units & die sensor mapping │
 ├────────────────────────────────────────────────────────────────────────────┤
-│  Layer 2: Asynchronous Lock-Free Snapshot Aggregator (`src/metrics.rs`)    │
+│  Layer 2: Asynchronous Snapshot Aggregator (`src/metrics.rs`)              │
 │  • Independent periodic sampler threads per hardware/OS source             │
+│  • One `Mutex<Metrics>`: a source holds it only to store a reading, and    │
+│    `Sampler::snapshot` only to clone; no source waits for another's read   │
 │  • Monotonic `CumulativeTotals` integrated at native source cadence        │
-│  • `Arc<Vec<ProcessPower>>` O(1) snapshot handoff to UI / `--json`         │
+│  • `Arc<Vec<ProcessPower>>` hands the process list over without a copy     │
 ├────────────────────────────────────────────────────────────────────────────┤
 │  Layer 1: macOS Kernel & Hardware FFI Adapters                             │
 │  • `ioreport.rs` + `clpc.rs`: `IOReport` Energy Model, CLPC, PMP DVFS      │
 │  • `smc.rs`: `AppleSMC` `PSTR`/`PDTR`/VRM/SSD/5V rails, fans, thermals     │
 │  • `battery.rs`: `AppleSmartBattery` + USB-PD PDO negotiation & port draw  │
-│  • `process_power.rs`: `proc_pid_rusage` v6, `AGXDeviceUserClient` GPU     │
-│    ns, causal `ppid`/responsibility trees, `CGWindow` & `PROCARGS2`        │
-│  • `io_counters.rs`: `IFDATA64`, `IOBlockStorageDriver`, `nettop` `-J`,    │
-│    250 ms `PROC_PIDFDSOCKETINFO` scanner, bounded PTR/hint `DnsResolver`   │
+│  • `process_power.rs`: `proc_pid_rusage` v6, GPU ns of the `IOAccelerator` │
+│    user clients, causal `ppid`/responsibility trees, `CGWindow`,           │
+│    `PROCARGS2`                                                             │
+│  • `io_counters.rs`: `getifaddrs` 32-bit interface counters (read at least │
+│    twice a second, so they cannot wrap unseen), `IOBlockStorageDriver`,    │
+│    `nettop` `-J`, `PROC_PIDFDSOCKETINFO` scanner, bounded `DnsResolver`    │
 │  • `peripherals.rs` & `topology.rs`: CoreWLAN, Bluetooth, USB, `arm-io`    │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -71,43 +76,70 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
 | Prefix | Enum Variant | Physical / Epistemic Meaning | Examples |
 |--------|--------------|------------------------------|----------|
 | *(none)* | `PowerPrefix::Exact` | Direct hardware accumulator or SMC power shunt | `SMC PSTR` (`system`), `PDTR` (`adapter`), `AppleSmartBattery` (`V × I`), `CLPC`/`IOReport` SoC rails, `VRM` (`vrm_in − soc_total`), SMC-measured `SSD`/`Display`/`Fans` |
-| `≈` | `PowerPrefix::Estimated` | Physical model or proportional software attribution | Per-core DVFS/PMP weights (`≈0.344 W`), `Rest of System` (`PSTR − accounted`), PWM/RPM³ models when SMC rail is absent, and **all `Software` power & energy rows** (`All Processes`, app groups, subfolders, single PIDs, and per-process `CPU`/`GPU`/`DRAM`/`SSD` shares) |
-| `≤` | `PowerPrefix::MaxBound` | Bus descriptor upper bound without live port telemetry | USB `bMaxPower` (`5V × mA`) when per-port SMC shunts are unavailable |
-| `n/a` | Unavailable | OS gates counter and no physical fallback rail exists | Gated rail on unsupported chip/VM |
+| `≈` | `PowerPrefix::Estimated` | Physical model or proportional software attribution | Per-core DVFS/PMP weights (`≈0.344 W`), `Rest of System` (`PSTR − accounted`), the stages of the VRM (its loss split by their share of the input), the battery's power while on battery (it follows `PSTR`; the gauge published a new reading only every 17 to 60 s when measured), PWM/RPM³ models when SMC rail is absent, and **all `Software` power & energy rows** (`All Processes`, app groups, subfolders, single PIDs, and per-process `CPU`/`GPU`/`DRAM`/`SSD` shares) |
+| `≤` | `PowerPrefix::MaxBound` | Bus descriptor upper bound without live port telemetry | USB `bMaxPower` (`5V × mA`) when neither the `PUSB` rail nor the port controllers report power. A bound is shown on its row and is **not** part of `Connectivity & Ports` or of what `Rest of System` is the remainder of |
+| `n/a` | Unavailable | No source for the value on this system | A rail the OS gates without a fallback, CPU power without a live source, the VRM loss while the SoC total lacks rails, every SoC or SMC figure in a virtual machine |
+
+A sensor that exists and reads `0 W` is a measurement: which sensors a Mac has is taken from the SMC key table (`SmcSensors`), not from whether the reading is above zero.
+
+The sign and the session totals of the battery follow the direction of its current, not whether an adapter is attached: a battery can discharge on a charger that is weaker than the load.
 
 ### Kirchhoff Energy Balance (`vrm_input_wh`)
-Because SMC (`vrm_input_w`) and `IOReport` (`soc.total_w`) sample on separate threads, integrating `max(0, vrm_input_w - soc.total_w)` sample-by-sample would introduce positive phase-lag rectification bias and over-account VRM loss energy. Instead, `metrics.rs` integrates raw `vrm_input_wh` once `soc` is live, and `SessionState::vrm_loss_wh` computes:
+Because SMC (`vrm_input_w`) and `IOReport` (`soc.total_w`) sample on separate threads, integrating `max(0, vrm_input_w - soc.total_w)` sample-by-sample would introduce positive phase-lag rectification bias and over-account VRM loss energy. Instead, `metrics.rs` integrates the VRM input (`vrm_input_wh`) and the SoC energy of the same time (`vrm_soc_wh`), both only while the loss can be told (`Metrics::vrm_loss_known`: the SoC total covers every rail), and `SessionState::vrm_loss_wh` computes:
 \[E_{\text{VRM\_loss}} = \max\!\bigl(0,\ \Delta E_{\text{VRM\_in}} - \Delta E_{\text{SoC\_all}}\bigr)\]
 ensuring `SoC + VRM + Display + Storage + Connectivity + Cooling + Rest of System` conserves total `SMC PSTR` energy (`100%`) without rectification drift.
+
+For the same reason the system total is `PSTR` as read, not `max(PSTR, soc.total_w)`. The two are read at different moments, so under a bursty load the SoC row can momentarily show more watts than the system row above it; the energies stay consistent.
 
 ---
 
 ## 4. Performance & Resource Budgets
 
-Every release must satisfy strict quantitative budgets in `--release` builds:
+A budget here is a number a test enforces. The live budgets (1 to 4, and the PTY round trip of 5) are enforced by `tests/release_profile.rs`, whose `Budgets::for_this_run` is the one place they are defined; the table at the top of that file and this section must say the same. Two of them are looser on a hosted CI runner (`CI` is set) than on a developer's Mac: a shared virtual machine adds scheduling jitter and system-library writes that are not `macpow`'s. The figures given as "measured" are from the run that set the local budgets: an M5 Max with about 440 processes, `--release`, `--interval 250`.
+
+| Budget | Local | Hosted CI | Measured |
+|--------|-------|-----------|----------|
+| Steady-state CPU, share of one core | `<= 30 %` | `<= 30 %` | `8–10 %` |
+| Physical footprint (`ri_phys_footprint`) | `<= 64 MiB` | `<= 64 MiB` | `20–24 MiB` |
+| Footprint growth under input stress | `<= 6 MiB` | `<= 6 MiB` | `0.5–1.1 MiB` |
+| TCP sockets, at every sample | `0` | `0` | `0` |
+| Descriptors of its own / gained under stress | `<= 64` / `<= 8` | `<= 64` / `<= 8` | `9` / `3` |
+| Bytes written to disk | `0` | `<= 4096` | `0` |
+| PTY round trip, p95 | `<= 25 ms` | `<= 50 ms` | `6.5–7.8 ms` |
+
+(A debug build is not what ships; the same test gives it `55 %` CPU and `80 ms`.)
 
 1. **Memory Footprint & Zero-Leak Guarantee**:
-   - **Budget**: `ri_phys_footprint <= 64 MiB` (typical `12–18 MiB`), post-warmup stress growth `<= 6 MiB`.
    - **Mechanisms**:
      - `SessionState` recycles `&'static str` series keys through bounded free-lists (`free_proc_slots`, `free_group_slots`, `free_sub_slots`, `free_endpoint_slots`) upon process exit or 64-tick sweep.
-     - `HistoryBuf::Uniform { val, len }` stores constant series (such as idle process RAM) inline in **0 heap bytes**; `HistoryBuf::Ring` is capped dynamically to `max_screen_chart_cols()` (`240..=512`) and evicted automatically when unpinned series decay to zero.
+     - `HistoryBuf::Uniform { val, len }` stores constant series (such as idle process RAM) inline in **0 heap bytes**; `HistoryBuf::Ring` holds at most as many samples as a chart can show: the wider of the terminal and of the widest screen (`max_screen_chart_cols()`, `240..=512`), `240..=1024` in all. A series that has decayed to zero is dropped unless it is pinned.
 2. **CPU Utilization**:
-   - **Budget**: Steady-state TUI monitoring (`--interval 250`) `<= 30%` of one core (`~2–6%` typical on M-series).
-   - **Mechanisms**: `Arc<Vec<ProcessPower>>` zero-copy snapshot sharing; `PROC_PIDFDSOCKETINFO` scans restricted to active/networked user PIDs while skipping idle system worker pools; cached `PROCARGS2` / `CGWindow` lookups; 500 ms sparse history recording for collapsed background rows.
+   - **Mechanisms**: `Arc<Vec<ProcessPower>>` shares the process list without copying it; `PROC_PIDFDSOCKETINFO` scans are restricted to active/networked user PIDs and skip idle system worker pools; `PROCARGS2` / `CGWindow` lookups are cached per process; a series that is zero and has no history takes no memory and no work (`push_history_sparse`).
 3. **Network & File-Descriptor Hygiene**:
-   - **Budget**: **`0` outbound TCP (`SOCK_STREAM`) sockets** (`macpow` is 100% local and never phones home); `open_fds <= 64`; bounded background reverse-DNS worker queue (`DnsResolver`, max 512 queued IPs, 4,096 LRU cache entries, skipping unresolved RFC1918 LAN IPs without local mDNS hints).
+   - `macpow` opens **no TCP (`SOCK_STREAM`) socket of its own**, has no telemetry and sends nothing to any host of its authors.
+   - **What does leave the machine**: host names for the `Net⁴` tab. The TUI asks the system resolver (`mDNSResponder`, so the queries are that daemon's traffic, not a socket of `macpow`) for
+     - a reverse (PTR) lookup of each public remote address a scanned process is connected to;
+     - a forward lookup of each host name found on a process command line: URL authorities, `--host`-style flags, `user@host`, the host argument of `ssh` / `scp` / `sftp`, and positional arguments of network tools (`curl`, `ping`, …) that do not look like file names.
+   - **What is never looked up**: loopback, multicast, link-local and private addresses (RFC 1918, `100.64.0.0/10`, `fc00::/7`), which are named from `/etc/hosts`, `~/.ssh/config` and command-line hints or shown by address; addresses in the ranges of the built-in owner table; anything at all in `--json` mode, whose output has no per-host breakdown (`SamplerOptions::process_net_endpoints` is off there).
+   - **Bounds** (`DnsResolver`): one worker thread; at most 256 lookups queued (reverse and forward together); 1,024 reverse and 512 forward answers kept, least recently used evicted first.
 4. **Disk Hygiene**:
-   - **Budget**: **`0` bytes written to disk** (`Δri_diskio_byteswritten == 0`) during TUI operation.
+   - `macpow` writes nothing to disk in TUI mode: no log, no cache, no configuration (`Δri_diskio_byteswritten`, see the table).
 5. **Interactive Responsiveness**:
-   - **Budget**: Key scroll `p95 <= 2.5 ms`, mouse-wheel + full ANSI serialization `p95 <= 4.0 ms` (`> 250 FPS`), row click `p95 <= 3.5 ms`, mode tab switch `p95 <= 8.0 ms`, live PTY round-trip `p95 <= 25 ms`.
+   - The live PTY round trip is in the table above. The in-process stages have budgets of their own, enforced by the unit test `interactive_scroll_tab_switch_and_click_latency_quality_gate` on a 550-process tree: key scroll `p95 <= 2.5 ms`, mouse-wheel + full ANSI serialization `p95 <= 4.0 ms` (`> 250 FPS`), row click `p95 <= 3.5 ms`, mode tab switch `p95 <= 8.0 ms`.
 
 ---
 
 ## 5. Mandatory Release Verification Suite
 
-Every change and every tagged release (`v*`) must pass the full verification pipeline (`./scripts/release-check.sh` locally and `.github/workflows/ci.yml` in GitHub Actions):
+Every change and every tagged release (`v*`) must pass the verification pipeline. `./scripts/release-check.sh` is its one definition and runs all of it; it needs a real Apple Silicon Mac. `.github/workflows/ci.yml` runs the same steps on a hosted runner, which is a virtual machine without IOReport, the SMC, a battery or a display, and therefore **skips**:
 
-1. **Formatting & Lints**:
+- the hardware tests: of `cargo test --locked` it runs only `--lib --bins --test cf_utils --test cli`. Everything else in `tests/` (`integration`, `smc`, `smc_denied`, `ioreport_unavailable`, `battery_registry`, `display`, `gpu_freq`, `network_link`, `process_energy`, `static_info`, `system_stats`, `tool_paths`, `usb_power_out`) runs only locally;
+- the `data_sources` benchmark, which times reads of that hardware.
+
+A change to how hardware is read is therefore verified only by running the script on a Mac.
+
+1. **Dependency Age, Formatting & Lints**:
+   - `python3 -I .github/scripts/lock-age.py Cargo.lock 7`
    - `cargo fmt --all -- --check`
    - `cargo clippy --all-targets --locked -- -D warnings`
    - `cargo check --locked --no-default-features --lib`
