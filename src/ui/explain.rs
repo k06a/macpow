@@ -17,8 +17,8 @@ use super::format::{
 };
 use super::tree::TreeRow;
 use crate::metrics::{
-    AUDIO_IDLE_W, BT_PERIPHERAL_W, MAX_DISPLAY_W, MAX_FAN_W, MAX_KEYBOARD_W, MAX_SPEAKER_W,
-    SSD_IDLE_W, SSD_MAX_ACTIVE_W,
+    AUDIO_IDLE_W, BACKLIGHT_DROOP, BACKLIGHT_VOLTAGE_V, BATTERY_DIM_FACTOR, BT_PERIPHERAL_W,
+    MAX_DISPLAY_W, MAX_FAN_W, MAX_KEYBOARD_W, MAX_SPEAKER_W, SSD_IDLE_W, SSD_MAX_ACTIVE_W,
 };
 use crate::types::{Metrics, ProcessPower};
 use std::collections::HashMap;
@@ -770,9 +770,14 @@ fn topic_entries(topic: &'static str) -> Vec<(String, String)> {
                 "SMC sensor PBwo or PDBR where this Mac has one. Measured".into(),
             ),
             model(format!(
-                "backlight current as a fraction of its maximum × the panel's calibrated \
-                 maximum current × an assumed 6 V; without those, brightness × \
-                 {MAX_DISPLAY_W} W"
+                "the panel's live luminance as a fraction of its calibrated peak × the \
+                 calibrated maximum backlight current × {BACKLIGHT_VOLTAGE_V} V, rising \
+                 to +{droop:.0} % at full current (fitted to the system power of an M4 \
+                 MacBook Pro), × {BATTERY_DIM_FACTOR} on battery with \"Slightly dim the \
+                 display\" on; without the panel \
+                 level, the driver's backlight current (often stale) or brightness × \
+                 {MAX_DISPLAY_W} W",
+                droop = BACKLIGHT_DROOP * 100.0
             )),
             (
                 "Nits".into(),
