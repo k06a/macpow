@@ -1,6 +1,6 @@
 //! Calibrate the backlight model: step the built-in panel through several
 //! brightness levels, read the whole-system power (SMC `PSTR`) and the panel's
-//! live luminance at each, and fit the backlight power curve.
+//! live luminance at each, and fit a line through zero to the backlight's power.
 //!
 //!   cargo run --release --example backlight_calibrate
 //!
@@ -196,24 +196,14 @@ fn main() {
     // there (its nits differ from run to run) and adds almost no power.
     let base = median(points.iter().filter(|p| p.1 < 0.5).map(|p| p.2).collect());
     let lit: Vec<_> = points.iter().filter(|p| p.1 >= MIN_FIT_NITS).collect();
-    // Least squares for backlight W = c1 × nits + c2 × nits², through zero.
-    let (mut s2, mut s3, mut s4, mut sy1, mut sy2) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    for p in &lit {
-        let (x, y) = (p.1, p.2 - base);
-        s2 += x * x;
-        s3 += x * x * x;
-        s4 += x * x * x * x;
-        sy1 += x * y;
-        sy2 += x * x * y;
-    }
-    let det = s2 * s4 - s3 * s3;
-    let c1 = (sy1 * s4 - sy2 * s3) / det;
-    let c2 = (s2 * sy2 - s3 * sy1) / det;
-    let fit = |n: f64| c1 * n + c2 * n * n;
+    // Least squares for backlight W = slope × nits, through zero.
+    let sxy: f64 = lit.iter().map(|p| p.1 * (p.2 - base)).sum();
+    let sxx: f64 = lit.iter().map(|p| p.1 * p.1).sum();
+    let slope = sxy / sxx;
+    let fit = |n: f64| slope * n;
     println!(
-        "\nbaseline (backlight off): {base:.3} W; fit: {:.3} mW/nit × nits + {:.3} µW/nit² × nits²",
-        c1 * 1000.0,
-        c2 * 1e6
+        "\nbaseline (backlight off): {base:.3} W; fit: {:.3} mW/nit × nits",
+        slope * 1000.0
     );
 
     println!(
@@ -286,13 +276,9 @@ fn main() {
         println!("\nno PBLR on this Mac (or not on every pass)");
     }
 
-    let linear_w = c1 * max_nits;
-    println!(
-        "\nat {max_nits} nits: {:.2} W ({linear_w:.2} W without the droop)",
-        fit(max_nits)
-    );
-    println!("BACKLIGHT_DROOP = {:.3}", c2 * max_nits / c1);
+    let full_w = fit(max_nits);
+    println!("\nat {max_nits} nits: {full_w:.2} W");
     if let Some(ma) = cal_ma {
-        println!("BACKLIGHT_VOLTAGE_V = {:.2} V", linear_w / (ma / 1000.0));
+        println!("BACKLIGHT_VOLTAGE_V = {:.2} V", full_w / (ma / 1000.0));
     }
 }
