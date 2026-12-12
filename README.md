@@ -193,7 +193,7 @@ The DNS resolver your system is configured with therefore sees those addresses a
 | **CPU & GPU frequencies** | `IOReport` (`CPU/GPU Stats`) + `pmgr`/`sgx` DVFS tables | Residency-weighted real `MHz` from device-tree operating points (`sgx` `perf-states` for GPU) |
 | **CPU & GPU utilization** | Mach `host_processor_info` + `IOAccelerator` | Per-logical-CPU tick deltas mapped via `IODeviceTree:/cpus`; GPU device/renderer/tiler % with read-collision bridging |
 | **Memory** | Mach `host_statistics64` | `(internal − purgeable + wired + compressor) × page_size` — matches Activity Monitor's *Memory Used* |
-| **System, Adapter, Backlight, Wi-Fi rails** | `AppleSMC` (`PSTR`, `PDTR`, `PBwo`/`PDBR`, `wiPm`, `PUSB`) | Direct SMC power-rail readings (`flt`, `ioft`, `sp78`) |
+| **System, Adapter, Backlight, Wi-Fi rails** | `AppleSMC` (`PSTR`, `PDTR`, `PBwo`/`PDBR`/`PBLR`, `wiPm`, `PUSB`) | Direct SMC power-rail readings (`flt`, `ioft`, `sp78`) |
 | **Temperatures & Fans** | `AppleSMC` (`Te*`/`Tp*`/`Tg*`/`Ts*`/`Tm*`/`Ta*`/`TB*`/`TW*`, `F*Ac`) | Asynchronous key discovery; base-62 bank/triplet per-core mapping across single-die and Ultra chips; cubic fan model `(RPM / RPM_max)³ × 1 W` |
 | **Battery & USB-C PD out** | `IORegistry` (`AppleSmartBattery` / `AppleSmartBatteryPack`) | `V × I` drain/charge; per-port `PowerOutDetails` fused with `PortControllerInfo` FET sourcing state |
 | **Display luminance & HDR** | `DisplayServices`, `CoreDisplay`, `disp0` `IOMFB`, `IOReport` | `nits` = slider × active Reference Mode peak; `panel_nits` = live `IOMFBBrightnessLevel` (16.16 fixed-point); HDR boost via `DPB factor` |

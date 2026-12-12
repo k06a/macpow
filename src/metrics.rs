@@ -521,6 +521,22 @@ fn read_display_max_nits() -> f32 {
     }
 }
 
+/// SMC keys of the display backlight's power, the first one a Mac has wins:
+/// `PBwo` on MacBook Neo, `PDBR` on earlier XDR MacBook Pros and M5 Pro/Max,
+/// `PBLR` on an M4 MacBook Pro (Mac16,1), which has neither of the others.
+///
+/// `PBLR` was checked on that Mac at 720 nits with the screen full white and
+/// full black: `PSTR` 10.99 / 2.56 W, `PBLR` 8.30 / 0.33 W. It follows 95 % of
+/// the change of the whole system's power, the local dimming of the mini-LED
+/// backlight included, which the brightness model cannot see (7.5 W for
+/// both), with a spread of 0.002 W against 0.1 W for `PSTR`. Stepping the
+/// brightness from 0 to 720 nits (`examples/backlight_calibrate.rs`) gave
+/// `PBLR` = 0.195 W + 0.947 × the rise of `PSTR` (R² 0.999); it reads 0.28 W
+/// with the backlight off. HDR video against SDR video at full brightness
+/// raised `PSTR` by 5.68 W and `PBLR` by 5.71 W (medians of 30 s), up to
+/// 12.7 W, where the model would read 20 W for the 1600 nits reported.
+pub const BACKLIGHT_KEYS: [&str; 3] = ["PBwo", "PDBR", "PBLR"];
+
 /// Effective backlight voltage at low current: what the system draws per
 /// ampere of backlight current, so that `current-for-max-backlight` × this is
 /// the power at the calibrated peak before [`BACKLIGHT_DROOP`]. macOS does not
@@ -2262,7 +2278,7 @@ impl Sampler {
                         temps_discovered: !options.temperatures || smc.temps_discovered(),
                         unavailable: false,
                         system: smc.has_key("PSTR"),
-                        backlight: smc.has_key("PBwo") || smc.has_key("PDBR"),
+                        backlight: BACKLIGHT_KEYS.iter().any(|k| smc.has_key(k)),
                         adapter: smc.has_key("PDTR"),
                         wifi: smc.has_key("wiPm"),
                         usb: smc.has_key("PUSB"),
@@ -2270,9 +2286,7 @@ impl Sampler {
                     };
                     // `None`: no such key, or this one read failed.
                     let pstr = smc.read_power_opt("PSTR");
-                    let backlight = smc
-                        .read_power_opt("PBwo")
-                        .or_else(|| smc.read_power_opt("PDBR"));
+                    let backlight = BACKLIGHT_KEYS.iter().find_map(|k| smc.read_power_opt(k));
                     let adapter = smc.read_power_opt("PDTR");
                     let wifi = smc.read_power_opt("wiPm");
                     let usb = smc.read_power_opt("PUSB");

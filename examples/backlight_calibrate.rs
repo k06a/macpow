@@ -1,11 +1,20 @@
 //! Calibrate the backlight model: step the built-in panel through several
 //! brightness levels, read the whole-system power (SMC `PSTR`) and the panel's
-//! live luminance at each, and fit `PSTR = idle + slope × nits`.
+//! live luminance at each, and fit the backlight power curve.
 //!
 //!   cargo run --release --example backlight_calibrate
 //!
 //! Turn off auto-brightness, quit busy apps and leave the Mac alone while it
 //! runs (about two minutes). The brightness is restored at the end.
+//!
+//! Next to `PSTR` it logs `PBLR`, where the Mac has that key: on an M4
+//! MacBook Pro it may be a direct reading of the backlight power, and the
+//! last table compares it with the rise of `PSTR`.
+//!
+//!   cargo run --release --example backlight_calibrate -- --hold 30
+//!
+//! leaves the brightness alone and only logs `PSTR`, `PBLR` and the panel
+//! level for 30 s: for a reading while HDR content plays.
 
 use std::process::Command;
 use std::thread::sleep;
@@ -69,7 +78,65 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
+/// Median and median absolute deviation of `v`; `None` for no samples.
+fn median_spread(v: &[f64]) -> Option<(f64, f64)> {
+    if v.is_empty() {
+        return None;
+    }
+    let m = median(v.to_vec());
+    Some((m, median(v.iter().map(|x| (x - m).abs()).collect())))
+}
+
+/// `PSTR`, `PBLR` and panel nits, sampled every 200 ms for `window`.
+fn sample(smc: &mut SmcConnection, window: Duration) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let (mut p, mut b, mut n) = (Vec::new(), Vec::new(), Vec::new());
+    let t0 = Instant::now();
+    while t0.elapsed() < window {
+        if let Some(w) = smc.read_f32_opt("PSTR") {
+            p.push(w as f64);
+        }
+        if let Some(w) = smc.read_f32_opt("PBLR") {
+            b.push(w as f64);
+        }
+        if let Some(x) = read_panel_nits() {
+            n.push(x as f64);
+        }
+        sleep(Duration::from_millis(200));
+    }
+    (p, b, n)
+}
+
+/// `--hold SECS`: log without touching the brightness.
+fn hold(secs: u64) {
+    let mut smc = SmcConnection::open().expect("SMC open");
+    let br = read_display_brightness().unwrap_or(f32::NAN);
+    println!("holding for {secs} s at brightness {br:.3}, brightness untouched");
+    let (p, b, n) = sample(&mut smc, Duration::from_secs(secs));
+    let show = |name: &str, v: &[f64], unit: &str| match median_spread(v) {
+        Some((m, sp)) => println!(
+            "{name:>5}: median {m:.3} {unit}, spread {sp:.3}, min {:.3}, max {:.3} ({} samples)",
+            v.iter().cloned().fold(f64::INFINITY, f64::min),
+            v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            v.len()
+        ),
+        None => println!("{name:>5}: no readings"),
+    };
+    show("PSTR", &p, "W");
+    show("PBLR", &b, "W");
+    show("nits", &n, "nits");
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--hold") {
+        let secs = args
+            .get(i + 1)
+            .and_then(|s| s.parse().ok())
+            .expect("--hold SECS");
+        hold(secs);
+        return;
+    }
+
     let out = Command::new("ioreg")
         .args(["-r", "-c", "AppleARMBacklight", "-w0"])
         .output()
@@ -101,29 +168,26 @@ fn main() {
 
     let settle = Duration::from_secs(3);
     let window = Duration::from_secs(6);
-    let mut points: Vec<(f32, f64, f64)> = Vec::new(); // (level, nits, pstr)
+    // (level, nits, PSTR, PBLR)
+    let mut points: Vec<(f32, f64, f64, Option<f64>)> = Vec::new();
     println!(
-        "{:>6} {:>9} {:>9} {:>7}",
-        "level", "nits", "PSTR W", "spread"
+        "{:>6} {:>9} {:>9} {:>7} {:>9} {:>7}",
+        "level", "nits", "PSTR W", "spread", "PBLR W", "spread"
     );
     for &level in &order {
         set_brightness(set, level);
         sleep(settle);
-        let (mut p, mut n) = (Vec::new(), Vec::new());
-        let t0 = Instant::now();
-        while t0.elapsed() < window {
-            if let Some(w) = smc.read_f32_opt("PSTR") {
-                p.push(w as f64);
+        let (p, b, n) = sample(&mut smc, window);
+        let (pm, spread) = median_spread(&p).expect("no PSTR readings");
+        let nm = median(n);
+        let pblr = median_spread(&b);
+        match pblr {
+            Some((bm, bs)) => {
+                println!("{level:>6.2} {nm:>9.1} {pm:>9.3} {spread:>7.3} {bm:>9.3} {bs:>7.3}")
             }
-            if let Some(x) = read_panel_nits() {
-                n.push(x as f64);
-            }
-            sleep(Duration::from_millis(200));
+            None => println!("{level:>6.2} {nm:>9.1} {pm:>9.3} {spread:>7.3} {:>9}", "-"),
         }
-        let (pm, nm) = (median(p.clone()), median(n));
-        let spread = median(p.iter().map(|x| (x - pm).abs()).collect());
-        println!("{level:>6.2} {nm:>9.1} {pm:>9.3} {spread:>7.3}");
-        points.push((level, nm, pm));
+        points.push((level, nm, pm, pblr.map(|(m, _)| m)));
     }
     set_brightness(set, original);
 
@@ -169,6 +233,57 @@ fn main() {
                 0.0
             }
         );
+    }
+
+    // PBLR next to the rise of PSTR: a backlight sensor reads the same
+    // change (and close to 0 W at 0 nits).
+    if points.iter().all(|p| p.3.is_some()) {
+        let pblr_base = median(
+            points
+                .iter()
+                .filter(|p| p.1 < 0.5)
+                .filter_map(|p| p.3)
+                .collect(),
+        );
+        println!(
+            "\nPBLR at 0 nits: {pblr_base:.3} W\n{:>6} {:>9} {:>10} {:>9} {:>10} {:>7}",
+            "level", "nits", "PSTR rise", "PBLR", "PBLR rise", "ratio"
+        );
+        for &lvl in &levels {
+            let pts: Vec<_> = points.iter().filter(|p| p.0 == lvl).collect();
+            let k = pts.len() as f64;
+            let nits = pts.iter().map(|p| p.1).sum::<f64>() / k;
+            let rise = pts.iter().map(|p| p.2 - base).sum::<f64>() / k;
+            let pblr = pts.iter().filter_map(|p| p.3).sum::<f64>() / k;
+            let ratio = if rise > 0.2 {
+                format!("{:.3}", (pblr - pblr_base) / rise)
+            } else {
+                "-".into()
+            };
+            println!(
+                "{lvl:>6.2} {nits:>9.1} {rise:>10.3} {pblr:>9.3} {:>10.3} {ratio:>7}",
+                pblr - pblr_base
+            );
+        }
+        // Least squares PBLR = a + b × (PSTR − base) over every pass.
+        let xs: Vec<f64> = points.iter().map(|p| p.2 - base).collect();
+        let ys: Vec<f64> = points.iter().filter_map(|p| p.3).collect();
+        let k = xs.len() as f64;
+        let (mx, my) = (xs.iter().sum::<f64>() / k, ys.iter().sum::<f64>() / k);
+        let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+        for (x, y) in xs.iter().zip(&ys) {
+            sxy += (x - mx) * (y - my);
+            sxx += (x - mx) * (x - mx);
+            syy += (y - my) * (y - my);
+        }
+        let b = sxy / sxx;
+        println!(
+            "PBLR = {:.3} W + {b:.3} × PSTR rise   (R² = {:.3})",
+            my - b * mx,
+            sxy * sxy / (sxx * syy)
+        );
+    } else {
+        println!("\nno PBLR on this Mac (or not on every pass)");
     }
 
     let linear_w = c1 * max_nits;

@@ -767,7 +767,7 @@ fn topic_entries(topic: &'static str) -> Vec<(String, String)> {
         "display" => vec![
             (
                 "Backlight".into(),
-                "SMC sensor PBwo or PDBR where this Mac has one. Measured".into(),
+                "SMC sensor PBwo, PDBR or PBLR where this Mac has one. Measured".into(),
             ),
             model(format!(
                 "the panel's live luminance as a fraction of its calibrated peak × the \
