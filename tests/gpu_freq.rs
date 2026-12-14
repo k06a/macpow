@@ -3,6 +3,8 @@
 //!
 //! On an M5 Max the pmgr `voltage-states*` guess used to pick a 26-entry
 //! table that isn't the GPU's, so an idle GPU read 732 MHz instead of 338.
+//! On an M4 the same happened (27 entries) because the node's table, which
+//! does not rise, was refused.
 
 use macpow::ioreport::IOReportSampler;
 use std::process::Command;
@@ -29,23 +31,25 @@ fn gpu_table_matches_device_tree_sgx_node() {
         .output()
         .expect("ioreg should run");
     let ioreg = String::from_utf8_lossy(&out.stdout);
-    let (Some(states), Some(count)) = (
+    let (Some(states), Some(state_count), Some(count)) = (
         sgx_property(&ioreg, "perf-states"),
+        sgx_property(&ioreg, "perf-state-count"),
         sgx_property(&ioreg, "gpu-num-perf-states"),
     ) else {
         eprintln!("no sgx perf-states on this machine: nothing to compare with");
         return;
     };
 
-    // Every voltage bin repeats the same frequencies; the 0 Hz entry is "off".
-    let mut expected: Vec<u32> = states
+    // Every voltage bin repeats the same frequencies, so the first one is
+    // read, in its own order: IOReport counts the P-states in that order,
+    // which on an M4 is not a rising one. The 0 Hz entry is "off".
+    let first_bin = &states[..(le_u32(&state_count) as usize * 8).min(states.len())];
+    let expected: Vec<u32> = first_bin
         .chunks(8)
         .filter(|pair| pair.len() == 8)
         .map(|pair| le_u32(pair) / 1_000_000)
         .filter(|&mhz| mhz > 0)
         .collect();
-    expected.sort_unstable();
-    expected.dedup();
     if expected.len() != le_u32(&count) as usize {
         // A fact about this Mac's device tree, not about macpow, which doesn't
         // trust such a node either and keeps to its guess among the pmgr tables.
@@ -65,7 +69,8 @@ fn gpu_table_matches_device_tree_sgx_node() {
     let mhz = sampler.parse_power(&s1, &s2).unwrap().gpu_freq_mhz;
     // 0 = the GPU was powered off for the whole interval.
     if mhz > 0 {
-        let (min, max) = (expected[0], expected[expected.len() - 1]);
+        let min = *expected.iter().min().unwrap();
+        let max = *expected.iter().max().unwrap();
         assert!(
             (min..=max).contains(&mhz),
             "gpu_freq_mhz {mhz} outside the GPU's range {min}..={max}"

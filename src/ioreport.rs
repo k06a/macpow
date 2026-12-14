@@ -438,6 +438,11 @@ fn dt_u32(bytes: &[u8]) -> Option<u32> {
 /// differ in voltage only, so the first table is read. Its 0 Hz entry is the
 /// powered-off state, which IOReport lists as `OFF` rather than as a P-state.
 ///
+/// The frequencies are kept in the table's order, which is the order of the
+/// P-states IOReport counts residency in. That order need not be rising: an
+/// M4 (Mac16,1) lists two states per voltage, the second sometimes faster
+/// than the next state's first (952, 1056, 1053, 1170, 1152, … MHz).
+///
 /// `None` when the blob isn't a whole number of such tables, doesn't hold the
 /// `active_states` (`gpu-num-perf-states`) the node announces, or doesn't read
 /// as a GPU's frequencies: better to fall back to guessing among the pmgr
@@ -462,12 +467,24 @@ fn gpu_freqs_from_sgx(
     let as_announced = active_states.unwrap_or(hz.len()) == hz.len();
     // A node needn't announce its states, and the length alone proves little:
     // a blob in another layout can have it too. So the numbers must read as
-    // GPU states as well, rising from a whole MHz to a top inside the range
-    // the pmgr guess accepts.
+    // GPU states as well: each a whole MHz at least, no state twice, and a
+    // top inside the range the pmgr guess accepts. Without the announced
+    // count they must also rise, the shape most GPUs have; with it, the count
+    // already vouches for the layout, and the M4's order is accepted.
     let mhz = to_mhz(&hz);
-    let rising = mhz.first().is_some_and(|&low| low > 0) && mhz.windows(2).all(|w| w[0] < w[1]);
-    let top_plausible = mhz.last().is_some_and(|top| (300..=5000).contains(top));
-    (as_announced && rising && top_plausible).then_some(mhz)
+    let whole = !mhz.is_empty() && mhz.iter().all(|&f| f > 0);
+    let rising = mhz.windows(2).all(|w| w[0] < w[1]);
+    let distinct = {
+        let mut sorted = mhz.clone();
+        sorted.sort_unstable();
+        sorted.windows(2).all(|w| w[0] < w[1])
+    };
+    let ordered = rising || (active_states.is_some() && distinct);
+    let top_plausible = mhz
+        .iter()
+        .max()
+        .is_some_and(|top| (300..=5000).contains(top));
+    (as_announced && whole && ordered && top_plausible).then_some(mhz)
 }
 
 /// Pick the E-CPU, P-CPU and GPU tables out of every pmgr `voltage-states*`
@@ -2778,6 +2795,43 @@ mod tests {
         assert_eq!(gpu_freqs_from_sgx(&[0; 14 * 8], 14, None), None);
     }
 
+    /// GPU frequencies of an M4 (Mac16,1) in the `sgx` node's order: not
+    /// rising, as that GPU lists two states per voltage.
+    const M4_GPU_MHZ: [u32; 15] = [
+        338, 618, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338, 1326, 1470, 1578,
+    ];
+
+    /// The `perf-states` property of the `sgx` node as read on an M4 MacBook
+    /// Pro (Mac16,1): 1 voltage bin × 16 states × (Hz, mV). On that node
+    /// `perf-state-count` is 16 and `gpu-num-perf-states` is 15.
+    fn m4_perf_states() -> Vec<u8> {
+        let hex = concat!(
+            "000000007d000000807825145d02000080eed5248502000000ff712f",
+            "9e02000000285037cb020000005ebe38fd0200000048f13efd020000",
+            "4081c33e3903000080c8bc45390300000020aa446103000080bb2c4c",
+            "610300000095c3477f0300008042c04f7f0300008027094fca030000",
+            "806b9e57ca030000805e0e5e06040000",
+        );
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reads_m4_gpu_frequencies_in_the_nodes_order() {
+        let blob = m4_perf_states();
+        assert_eq!(blob.len(), 16 * 8);
+        assert_eq!(
+            gpu_freqs_from_sgx(&blob, 16, Some(15)).as_deref(),
+            Some(&M4_GPU_MHZ[..])
+        );
+        // Without the announced count, an order that doesn't rise is not
+        // trusted, nor is a count that doesn't match.
+        assert_eq!(gpu_freqs_from_sgx(&blob, 16, None), None);
+        assert_eq!(gpu_freqs_from_sgx(&blob, 16, Some(14)), None);
+    }
+
     /// What [`gpu_freqs_from_sgx`] makes of four states given as raw words, on
     /// a node that announces no count of its own.
     fn four_states(words: &[u32]) -> Option<Vec<u32>> {
@@ -2798,6 +2852,14 @@ mod tests {
         assert_eq!(four_states(&unordered), None);
         let repeated = [0, 125, 338 * M, 595, 338 * M, 635, 636 * M, 660];
         assert_eq!(four_states(&repeated), None);
+        // With the count announced, an order that doesn't rise is the
+        // node's own (as on an M4), but a state twice still isn't.
+        let announced = |words: &[u32]| {
+            let blob: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            gpu_freqs_from_sgx(&blob, 4, Some(3))
+        };
+        assert_eq!(announced(&unordered), Some(vec![486, 338, 636]));
+        assert_eq!(announced(&repeated), None);
         // A top frequency no GPU has: 3 MHz, 6 GHz (given in kHz).
         assert_eq!(four_states(&[0, 0, 1, 0, 2, 0, 3, 0]), None);
         let too_fast = [0, 125, 338_000, 595, 486_000, 635, 6_000_000, 660];
