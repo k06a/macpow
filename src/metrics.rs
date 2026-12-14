@@ -550,19 +550,19 @@ pub const BACKLIGHT_KEYS: [&str; 3] = ["PBwo", "PDBR", "PBLR"];
 ///
 /// | nits  | run 4   | run 5   | model   |
 /// |-------|---------|---------|---------|
-/// | 168   | 1.512 W | 1.095 W | 1.424 W |
-/// | 347.8 | 3.296 W | 2.492 W | 2.949 W |
-/// | 720   | 7.532 W | 5.103 W | 6.105 W |
+/// | 168   | 1.512 W | 1.095 W | 1.453 W |
+/// | 347.8 | 3.296 W | 2.492 W | 3.008 W |
+/// | 720   | 7.532 W | 5.103 W | 6.227 W |
 ///
 /// A line through zero fits both (8.65 mW/nit, 15.3 V). It is a rough
 /// figure: the mini-LED backlight dims its zones by what is on the screen, so
 /// at 720 nits the same Mac drew 8.6 W for a full white screen and 0.2 W for a
 /// full black one, and the two runs differ by a third. A curve fitted to one
 /// run (power rising faster than luminance) did not hold in the next one.
-/// Above 720 nits (HDR) the model says 13.6 W at 1600 nits, where that Mac's
+/// Above 720 nits (HDR) the model says 13.8 W at 1600 nits, where that Mac's
 /// sensor read 6–12.7 W during HDR video. The value before, a flat 6 V, was a
 /// guess and read about a third of the real power.
-pub const BACKLIGHT_VOLTAGE_V: f32 = 15.0;
+pub const BACKLIGHT_VOLTAGE_V: f32 = 15.3;
 
 /// Backlight power with "Slightly dim the display on battery" in effect, as
 /// a fraction of the power at the same panel level without it. The dimming
