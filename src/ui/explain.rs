@@ -17,8 +17,9 @@ use super::format::{
 };
 use super::tree::TreeRow;
 use crate::metrics::{
-    AUDIO_IDLE_W, BACKLIGHT_VOLTAGE_V, BATTERY_DIM_FACTOR, BT_PERIPHERAL_W, MAX_DISPLAY_W,
-    MAX_FAN_W, MAX_KEYBOARD_W, MAX_SPEAKER_W, SSD_IDLE_W, SSD_MAX_ACTIVE_W,
+    AUDIO_IDLE_W, BACKLIGHT_VOLTAGE_LCD_V, BACKLIGHT_VOLTAGE_V, BATTERY_DIM_FACTOR,
+    BT_PERIPHERAL_W, MAX_DISPLAY_W, MAX_FAN_W, MAX_KEYBOARD_W, MAX_SPEAKER_W, SSD_IDLE_W,
+    SSD_MAX_ACTIVE_W,
 };
 use crate::types::{Metrics, ProcessPower};
 use std::collections::HashMap;
@@ -771,8 +772,9 @@ fn topic_entries(topic: &'static str) -> Vec<(String, String)> {
             ),
             model(format!(
                 "the panel's live luminance as a fraction of its calibrated peak × the \
-                 calibrated maximum backlight current × {BACKLIGHT_VOLTAGE_V} V (fitted to \
-                 the system power of an M4 MacBook Pro; rough, as the backlight also \
+                 calibrated maximum backlight current × {BACKLIGHT_VOLTAGE_LCD_V} V, or \
+                 {BACKLIGHT_VOLTAGE_V} V on an XDR panel (fitted to the system power of an M1 \
+                 MacBook Air and an M4 MacBook Pro; rough on XDR, where the backlight also \
                  follows what is on the screen), × {BATTERY_DIM_FACTOR} on battery with \
                  \"Slightly dim the display\" on; without the panel level, the driver's \
                  backlight current (often stale) or brightness × {MAX_DISPLAY_W} W"

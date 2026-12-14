@@ -535,7 +535,33 @@ fn read_display_max_nits() -> f32 {
 /// with the backlight off. HDR video against SDR video at full brightness
 /// raised `PSTR` by 5.68 W and `PBLR` by 5.71 W (medians of 30 s), up to
 /// 12.7 W, while the panel level read 1600 nits throughout.
+///
+/// An M1 MacBook Air (MacBookAir10,1) has `PBLR` too, but there it reads 0 at
+/// every brightness: see [`read_backlight`].
 pub const BACKLIGHT_KEYS: [&str; 3] = ["PBwo", "PDBR", "PBLR"];
+
+/// The display backlight's power from the first of [`BACKLIGHT_KEYS`] that
+/// works on this Mac: `None` when it has no such sensor, `Some(None)` when it
+/// has one and this read failed. `read` answers the same way for one key.
+///
+/// `PBLR` counts as a sensor only once it has read above zero, which
+/// `pblr_live` remembers: on an M1 MacBook Air the key is there and always 0,
+/// while on an M4 MacBook Pro it reads 0.28 W even with the backlight off.
+fn read_backlight(
+    mut read: impl FnMut(&str) -> Option<Option<f32>>,
+    pblr_live: &mut bool,
+) -> Option<Option<f32>> {
+    BACKLIGHT_KEYS.iter().find_map(|&key| {
+        let watts = read(key)?;
+        if key == "PBLR" {
+            *pblr_live |= watts.is_some_and(|w| w > 0.0);
+            if !*pblr_live {
+                return None;
+            }
+        }
+        Some(watts)
+    })
+}
 
 /// Effective backlight voltage: what the system draws per ampere of
 /// backlight current, so that `current-for-max-backlight` × this is the power
@@ -563,6 +589,30 @@ pub const BACKLIGHT_KEYS: [&str; 3] = ["PBwo", "PDBR", "PBLR"];
 /// sensor read 6–12.7 W during HDR video. The value before, a flat 6 V, was a
 /// guess and read about a third of the real power.
 pub const BACKLIGHT_VOLTAGE_V: f32 = 15.3;
+
+/// [`BACKLIGHT_VOLTAGE_V`] for the LCD panels that are not XDR.
+///
+/// Fitted the same way on an M1 MacBook Air (MacBookAir10,1, peak 420 nits),
+/// three passes per level. Its `current-for-max-backlight` is the same
+/// 904383 µA as the M4 MacBook Pro's, so the voltage has to tell the panels
+/// apart:
+///
+/// | nits  | measured | model   |
+/// |-------|----------|---------|
+/// | 18.5  | 0.170 W  | 0.197 W |
+/// | 140.2 | 1.406 W  | 1.494 W |
+/// | 242.9 | 2.490 W  | 2.589 W |
+/// | 420   | 4.570 W  | 4.477 W |
+pub const BACKLIGHT_VOLTAGE_LCD_V: f32 = 4.95;
+
+/// The effective backlight voltage for a panel whose calibrated peak is
+/// `max_nits`.
+fn backlight_voltage_v(max_nits: f32) -> f32 {
+    match classify_panel(max_nits) {
+        PanelClass::Xdr => BACKLIGHT_VOLTAGE_V,
+        _ => BACKLIGHT_VOLTAGE_LCD_V,
+    }
+}
 
 /// Backlight power with "Slightly dim the display on battery" in effect, as
 /// a fraction of the power at the same panel level without it. The dimming
@@ -601,7 +651,8 @@ pub fn read_battery_dim_enabled() -> Option<bool> {
 /// first choice is the level the panel is driven at (`panel_nits`, from
 /// [`read_panel_nits`]) as a fraction of its calibrated peak `max_nits`, and
 /// the power at that fraction of the calibrated maximum current (`cal_max_ma`
-/// through [`BACKLIGHT_VOLTAGE_V`]; a fraction of
+/// through [`BACKLIGHT_VOLTAGE_V`], or [`BACKLIGHT_VOLTAGE_LCD_V`] for a panel
+/// that is not XDR; a fraction of
 /// [`MAX_DISPLAY_W`] without a calibration). It follows the slider and
 /// auto-brightness and is 0 W while the display sleeps.
 ///
@@ -625,7 +676,8 @@ fn backlight_estimate_w(
     brightness: f32,
     battery_dimmed: bool,
 ) -> f32 {
-    let calibrated_w = (cal_max_ma > 0.0).then(|| cal_max_ma / 1000.0 * BACKLIGHT_VOLTAGE_V);
+    let calibrated_w =
+        (cal_max_ma > 0.0).then(|| cal_max_ma / 1000.0 * backlight_voltage_v(max_nits));
     if let Some(nits) = panel_nits.filter(|_| max_nits > 0.0) {
         let frac = (nits / max_nits).clamp(0.0, 1.0);
         let dim = if battery_dimmed {
@@ -851,6 +903,36 @@ mod display_tests {
             );
         }
         assert_watts(m4_w(720.0, false), 2.0 * m4_w(360.0, false));
+    }
+
+    #[test]
+    fn backlight_model_fits_the_m1_air() {
+        // What that Mac measured (PSTR above the level with the backlight
+        // off, mean of three passes).
+        for (nits, measured_w) in [(140.2, 1.406), (242.9, 2.490), (420.0, 4.570)] {
+            let w = backlight_estimate_w(Some(nits), 420.0, None, 904.383, 0.5, false);
+            assert!(
+                (w / measured_w - 1.0).abs() < 0.07,
+                "{nits} nits: {w} W, measured {measured_w} W"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pblr_that_always_reads_zero_is_not_a_sensor() {
+        let only_pblr = |w: Option<f32>| move |key: &str| (key == "PBLR").then_some(w);
+        // M1 MacBook Air: the key is there and reads 0.
+        let mut live = false;
+        assert_eq!(read_backlight(only_pblr(Some(0.0)), &mut live), None);
+        assert_eq!(read_backlight(only_pblr(None), &mut live), None);
+        // M4 MacBook Pro: once it has read a power, it stays a sensor.
+        for w in [Some(0.28), Some(0.0), None] {
+            assert_eq!(read_backlight(only_pblr(w), &mut live), Some(w));
+        }
+        // The other keys are measured at 0 W too, and come first.
+        let pdbr = |key: &str| (key != "PBwo").then_some(Some(0.0));
+        assert_eq!(read_backlight(pdbr, &mut false), Some(Some(0.0)));
+        assert_eq!(read_backlight(|_| None, &mut false), None);
     }
 
     #[test]
@@ -2230,6 +2312,7 @@ impl Sampler {
                 let mut cached_temps = Vec::new();
                 let mut cached_fans = Vec::new();
                 let mut last_thermal_at: Option<Instant> = None;
+                let mut pblr_live = false;
                 const THERMAL_REFRESH: Duration = Duration::from_secs(1);
 
                 while stop.is_running() {
@@ -2248,9 +2331,14 @@ impl Sampler {
                         cached_fans = smc.read_fans();
                         last_thermal_at = Some(pre_now);
                     }
+                    let backlight = read_backlight(
+                        |key| smc.has_key(key).then(|| smc.read_power_opt(key)),
+                        &mut pblr_live,
+                    );
                     // Which sensors exist is a fact of the key table, apart
                     // from what they read: a backlight that is off reads 0 W
-                    // and is still measured. The answers are cached after the
+                    // and is still measured (`PBLR` is the exception, see
+                    // `read_backlight`). The answers are cached after the
                     // first lookup of each key.
                     let sensors = SmcSensors {
                         sampled: true,
@@ -2258,7 +2346,7 @@ impl Sampler {
                         temps_discovered: !options.temperatures || smc.temps_discovered(),
                         unavailable: false,
                         system: smc.has_key("PSTR"),
-                        backlight: BACKLIGHT_KEYS.iter().any(|k| smc.has_key(k)),
+                        backlight: backlight.is_some(),
                         adapter: smc.has_key("PDTR"),
                         wifi: smc.has_key("wiPm"),
                         usb: smc.has_key("PUSB"),
@@ -2266,7 +2354,7 @@ impl Sampler {
                     };
                     // `None`: no such key, or this one read failed.
                     let pstr = smc.read_power_opt("PSTR");
-                    let backlight = BACKLIGHT_KEYS.iter().find_map(|k| smc.read_power_opt(k));
+                    let backlight = backlight.flatten();
                     let adapter = smc.read_power_opt("PDTR");
                     let wifi = smc.read_power_opt("wiPm");
                     let usb = smc.read_power_opt("PUSB");

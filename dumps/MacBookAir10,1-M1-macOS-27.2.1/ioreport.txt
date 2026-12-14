@@ -1,0 +1,131 @@
+Energy Model                                                  ECPU0                          mJ       9025896
+Energy Model                                                  ECPU1                          mJ       8927716
+Energy Model                                                  ECPU2                          mJ       8490099
+Energy Model                                                  ECPU3                          mJ       8270293
+Energy Model                                                  PCPU0                          mJ       5376532
+Energy Model                                                  PCPU1                          mJ       3840228
+Energy Model                                                  PCPU2                          mJ       2468374
+Energy Model                                                  PCPU3                          mJ       1914753
+Energy Model                                                  ECPM                           mJ       15215122
+Energy Model                                                  PCPM                           mJ       3967826
+Energy Model                                                  ECPU                           mJ       49929126
+Energy Model                                                  PCPU                           mJ       17567715
+Energy Model                                                  CPU Energy                     mJ       67496842
+Energy Model                                                  ECPUDTL00                      mJ       1439
+Energy Model                                                  ECPUDTL01                      mJ       490373
+Energy Model                                                  ECPUDTL02                      mJ       80287
+Energy Model                                                  ECPUDTL03                      mJ       72070
+Energy Model                                                  ECPUDTL04                      mJ       8381725
+Energy Model                                                  ECPUDTL10                      mJ       763
+Energy Model                                                  ECPUDTL11                      mJ       471221
+Energy Model                                                  ECPUDTL12                      mJ       78791
+Energy Model                                                  ECPUDTL13                      mJ       70604
+Energy Model                                                  ECPUDTL14                      mJ       8306334
+Energy Model                                                  ECPUDTL20                      mJ       520
+Energy Model                                                  ECPUDTL21                      mJ       422892
+Energy Model                                                  ECPUDTL22                      mJ       74471
+Energy Model                                                  ECPUDTL23                      mJ       66247
+Energy Model                                                  ECPUDTL24                      mJ       7925966
+Energy Model                                                  ECPUDTL30                      mJ       431
+Energy Model                                                  ECPUDTL31                      mJ       389207
+Energy Model                                                  ECPUDTL32                      mJ       70093
+Energy Model                                                  ECPUDTL33                      mJ       62298
+Energy Model                                                  ECPUDTL34                      mJ       7748262
+Energy Model                                                  PCPUDTL00                      mJ       2979
+Energy Model                                                  PCPUDTL01                      mJ       78206
+Energy Model                                                  PCPUDTL02                      mJ       448550
+Energy Model                                                  PCPUDTL03                      mJ       464017
+Energy Model                                                  PCPUDTL04                      mJ       503430
+Energy Model                                                  PCPUDTL05                      mJ       565822
+Energy Model                                                  PCPUDTL06                      mJ       1571041
+Energy Model                                                  PCPUDTL07                      mJ       19254
+Energy Model                                                  PCPUDTL08                      mJ       33358
+Energy Model                                                  PCPUDTL09                      mJ       20566
+Energy Model                                                  PCPUDTL0a                      mJ       24830
+Energy Model                                                  PCPUDTL0b                      mJ       49100
+Energy Model                                                  PCPUDTL0c                      mJ       26798
+Energy Model                                                  PCPUDTL0d                      mJ       44229
+Energy Model                                                  PCPUDTL0e                      mJ       1524347
+Energy Model                                                  PCPUDTL10                      mJ       1140
+Energy Model                                                  PCPUDTL11                      mJ       53974
+Energy Model                                                  PCPUDTL12                      mJ       343337
+Energy Model                                                  PCPUDTL13                      mJ       297355
+Energy Model                                                  PCPUDTL14                      mJ       313531
+Energy Model                                                  PCPUDTL15                      mJ       430460
+Energy Model                                                  PCPUDTL16                      mJ       1120703
+Energy Model                                                  PCPUDTL17                      mJ       11084
+Energy Model                                                  PCPUDTL18                      mJ       23441
+Energy Model                                                  PCPUDTL19                      mJ       12836
+Energy Model                                                  PCPUDTL1a                      mJ       16824
+Energy Model                                                  PCPUDTL1b                      mJ       23952
+Energy Model                                                  PCPUDTL1c                      mJ       12325
+Energy Model                                                  PCPUDTL1d                      mJ       17891
+Energy Model                                                  PCPUDTL1e                      mJ       1161367
+Energy Model                                                  PCPUDTL20                      mJ       582
+Energy Model                                                  PCPUDTL21                      mJ       38396
+Energy Model                                                  PCPUDTL22                      mJ       260168
+Energy Model                                                  PCPUDTL23                      mJ       206075
+Energy Model                                                  PCPUDTL24                      mJ       204740
+Energy Model                                                  PCPUDTL25                      mJ       316327
+Energy Model                                                  PCPUDTL26                      mJ       715310
+Energy Model                                                  PCPUDTL27                      mJ       4899
+Energy Model                                                  PCPUDTL28                      mJ       15233
+Energy Model                                                  PCPUDTL29                      mJ       6251
+Energy Model                                                  PCPUDTL2a                      mJ       12257
+Energy Model                                                  PCPUDTL2b                      mJ       13918
+Energy Model                                                  PCPUDTL2c                      mJ       6506
+Energy Model                                                  PCPUDTL2d                      mJ       9855
+Energy Model                                                  PCPUDTL2e                      mJ       657850
+Energy Model                                                  PCPUDTL30                      mJ       476
+Energy Model                                                  PCPUDTL31                      mJ       43460
+Energy Model                                                  PCPUDTL32                      mJ       212378
+Energy Model                                                  PCPUDTL33                      mJ       162799
+Energy Model                                                  PCPUDTL34                      mJ       152910
+Energy Model                                                  PCPUDTL35                      mJ       254481
+Energy Model                                                  PCPUDTL36                      mJ       502260
+Energy Model                                                  PCPUDTL37                      mJ       3673
+Energy Model                                                  PCPUDTL38                      mJ       13441
+Energy Model                                                  PCPUDTL39                      mJ       4555
+Energy Model                                                  PCPUDTL3a                      mJ       6350
+Energy Model                                                  PCPUDTL3b                      mJ       8905
+Energy Model                                                  PCPUDTL3c                      mJ       4732
+Energy Model                                                  PCPUDTL3d                      mJ       7659
+Energy Model                                                  PCPUDTL3e                      mJ       536667
+Energy Model                                                  PCIe Port 0 Energy             uJ       0
+Energy Model                                                  apciec0 Energy                 uJ       0
+Energy Model                                                  apciec1 Energy                 uJ       0
+Energy Model                                                  GPU Energy                     nJ       644801750440
+CPU Stats            CPU Core Performance States              ECPU0                          24Mticks states[6]: IDLE=1200073436776 V0P4=935694884 V1P3=231319003445 V2P2=24667090690 V3P1=13783232712 V4P0=1009214193771
+CPU Stats            CPU Core Performance States              ECPU1                          24Mticks states[6]: IDLE=1228986861231 V0P4=757783722 V1P3=221038133854 V2P2=24054172721 V3P1=13422178202 V4P0=991703733326
+CPU Stats            CPU Core Performance States              ECPU2                          24Mticks states[6]: IDLE=1303393629150 V0P4=574470615 V1P3=197145785968 V2P2=22666369014 V3P1=12553109810 V4P0=943637617525
+CPU Stats            CPU Core Performance States              ECPU3                          24Mticks states[6]: IDLE=1353546952979 V0P4=484335231 V1P3=178842719824 V2P2=21188642607 V3P1=11708425925 V4P0=914204274677
+CPU Stats            CPU Core Performance States              PCPU0                          24Mticks states[16]: IDLE=2335691630520 V0P14=865621930 V1P13=6538960914 V2P12=25375339794 V3P11=20527325069 V4P10=17203023086 V5P9=16226578484 V6P8=37399631358 V7P7=447018712 V8P6=639249895 V9P5=328762191 V10P4=351191946 V11P3=532717598 V12P2=282790592 V13P1=437164410 V14P0=17130388598
+CPU Stats            CPU Core Performance States              PCPU1                          24Mticks states[16]: IDLE=2377317859870 V0P14=397769424 V1P13=4509570234 V2P12=19569222628 V3P11=13508171468 V4P10=10986855420 V5P9=12369337296 V6P8=26477171087 V7P7=276446521 V8P6=453284037 V9P5=206180092 V10P4=231297977 V11P3=265567452 V12P2=133327416 V13P1=192235969 V14P0=13087101558
+CPU Stats            CPU Core Performance States              PCPU2                          24Mticks states[16]: IDLE=2410809611675 V0P14=280792419 V1P13=3297710320 V2P12=14687971357 V3P11=9366331955 V4P10=7214044368 V5P9=9118428713 V6P8=16970633589 V7P7=117619544 V8P6=287712703 V9P5=101007169 V10P4=153305290 V11P3=151227624 V12P2=69743905 V13P1=110502829 V14P0=7247659684
+CPU Stats            CPU Core Performance States              PCPU3                          24Mticks states[16]: IDLE=2426306504521 V0P14=258000318 V1P13=3517992173 V2P12=11967372910 V3P11=7288425769 V4P10=5302611254 V5P9=7292609843 V6P8=11807699570 V7P7=83395273 V8P6=245007696 V9P5=69766582 V10P4=85547270 V11P3=95877363 V12P2=49713940 V13P1=83044555 V14P0=5534858007
+GPU Stats            GPU Performance States                   GPUPH                          24Mticks states[16]: OFF=2429628049657 P1=50573702800 P2=162006351 P3=129030373 P4=120271944 P5=34998357 P6=44624592 P7=0 P8=0 P9=0 P10=0 P11=0 P12=0 P13=0 P14=0 P15=0
+backlight report     playback backlight factors report        MIE factor                              0
+backlight report     playback backlight factors report        DPB factor                              65536
+backlight report     brightness report                        MicroAmps value                         1029
+backlight report     brightness report                        MilliNits value                         32095
+backlight report     brightness report                        UncalMilliNits value                    43709
+backlight report     brightness report                        UserBrightness value                    32768
+backlight report     brightness report                        RawBrightness value                     1115
+CLPC                 Energy Counters                          CPU Energy                     nJ       67494475766384
+CLPC                 Energy Counters                          GPU Energy                     nJ       644801913089
+CLPC                 Energy Counters                          ANE                            nJ       14263840688898
+CLPC                 Energy Counters                          DRAM                           nJ       19045382786555
+CLPC                 Energy Counters                          DCS                            nJ       11475730188734
+CLPC                 Energy Counters                          Package Energy                 nJ       116663134133656
+
+--- DVFS frequency tables ---
+E-CPU freqs (MHz): [600, 972, 1332, 1704, 2064]
+P-CPU freqs (MHz): [600, 828, 1056, 1284, 1500, 1728, 1956, 2184, 2388, 2592, 2772, 2988, 3096, 3144, 3204]
+GPU freqs (MHz):   [396, 528, 720, 924, 1128, 1278]
+E-CPU core mV:     [562, 628, 687, 778, 868]
+P-CPU core mV:     [603, 646, 681, 703, 743, 762, 793, 809, 846, 900, 943, 1009, 1009, 1009, 1009]
+
+--- CPU topology (device tree) ---
+clusters: [(Low, 0), (High, 0)]
+tier names [low, high]: ["Efficiency", "Performance"]
+CLPC reports delivered: ["CPU Energy", "GPU Energy", "ANE", "DRAM", "DCS", "Package Energy"]
