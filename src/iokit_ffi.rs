@@ -51,6 +51,9 @@ extern "C" {
     pub fn IOPMCopyAssertionsByProcess(
         assertions_by_pid: *mut core_foundation_sys::dictionary::CFDictionaryRef,
     ) -> i32;
+    /// Energy Saver settings per power source (`"AC Power"`, `"Battery Power"`,
+    /// …), as `pmset -g custom` prints them (Create rule, null on failure).
+    pub fn IOPMCopyPMPreferences() -> CFMutableDictionaryRef;
 }
 
 extern "C" {

@@ -521,8 +521,127 @@ fn read_display_max_nits() -> f32 {
     }
 }
 
-/// Assumed backlight LED string voltage (not exposed by macOS).
-const BACKLIGHT_VOLTAGE_V: f32 = 6.0;
+/// SMC keys of the display backlight's power, the first one a Mac has wins:
+/// `PBwo` on MacBook Neo, `PDBR` on earlier XDR MacBook Pros and M5 Pro/Max,
+/// `PBLR` on an M4 MacBook Pro (Mac16,1), which has neither of the others.
+///
+/// `PBLR` was checked on that Mac at 720 nits with the screen full white and
+/// full black: `PSTR` 10.99 / 2.56 W, `PBLR` 8.30 / 0.33 W. It follows 95 % of
+/// the change of the whole system's power, the local dimming of the mini-LED
+/// backlight included, which the brightness model cannot see (one figure
+/// for both), with a spread of 0.002 W against 0.1 W for `PSTR`. Stepping the
+/// brightness from 0 to 720 nits (`examples/backlight_calibrate.rs`) gave
+/// `PBLR` = 0.195 W + 0.947 × the rise of `PSTR` (R² 0.999); it reads 0.28 W
+/// with the backlight off. HDR video against SDR video at full brightness
+/// raised `PSTR` by 5.68 W and `PBLR` by 5.71 W (medians of 30 s), up to
+/// 12.7 W, while the panel level read 1600 nits throughout.
+pub const BACKLIGHT_KEYS: [&str; 3] = ["PBwo", "PDBR", "PBLR"];
+
+/// Effective backlight voltage: what the system draws per ampere of
+/// backlight current, so that `current-for-max-backlight` × this is the power
+/// at the calibrated peak, and the model is linear in between. macOS does not
+/// publish it, so it is fitted, and it includes the boost converter's losses,
+/// which is what the backlight costs.
+///
+/// Fitted on an M4 MacBook Pro (XDR, `current-for-max-backlight` 904383 µA,
+/// peak 1600 nits) with `examples/backlight_calibrate.rs`, battery dimming
+/// off: `PSTR` medians above the level with the backlight off (0 nits), in
+/// two runs with different content on the screen:
+///
+/// | nits  | run 4   | run 5   | model   |
+/// |-------|---------|---------|---------|
+/// | 168   | 1.512 W | 1.095 W | 1.424 W |
+/// | 347.8 | 3.296 W | 2.492 W | 2.949 W |
+/// | 720   | 7.532 W | 5.103 W | 6.105 W |
+///
+/// A line through zero fits both (8.65 mW/nit, 15.3 V). It is a rough
+/// figure: the mini-LED backlight dims its zones by what is on the screen, so
+/// at 720 nits the same Mac drew 8.6 W for a full white screen and 0.2 W for a
+/// full black one, and the two runs differ by a third. A curve fitted to one
+/// run (power rising faster than luminance) did not hold in the next one.
+/// Above 720 nits (HDR) the model says 13.6 W at 1600 nits, where that Mac's
+/// sensor read 6–12.7 W during HDR video. The value before, a flat 6 V, was a
+/// guess and read about a third of the real power.
+pub const BACKLIGHT_VOLTAGE_V: f32 = 15.0;
+
+/// Backlight power with "Slightly dim the display on battery" in effect, as
+/// a fraction of the power at the same panel level without it. The dimming
+/// happens after the level the panel reports (`IOMFBBrightnessLevel` reads the
+/// same nits either way), so the nits cannot show it. Measured on the M4
+/// MacBook Pro of [`BACKLIGHT_VOLTAGE_V`]: 0.944, 0.941 and 0.934 of the
+/// undimmed power at 168, 347.8 and 720 nits.
+pub const BATTERY_DIM_FACTOR: f32 = 0.94;
+
+/// Whether "Slightly dim the display on battery" is on: `ReduceBrightness`
+/// (`pmset` `lessbright`) in the battery profile of the Energy Saver settings.
+/// `None` when the settings cannot be read or have no such key.
+pub fn read_battery_dim_enabled() -> Option<bool> {
+    // SAFETY: the preferences are owned here (Create rule), checked for null
+    // and released once after the last read; the nested dictionary is read
+    // only while they are alive, and the getters check the value types.
+    unsafe {
+        let prefs = IOPMCopyPMPreferences();
+        if prefs.is_null() {
+            return None;
+        }
+        let enabled = cf_utils::cfdict_get_dict(prefs as _, "Battery Power").and_then(|d| {
+            cf_utils::cfdict_get_i64(d, "ReduceBrightness")
+                .map(|v| v != 0)
+                .or_else(|| cf_utils::cfdict_get_bool(d, "ReduceBrightness"))
+        });
+        cf_utils::cf_release(prefs as _);
+        enabled
+    }
+}
+
+/// Modelled backlight power, in watts, for a Mac without an SMC backlight
+/// sensor.
+///
+/// The backlight current is taken to follow the panel's luminance, so the
+/// first choice is the level the panel is driven at (`panel_nits`, from
+/// [`read_panel_nits`]) as a fraction of its calibrated peak `max_nits`, and
+/// the power at that fraction of the calibrated maximum current (`cal_max_ma`
+/// through [`BACKLIGHT_VOLTAGE_V`]; a fraction of
+/// [`MAX_DISPLAY_W`] without a calibration). It follows the slider and
+/// auto-brightness and is 0 W while the display sleeps.
+///
+/// AppleARMBacklight's `BrightnessMicroAmps` comes only after it: on an M4
+/// MacBook Pro it kept `value`=3199 of `max`=13799 at every brightness from
+/// the minimum to the maximum (while the panel went from 1.7 to 360 nits), so
+/// the model read one figure throughout (1.258 W at the voltage of then). It
+/// is still the best there is when the panel level is unknown (an external
+/// main display); the brightness setting times [`MAX_DISPLAY_W`] is the last
+/// resort.
+///
+/// `battery_dimmed`: "Slightly dim the display on battery" is on and the Mac
+/// runs on its battery. It scales the panel-level figure by
+/// [`BATTERY_DIM_FACTOR`], since the panel level does not show the dimming;
+/// a backlight current would show it, so the other paths ignore it.
+fn backlight_estimate_w(
+    panel_nits: Option<f32>,
+    max_nits: f32,
+    backlight_current: Option<(i64, i64)>,
+    cal_max_ma: f32,
+    brightness: f32,
+    battery_dimmed: bool,
+) -> f32 {
+    let calibrated_w = (cal_max_ma > 0.0).then(|| cal_max_ma / 1000.0 * BACKLIGHT_VOLTAGE_V);
+    if let Some(nits) = panel_nits.filter(|_| max_nits > 0.0) {
+        let frac = (nits / max_nits).clamp(0.0, 1.0);
+        let dim = if battery_dimmed {
+            BATTERY_DIM_FACTOR
+        } else {
+            1.0
+        };
+        return dim * frac * calibrated_w.unwrap_or(MAX_DISPLAY_W);
+    }
+    match (backlight_current, calibrated_w) {
+        (Some((cur_ua, max_ua)), Some(full_w)) if max_ua > 0 => {
+            (cur_ua as f32 / max_ua as f32).clamp(0.0, 1.0) * full_w
+        }
+        _ => brightness * MAX_DISPLAY_W,
+    }
+}
 
 /// Read backlight calibration: max current in mA (static, read once).
 fn read_backlight_max_current_ma() -> f32 {
@@ -667,6 +786,109 @@ mod display_tests {
         // The bound follows the panel: twice 500 nits for a 500-nit panel.
         assert!(panel_nits_plausible(1000.0, 500.0));
         assert!(!panel_nits_plausible(1000.5, 500.0));
+    }
+
+    fn assert_watts(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "{actual} W, expected {expected}"
+        );
+    }
+
+    /// `current-for-max-backlight` of an M4 MacBook Pro (904383 µA), in mA.
+    const M4_CAL_MAX_MA: f32 = 904.383;
+    const M4_STALE_MICROAMPS: Option<(i64, i64)> = Some((3199, 13799));
+
+    /// The model's power at `nits` on that Mac's panel, with or without
+    /// "Slightly dim the display on battery" in effect.
+    fn m4_w(nits: f32, dimmed: bool) -> f32 {
+        backlight_estimate_w(Some(nits), XDR_MAX_NITS, None, M4_CAL_MAX_MA, 0.5, dimmed)
+    }
+
+    #[test]
+    fn backlight_model_follows_the_panel_not_the_stale_current() {
+        // That Mac's panel at the minimum, 50 % and maximum slider: the stale
+        // current gave one figure (1.258 W at the old 6 V) at all three.
+        for (nits, br) in [(1.656, 0.09), (168.0, 0.5), (360.0, 1.0)] {
+            assert_watts(
+                backlight_estimate_w(
+                    Some(nits),
+                    XDR_MAX_NITS,
+                    M4_STALE_MICROAMPS,
+                    M4_CAL_MAX_MA,
+                    br,
+                    false,
+                ),
+                m4_w(nits, false),
+            );
+        }
+        assert!(m4_w(1.656, false) < m4_w(168.0, false));
+        assert!(m4_w(168.0, false) < m4_w(360.0, false));
+        // Display asleep: dark is 0 W.
+        assert_watts(m4_w(0.0, false), 0.0);
+        // HDR above the calibrated peak does not go past full current.
+        assert_watts(m4_w(3000.0, false), m4_w(XDR_MAX_NITS, false));
+        assert_watts(
+            m4_w(XDR_MAX_NITS, false),
+            M4_CAL_MAX_MA / 1000.0 * BACKLIGHT_VOLTAGE_V,
+        );
+    }
+
+    #[test]
+    fn backlight_model_is_linear_and_within_the_m4_runs() {
+        // Backlight power that Mac measured in two runs with the battery
+        // dimming off and different content on the screen: the line lies
+        // between them at every level.
+        for (nits, low_w, high_w) in [
+            (168.0, 1.095, 1.512),
+            (347.8, 2.492, 3.296),
+            (720.0, 5.103, 7.532),
+        ] {
+            let w = m4_w(nits, false);
+            assert!(
+                (low_w..=high_w).contains(&w),
+                "{nits} nits: {w} W, measured {low_w}–{high_w} W"
+            );
+        }
+        assert_watts(m4_w(720.0, false), 2.0 * m4_w(360.0, false));
+    }
+
+    #[test]
+    fn battery_dimming_scales_only_the_panel_level_model() {
+        assert_watts(m4_w(347.8, true), BATTERY_DIM_FACTOR * m4_w(347.8, false));
+        // A backlight current or the slider would show the dimming already.
+        for current in [M4_STALE_MICROAMPS, None] {
+            assert_watts(
+                backlight_estimate_w(None, XDR_MAX_NITS, current, M4_CAL_MAX_MA, 0.5, true),
+                backlight_estimate_w(None, XDR_MAX_NITS, current, M4_CAL_MAX_MA, 0.5, false),
+            );
+        }
+    }
+
+    #[test]
+    fn backlight_model_without_the_panel_level() {
+        // An external main display: the current, then the slider.
+        let frac = 3199.0 / 13799.0;
+        assert_watts(
+            backlight_estimate_w(
+                None,
+                XDR_MAX_NITS,
+                M4_STALE_MICROAMPS,
+                M4_CAL_MAX_MA,
+                0.5,
+                false,
+            ),
+            frac * M4_CAL_MAX_MA / 1000.0 * BACKLIGHT_VOLTAGE_V,
+        );
+        assert_watts(
+            backlight_estimate_w(None, XDR_MAX_NITS, None, M4_CAL_MAX_MA, 0.5, false),
+            0.5 * MAX_DISPLAY_W,
+        );
+        // No calibration: the panel fraction of MAX_DISPLAY_W.
+        assert_watts(
+            backlight_estimate_w(Some(400.0), XDR_MAX_NITS, None, 0.0, 0.5, false),
+            0.25 * MAX_DISPLAY_W,
+        );
     }
 
     // IO flags as CoreGraphics reports them on a 14" MacBook Pro (M5 Max):
@@ -2036,7 +2258,7 @@ impl Sampler {
                         temps_discovered: !options.temperatures || smc.temps_discovered(),
                         unavailable: false,
                         system: smc.has_key("PSTR"),
-                        backlight: smc.has_key("PBwo") || smc.has_key("PDBR"),
+                        backlight: BACKLIGHT_KEYS.iter().any(|k| smc.has_key(k)),
                         adapter: smc.has_key("PDTR"),
                         wifi: smc.has_key("wiPm"),
                         usb: smc.has_key("PUSB"),
@@ -2044,9 +2266,7 @@ impl Sampler {
                     };
                     // `None`: no such key, or this one read failed.
                     let pstr = smc.read_power_opt("PSTR");
-                    let backlight = smc
-                        .read_power_opt("PBwo")
-                        .or_else(|| smc.read_power_opt("PDBR"));
+                    let backlight = BACKLIGHT_KEYS.iter().find_map(|k| smc.read_power_opt(k));
                     let adapter = smc.read_power_opt("PDTR");
                     let wifi = smc.read_power_opt("wiPm");
                     let usb = smc.read_power_opt("PUSB");
@@ -2297,6 +2517,7 @@ impl Sampler {
                 // ("More Space") don't enumerate all CGDisplayModes every tick.
                 let mut cached_geom: Option<(u32, (u32, u32), f32)> = None;
                 let mut cached_preset: Option<(Instant, Option<DisplayPreset>)> = None;
+                let mut cached_battery_dim: Option<(Instant, bool)> = None;
                 let mut last_at: Option<Instant> = None;
 
                 while stop.is_running() {
@@ -2314,6 +2535,16 @@ impl Sampler {
                             let fresh = read_display_preset();
                             cached_preset = Some((p_now, fresh.clone()));
                             fresh
+                        }
+                    };
+                    // An unreadable setting counts as on, the macOS default
+                    // on battery-powered Macs.
+                    let battery_dim_setting = match cached_battery_dim {
+                        Some((ts, on)) if p_now.duration_since(ts) < Duration::from_secs(10) => on,
+                        _ => {
+                            let on = read_battery_dim_enabled().unwrap_or(true);
+                            cached_battery_dim = Some((p_now, on));
+                            on
                         }
                     };
                     // SAFETY: takes no arguments and returns an ID.
@@ -2365,18 +2596,15 @@ impl Sampler {
                                 mg.display.preset_max_hdr_nits = p.max_hdr_nits;
                                 mg.display.preset_max_edr_headroom = p.max_edr_headroom;
                             }
-                            mg.display.estimated_power_w =
-                                if let Some((cur_ua, max_ua)) = backlight_current {
-                                    if max_ua > 0 {
-                                        let frac = cur_ua as f32 / max_ua as f32;
-                                        let real_ma = frac * cal_max_ma;
-                                        real_ma / 1000.0 * BACKLIGHT_VOLTAGE_V
-                                    } else {
-                                        br * MAX_DISPLAY_W
-                                    }
-                                } else {
-                                    br * MAX_DISPLAY_W
-                                };
+                            let on_battery = mg.battery.present && !mg.battery.external_connected;
+                            mg.display.estimated_power_w = backlight_estimate_w(
+                                panel_nits,
+                                max_nits,
+                                backlight_current,
+                                cal_max_ma,
+                                br,
+                                battery_dim_setting && on_battery,
+                            );
                             (mg.display.width_px, mg.display.height_px) = pixel_size;
                             mg.display.diagonal_inches = diag_inches;
                         } else {

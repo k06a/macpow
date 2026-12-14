@@ -243,3 +243,34 @@ fn width_and_height_are_the_panel_pixels() {
     // 3024 x 1964 panel).
     assert_eq!((display.width_px, display.height_px), expected);
 }
+
+/// `lessbright` of the "Battery Power:" section of `pmset -g custom`: the
+/// setting "Slightly dim the display on battery".
+fn pmset_battery_lessbright() -> Option<bool> {
+    let out = Command::new("/usr/bin/pmset")
+        .args(["-g", "custom"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut in_battery = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            in_battery = line.trim_end().trim_end_matches(':') == "Battery Power";
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        if in_battery && words.next() == Some("lessbright") {
+            return words.next()?.parse::<i64>().ok().map(|v| v != 0);
+        }
+    }
+    None
+}
+
+#[test]
+fn battery_dim_setting_matches_pmset() {
+    let Some(expected) = pmset_battery_lessbright() else {
+        eprintln!("skipped: pmset shows no battery lessbright setting");
+        return;
+    };
+    assert_eq!(metrics::read_battery_dim_enabled(), Some(expected));
+}

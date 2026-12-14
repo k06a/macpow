@@ -623,7 +623,7 @@ pub struct SmcSensors {
     pub unavailable: bool,
     /// `PSTR`, the power of the whole system.
     pub system: bool,
-    /// `PBwo` or `PDBR`, the display backlight.
+    /// `PBwo`, `PDBR` or `PBLR`, the display backlight.
     pub backlight: bool,
     /// `PDTR`, the power adapter.
     pub adapter: bool,
@@ -661,7 +661,7 @@ pub struct SourceStates {
     pub soc: SourceState,
     /// SMC `PSTR`.
     pub sys_power_w: SourceState,
-    /// SMC `PBwo` / `PDBR`.
+    /// SMC `PBwo` / `PDBR` / `PBLR`.
     pub backlight_power_w: SourceState,
     /// SMC `PDTR`.
     pub adapter_power_w: SourceState,
