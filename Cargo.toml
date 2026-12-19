@@ -41,7 +41,7 @@ default = ["cli"]
 cli = ["dep:ratatui", "dep:clap", "dep:unicode-width"]
 
 [dependencies]
-ratatui = { version = "0.29", default-features = false, features = ["crossterm"], optional = true }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "error-context"], optional = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -74,7 +74,7 @@ pkg-fmt = "tgz"
 # Without the default `plotters` and `rayon` features: they only draw the HTML charts and
 # add eight crates to every test build. The timing table and the comparison with the
 # previous run are unaffected, and criterion still draws the charts if gnuplot is installed.
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
 name = "data_sources"
