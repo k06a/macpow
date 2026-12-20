@@ -4090,6 +4090,15 @@ mod tests {
             inner: ratatui::backend::CrosstermBackend<std::io::BufWriter<std::io::Sink>>,
         }
         impl ratatui::backend::Backend for BenchAnsiBackend {
+            type Error = std::io::Error;
+
+            fn clear_region(
+                &mut self,
+                clear_type: ratatui::backend::ClearType,
+            ) -> std::io::Result<()> {
+                self.inner.clear_region(clear_type)
+            }
+
             fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
             where
                 I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
