@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use macpow::app::App;
 use macpow::io_counters::{normalize_ptr_hostname, parse_nettop_output};
 use macpow::sma::TimeSma;
@@ -16,6 +16,7 @@ use macpow::ui::tree::{build_visible_rows, ViewConfig};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use std::collections::HashSet;
+use std::hint::black_box;
 use std::sync::Arc;
 
 fn synthetic_500_proc_metrics(tick: u64) -> Metrics {
