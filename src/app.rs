@@ -2642,6 +2642,7 @@ mod tests {
         m.smc_rails = SmcRails {
             soc_vrm_w: 9.3,
             mvr_3v8_w: 7.5,
+            pmic_behind_3v8: false,
             pmic_master_w: 2.4,
             pmic_slave_w: 5.5,
             vrm_input_w: 24.7,

@@ -3247,7 +3247,8 @@ mod tests {
     }
 
     /// No Energy Model CPU channels, a CLPC total without a cluster array, and
-    /// PMP histograms for `EACC0` and `PACC0`.
+    /// PMP histograms for `EACC0` and `PACC0`: what a Mac18,1 publishes on
+    /// macOS 27.
     #[test]
     fn m6_cpu_power_is_divided_between_its_two_clusters() {
         use crate::types::{CpuCluster, CpuCore};
