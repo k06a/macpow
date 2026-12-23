@@ -166,15 +166,16 @@ A change to how hardware is read is therefore verified only by running the scrip
 
 1. **Dynamic Device-Tree CPU Topology (`src/topology.rs`)**:
    - Reads logical CPU IDs, cluster IDs, and `cluster-type` bytes directly from `IODeviceTree:/cpus` and marketing tier names from `sysctl hw.perflevelN.name`.
-   - Ranks past and future core families monotonically (`L` Low-power island `< E` Efficiency `< M` Middle/Performance `< P` Performance/Super `< S` explicit Super `< U`/`X` Ultra/Extreme) so the fastest tier on any 2-tier or 3-tier SoC maps automatically to the top bucket regardless of kernel CPU numbering order.
+   - Ranks past and future core families monotonically (`L` Low-power island `< E` Efficiency `< M` Middle/Performance `< P` Performance/Super `< S` explicit Super `< U`/`X` Ultra/Extreme) so the fastest tier on any 2-tier or 3-tier SoC maps automatically to the top bucket regardless of kernel CPU numbering order. A cluster is never split between the buckets: the M6's `M` cores share a cluster with its `P` cores and join them in the top one.
 2. **Multi-Die & Multi-Dialect `IOReport` / `PMP` Parsers (`src/ioreport.rs`)**:
    - Strips `DIE_N_` prefixes generically across both CPU core channels and SoC block channels (`GPU Energy`, `ANE`, `DRAM`, `DCS`, `ISP`, `DISP`), supporting 1-die, 2-die Ultra, and 4-die (`PMP0..PMP3`) layouts.
-   - Recognizes `{L,E,M,P,S,U,X}CPU` and `{L,E,M,P,S,U,X}ACC` across all three historical Apple channel naming dialects (digit suffix, `cluster_core`, and `_CPU` / `_N`).
+   - Recognizes `{L,E,M,P,S,U,X}CPU` and `{L,E,M,P,S,U,X}ACC` across all Apple channel naming dialects seen so far (digit suffix, `cluster_core`, `_CPU` / `_N`, and the M6's complex-prefixed `PACC0_MCPU2`).
+   - Reads the DVFS tables from the device tree's `pmgr` node, or `pmgr-child` on M6.
    - Supports 2nm/1.4nm DVFS voltage scaling (`200–1900 mV`) and boost frequencies up to `6.0 GHz`.
 3. **Day-1 Fallback Chain Under `Energy Model` Gating (`src/clpc.rs` + `SocEstimator`)**:
    - **macOS ≤ 26**: `IOReport` `Energy Model` counters are live on every M-series chip with zero static tables.
    - **macOS 27+ (listed SoC in `src/clpc.rs`)**: Direct unguarded `AppleCLPC` cumulative energy counters (`CPU`, `GPU`, `ANE`, `DRAM`, `DCS`, `Package`, plus per-cluster arrays where verified).
-   - **Day-1 Unlisted Future SoC (e.g. M5 Ultra / M6) or macOS 28+**: `clpc::energy_reports` refuses to guess unverified report IDs (`probe_clpc` additionally validates element counts on every subscription). `SocEstimator` automatically switches to **legend-advertised `PMP` watt-bucket histograms** (`≈` CPU cluster & V²·f core watts) + **unguarded `AGX` `GPU Energy`** + **`SMC` `PSTR`/rail shunts**, while `Metrics::vrm_loss_w` suppresses VRM-loss subtraction whenever `rails_unavailable` is set so unmeasured `DRAM`/`ANE`/`Fabric` watts are never misattributed as VRM heat loss.
+   - **Day-1 Unlisted Future SoC (e.g. M5 Ultra / M6 Pro) or macOS 28+**: `clpc::energy_reports` refuses to guess unverified report IDs (`probe_clpc` additionally validates element counts on every subscription). `SocEstimator` automatically switches to **legend-advertised `PMP` watt-bucket histograms** (`≈` CPU cluster & V²·f core watts) + **unguarded `AGX` `GPU Energy`** + **`SMC` `PSTR`/rail shunts**, while `Metrics::vrm_loss_w` suppresses VRM-loss subtraction whenever `rails_unavailable` is set so unmeasured `DRAM`/`ANE`/`Fabric` watts are never misattributed as VRM heat loss.
 4. **Scalable SMC Discovery (`src/smc.rs` & `src/ui/temp_map.rs`)**:
    - Dynamic `#KEY` enumeration up to `32,768` keys (8× M5 Max's `3,864` keys) and base-62 die-bank temperature mapping across 1, 2, and 4 dies (`'0'..'4'`, `'5'..'9'`, `'A'..'E'`, `'F'..'J'`).
 

@@ -105,6 +105,39 @@ fn bank_is_placeholder(pairs: &[(char, f32)]) -> bool {
 
 pub type CoreTemps = Vec<(f32, bool)>;
 
+/// CPU probes of an M6 (6 E + 2 S + 4 P cores), by core type. Which probe sits
+/// on which core of a type is not known (exelban/stats#3668), so the generic
+/// mapping below would hand Super-core readings to Performance cores.
+const M6_SUPER: [&str; 4] = ["Tp07", "Tp09", "Tp0g", "Tp0j"];
+const M6_PERFORMANCE: [&str; 8] = [
+    "Tp05", "Tp0E", "Tp0G", "Tp0I", "Tp0L", "Tp0b", "Tp0d", "Tp0m",
+];
+const M6_EFFICIENCY: [&str; 3] = ["Te07", "Te08", "Te09"];
+
+/// Every M6 core with the hottest probe of its type, in the order its cores
+/// are listed (E; then S before P). `None` on any other sensor layout.
+fn m6_core_temps(
+    temps: &[TempSensor],
+    e_count: usize,
+    p_count: usize,
+) -> Option<(CoreTemps, CoreTemps)> {
+    if (e_count, p_count) != (6, 6) {
+        return None;
+    }
+    let hottest = |keys: &[&str]| -> Option<(f32, bool)> {
+        keys.iter()
+            .try_fold((f32::NEG_INFINITY, false), |(max, stale), key| {
+                let t = temps.iter().find(|t| t.key == *key)?;
+                Some((max.max(t.value_celsius), stale | t.stale))
+            })
+    };
+    let efficiency = hottest(&M6_EFFICIENCY)?;
+    let performance = hottest(&M6_PERFORMANCE)?;
+    let mut fast = vec![hottest(&M6_SUPER)?; 2];
+    fast.extend([performance; 4]);
+    Some((vec![efficiency; e_count], fast))
+}
+
 /// Universal mapping of SMC temperature keys to per-core CPU temperatures.
 pub fn selected_cpu_core_temps(
     temps: &[TempSensor],
@@ -113,6 +146,9 @@ pub fn selected_cpu_core_temps(
 ) -> (CoreTemps, CoreTemps) {
     if e_count == 0 && p_count == 0 {
         return (Vec::new(), Vec::new());
+    }
+    if let Some(m6) = m6_core_temps(temps, e_count, p_count) {
+        return m6;
     }
 
     let mut te_banks: BTreeMap<char, Vec<(char, f32)>> = BTreeMap::new();

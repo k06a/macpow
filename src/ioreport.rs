@@ -161,12 +161,67 @@ fn kind_for_core_letter(letter: u8, topology: &CpuTopology) -> Option<CpuKind> {
     })
 }
 
+/// A core channel named after its CPU complex, as on M6: `EACC_ECPU0`,
+/// `PACC0_PCPU1`, `PACC0_MCPU2`. Cores are numbered within the complex, across
+/// core types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComplexCore<'a> {
+    /// Type letter of the complex (`P` of `PACC0`).
+    complex: u8,
+    cluster: usize,
+    /// Type letter of the core itself (`M` of `MCPU2`).
+    core_type: u8,
+    core: usize,
+    /// The core's part of the name (`MCPU2`).
+    core_name: &'a str,
+}
+
+fn parse_complex_core(name: &str) -> Option<ComplexCore<'_>> {
+    let (complex_name, core_name) = name.split_once('_')?;
+    let letter = |s: &str| s.bytes().next().filter(|b| CORE_TYPE_LETTERS.contains(b));
+    let complex = letter(complex_name)?;
+    let cluster = match complex_name[1..].strip_prefix("ACC")? {
+        "" => 0,
+        n => parse_usize_ascii(n)?,
+    };
+    let core_type = letter(core_name)?;
+    let core = parse_usize_ascii(core_name[1..].strip_prefix("CPU")?)?;
+    Some(ComplexCore {
+        complex,
+        cluster,
+        core_type,
+        core,
+        core_name,
+    })
+}
+
+/// Switched capacitance of a "Performance" (`M`) core relative to a "Super"
+/// (`P`) core at equal V²·f, measured on an M5 Max.
+const PERFORMANCE_CORE_CAP: f64 = 0.55;
+
+/// Weight of a core against the fastest cores of its own cluster, for dividing
+/// the cluster's power: 1 unless the cluster mixes core types.
+fn core_cap_in_cluster(name: &str) -> f64 {
+    match parse_complex_core(name) {
+        Some(c) if c.core_type == b'M' && c.complex != b'M' => PERFORMANCE_CORE_CAP,
+        _ => 1.0,
+    }
+}
+
 #[cfg(test)]
 fn parse_cpu_stats_core_key(name: &str) -> Option<CpuCoreKey> {
     parse_cpu_stats_core_key_with_topo(name, &CpuTopology::default())
 }
 
 fn parse_cpu_stats_core_key_with_topo(name: &str, topology: &CpuTopology) -> Option<CpuCoreKey> {
+    if let Some(c) = parse_complex_core(name) {
+        // The complex decides the bucket: power is metered per complex.
+        return Some(CpuCoreKey {
+            kind: kind_for_core_letter(c.complex, topology)?,
+            cluster: c.cluster,
+            core: c.core,
+        });
+    }
     let first = *name.as_bytes().first()?;
     let kind = kind_for_core_letter(first, topology)?;
     let after_letter = &name[1..];
@@ -574,9 +629,9 @@ fn select_dvfs_tables(raw: &[(String, Vec<(u32, u32)>)], sgx_gpu: Option<Vec<u32
     out
 }
 
-/// Read voltage-states from AppleARMIODevice/pmgr, and the GPU's performance
-/// states from AppleARMIODevice/sgx, and return the DVFS tables for E-CPU,
-/// P-CPU, and GPU.
+/// Read voltage-states from AppleARMIODevice/pmgr (`pmgr-child` on M6), and
+/// the GPU's performance states from AppleARMIODevice/sgx, and return the DVFS
+/// tables for E-CPU, P-CPU, and GPU.
 fn read_dvfs_tables() -> DvfsTables {
     // Known approximate ranges:
     // E-CPU: 600-3500 MHz, P-CPU: 600-4600 MHz, GPU: 300-1800 MHz
@@ -620,7 +675,9 @@ fn read_dvfs_tables() -> DvfsTables {
             }
             let name = std::ffi::CStr::from_ptr(name_buf.as_ptr()).to_string_lossy();
 
-            if name == "pmgr" {
+            // The M6 keeps the tables in a `pmgr-child` node and leaves `pmgr`
+            // without any. A table found twice keeps its first reading.
+            if name == "pmgr" || name == "pmgr-child" {
                 let mut props = std::ptr::null_mut();
                 if IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) == 0
                     && !props.is_null()
@@ -676,7 +733,8 @@ fn read_dvfs_tables() -> DvfsTables {
                                 )
                             })
                             .collect();
-                        if pairs.iter().any(|(f, _)| *f > 0) {
+                        let known = raw.iter().any(|(k, _)| *k == key_str);
+                        if !known && pairs.iter().any(|(f, _)| *f > 0) {
                             raw.push((key_str, pairs));
                         }
                     }
@@ -777,6 +835,7 @@ struct CoreActivity {
     /// Σ over active DVFS states of residency fraction × V²·f — relative
     /// dynamic energy. Cores of one cluster share V and f at any instant, so
     /// this is "time active, weighted by how hard the cluster ran meanwhile".
+    /// In a cluster of mixed core types also scaled by the core's size.
     dyn_weight: f64,
     /// Fraction of the interval spent in any active state.
     active: f64,
@@ -958,7 +1017,7 @@ impl SocEstimator {
         // efficiency cores are several times smaller still.
         let low_tier_cap = match topology.low_tier_type() {
             Some(b'P') => 0.70,
-            Some(b'M') => 0.55,
+            Some(b'M') => PERFORMANCE_CORE_CAP,
             Some(b'L') => 0.12,
             _ => 0.20,
         };
@@ -1786,11 +1845,18 @@ impl IOReportSampler {
             writeln!(out, "E-CPU core mV:     {:?}", mv(&self.dvfs.ecpu))?;
             writeln!(out, "P-CPU core mV:     {:?}", mv(&self.dvfs.pcpu))?;
             writeln!(out, "\n--- CPU topology (device tree) ---")?;
+            let cpus: Vec<String> = self
+                .topology
+                .cpus
+                .iter()
+                .map(|c| format!("{}{}", c.cluster_type as char, c.cluster))
+                .collect();
+            writeln!(out, "cpus (type + cluster): {}", cpus.join(" "))?;
             writeln!(out, "clusters: {:?}", self.topology.clusters())?;
             writeln!(
                 out,
                 "tier names [low, high]: {:?}",
-                crate::topology::tier_names()
+                crate::topology::tier_names(&self.topology)
             )?;
             writeln!(
                 out,
@@ -1905,6 +1971,9 @@ impl IOReportSampler {
             let mut ecpu_order: Vec<CpuCoreKey> = Vec::new();
             let mut pcpu_order: Vec<CpuCoreKey> = Vec::new();
             let mut seen_stats_keys: BTreeSet<CpuCoreKey> = BTreeSet::new();
+            // Core names given by the state channels, where they tell the
+            // core types of a cluster apart (`PCPU1`, `MCPU2`).
+            let mut stats_names: BTreeMap<CpuCoreKey, String> = BTreeMap::new();
 
             let mut ecpu_power: BTreeMap<CpuCoreKey, (String, f32)> = BTreeMap::new();
             let mut pcpu_power: BTreeMap<CpuCoreKey, (String, f32)> = BTreeMap::new();
@@ -1940,6 +2009,9 @@ impl IOReportSampler {
                         });
                     if let Some(key) = stats_key {
                         if seen_stats_keys.insert(key) {
+                            if let Some(c) = parse_complex_core(base_name) {
+                                stats_names.insert(key, c.core_name.to_string());
+                            }
                             match key.kind {
                                 CpuKind::Efficiency => ecpu_order.push(key),
                                 CpuKind::Performance => pcpu_order.push(key),
@@ -2031,7 +2103,7 @@ impl IOReportSampler {
                             raw.activity.insert(
                                 key,
                                 CoreActivity {
-                                    dyn_weight: dyn_res / total,
+                                    dyn_weight: dyn_res / total * core_cap_in_cluster(base_name),
                                     active: active_res as f64 / total,
                                 },
                             );
@@ -2208,6 +2280,14 @@ impl IOReportSampler {
             let ordered_pcpu_keys =
                 build_ordered_keys(&pcpu_order, &pcpu_power, CpuKind::Performance);
 
+            let core_name = |key: &CpuCoreKey, clusters: usize| {
+                stats_names
+                    .get(key)
+                    .filter(|_| clusters <= 1)
+                    .cloned()
+                    .unwrap_or_else(|| default_core_name(*key, clusters > 1))
+            };
+
             let ecpu_cluster_count = ordered_ecpu_keys
                 .iter()
                 .map(|key| key.cluster)
@@ -2241,9 +2321,10 @@ impl IOReportSampler {
                 let cores = keys
                     .iter()
                     .map(|key| {
-                        let (name, watts) = ecpu_power.get(key).cloned().unwrap_or_else(|| {
-                            (default_core_name(*key, ecpu_cluster_count > 1), 0.0)
-                        });
+                        let (name, watts) = ecpu_power
+                            .get(key)
+                            .cloned()
+                            .unwrap_or_else(|| (core_name(key, ecpu_cluster_count), 0.0));
                         crate::types::CpuCore { name, watts }
                     })
                     .collect();
@@ -2261,7 +2342,7 @@ impl IOReportSampler {
                     let (name, watts) = pcpu_power
                         .get(key)
                         .cloned()
-                        .unwrap_or_else(|| (default_core_name(*key, pcpu_cluster_count > 1), 0.0));
+                        .unwrap_or_else(|| (core_name(key, pcpu_cluster_count), 0.0));
                     crate::types::CpuCore { name, watts }
                 })
                 .collect();
@@ -3083,6 +3164,141 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    // ── M6 ───────────────────────────────────────────────────────────────────
+
+    /// Mac18,5: cpu0–11 have the cluster types `EEEEEEPPMMMM` in two clusters.
+    fn m6_topology() -> CpuTopology {
+        use crate::topology::TopoCpu;
+        let cpus = b"EEEEEEPPMMMM"
+            .iter()
+            .enumerate()
+            .map(|(i, &cluster_type)| TopoCpu {
+                logical_cpu: i as u32,
+                cluster: u32::from(i >= 6),
+                cluster_type,
+            })
+            .collect();
+        CpuTopology { cpus }
+    }
+
+    /// "CPU Core Performance States" channels of a Mac18,5 (macOS 27.0).
+    const M6_CORE_CHANNELS: [&str; 12] = [
+        "EACC_ECPU0",
+        "EACC_ECPU1",
+        "EACC_ECPU2",
+        "EACC_ECPU3",
+        "EACC_ECPU4",
+        "EACC_ECPU5",
+        "PACC0_PCPU0",
+        "PACC0_PCPU1",
+        "PACC0_MCPU2",
+        "PACC0_MCPU3",
+        "PACC0_MCPU4",
+        "PACC0_MCPU5",
+    ];
+
+    #[test]
+    fn m6_core_channels_fall_into_its_two_clusters() {
+        // The same with and without the device tree.
+        for topology in [m6_topology(), CpuTopology::default()] {
+            for (i, name) in M6_CORE_CHANNELS.iter().enumerate() {
+                let kind = if i < 6 {
+                    CpuKind::Efficiency
+                } else {
+                    CpuKind::Performance
+                };
+                assert_eq!(
+                    parse_cpu_stats_core_key_with_topo(name, &topology),
+                    Some(key(kind, 0, i % 6)),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(
+            parse_complex_core("PACC0_MCPU2").unwrap().core_name,
+            "MCPU2"
+        );
+        // Whole-complex channels and other chips' names are not cores of a
+        // complex.
+        for name in ["EACC", "PACC0_CPM", "EACC_CPM_IDLE", "MCPU0_0", "EACC_CPU0"] {
+            assert_eq!(parse_complex_core(name), None, "{name}");
+        }
+    }
+
+    /// The `pmgr-child` tables of a Mac18,5, in kHz.
+    #[test]
+    fn m6_dvfs_tables_match_the_states_of_its_clusters() {
+        let table = |mhz: &[u32]| mhz.iter().map(|f| (f * 1000, 800)).collect::<Vec<_>>();
+        let e = [972, 1152, 1584, 1980, 2304, 2640, 2940];
+        let p = [
+            1440, 1728, 2040, 2340, 2640, 2940, 3216, 3468, 3696, 3924, 4092, 4272, 4416, 4476,
+            4512, 4536, 4584, 4644, 4692, 4788,
+        ];
+        let raw = vec![
+            ("voltage-states1-sram".to_string(), table(&e)),
+            ("voltage-states5-sram".to_string(), table(&p)),
+        ];
+        let t = select_dvfs_tables(&raw, None);
+        let mhz = |t: &[DvfsState]| t.iter().map(|s| s.mhz).collect::<Vec<_>>();
+        assert_eq!(mhz(&t.ecpu), e);
+        assert_eq!(mhz(&t.pcpu), p);
+    }
+
+    /// No Energy Model CPU channels, a CLPC total without a cluster array, and
+    /// PMP histograms for `EACC0` and `PACC0`.
+    #[test]
+    fn m6_cpu_power_is_divided_between_its_two_clusters() {
+        use crate::types::{CpuCluster, CpuCore};
+        let topology = m6_topology();
+        let keys: Vec<CpuCoreKey> = M6_CORE_CHANNELS
+            .iter()
+            .map(|n| parse_cpu_stats_core_key_with_topo(n, &topology).unwrap())
+            .collect();
+        let cluster = |keys: &[CpuCoreKey]| CpuCluster {
+            cores: vec![CpuCore::default(); keys.len()],
+            ..Default::default()
+        };
+        let pmp = |name: &str, watts: f32| {
+            let key = parse_pmp_cluster_with_topo(name, &topology).unwrap();
+            (key, PmpPower { watts, hidden: 0.0 })
+        };
+        let raw = RawSoc {
+            dt_s: 0.25,
+            em: SocPower {
+                ecpu_clusters: vec![cluster(&keys[..6])],
+                pcpu_cluster: cluster(&keys[6..]),
+                ..Default::default()
+            },
+            e_clusters: vec![(0, keys[..6].to_vec())],
+            p_cores: keys[6..].to_vec(),
+            activity: M6_CORE_CHANNELS
+                .iter()
+                .zip(&keys)
+                .map(|(name, k)| {
+                    let activity = CoreActivity {
+                        dyn_weight: core_cap_in_cluster(name),
+                        active: 1.0,
+                    };
+                    (*k, activity)
+                })
+                .collect(),
+            clpc: ClpcSample {
+                cpu_w: Some(25.0),
+                ..Default::default()
+            },
+            pmp: BTreeMap::from([pmp("EACC0", 4.0), pmp("PACC0", 16.0)]),
+            ..Default::default()
+        };
+        let soc = SocEstimator::new(&topology).assemble(raw);
+        assert!(soc.clusters_estimated && soc.cores_estimated);
+        assert!(approx(soc.ecpu_total_w(), 5.0));
+        assert!(approx(soc.pcpu_total_w(), 20.0));
+        // Super cores draw more than the Performance cores beside them.
+        let p: Vec<f32> = soc.pcpu_cluster.cores.iter().map(|c| c.watts).collect();
+        assert!(approx(p[0], p[1]) && approx(p[2], p[5]));
+        assert!(approx(p[2], p[0] * PERFORMANCE_CORE_CAP as f32));
     }
 
     fn core_watts(soc: &SocPower) -> Vec<f32> {

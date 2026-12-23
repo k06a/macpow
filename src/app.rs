@@ -1971,6 +1971,48 @@ mod tests {
         );
     }
 
+    /// The `Te`/`Tp` sensors of a Mac18,1 (M6) under an all-core load.
+    #[test]
+    fn m6_cores_show_the_hottest_probe_of_their_type() {
+        let mut temps: Vec<_> = [
+            ("Te07", 75.9),
+            ("Te08", 74.7),
+            ("Te09", 76.2),
+            ("Te0c", 74.6),
+            ("Te0e", 75.6),
+            ("Te0f", 75.0),
+            ("Te0g", 75.0),
+            ("Te0h", 76.2),
+            ("Te0i", 75.3),
+            ("Tp05", 87.5),
+            ("Tp07", 94.5),
+            ("Tp09", 94.4),
+            ("Tp0A", 78.2),
+            ("Tp0E", 86.4),
+            ("Tp0G", 83.9),
+            ("Tp0I", 88.5),
+            ("Tp0L", 89.9),
+            ("Tp0b", 87.9),
+            ("Tp0d", 88.1),
+            ("Tp0g", 97.3),
+            ("Tp0j", 97.1),
+            ("Tp0m", 89.7),
+            ("Tp0o", 75.3),
+            ("Tp0r", 73.9),
+        ]
+        .into_iter()
+        .map(|(key, value)| cpu_sensor(key, value))
+        .collect();
+        let (e_temps, p_temps) = selected_cpu_core_temps(&temps, 6, 6);
+        assert_eq!(vals(&e_temps), vec![76.2; 6]);
+        assert_eq!(vals(&p_temps), vec![97.3, 97.3, 89.9, 89.9, 89.9, 89.9]);
+
+        // Another layout keeps the generic mapping.
+        temps.retain(|t| t.key != "Tp0g");
+        let (_, p_temps) = selected_cpu_core_temps(&temps, 6, 6);
+        assert_ne!(vals(&p_temps)[..2], [97.3, 97.3]);
+    }
+
     #[test]
     fn falls_back_to_legacy_tp0_mapping() {
         let temps: Vec<_> = (0..14)

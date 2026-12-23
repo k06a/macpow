@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple)](https://github.com/k06a/macpow)
 
-Real-time hardware power, thermal, and process-energy monitor for Apple Silicon Macs (M1–M5+), running entirely in userspace without `sudo`.
+Real-time hardware power, thermal, and process-energy monitor for Apple Silicon Macs (M1–M6+), running entirely in userspace without `sudo`.
 
 <p align="center">
   <img src="./screenshot.png" width="88%" alt="macpow hardware and software power tree">
@@ -56,7 +56,7 @@ cargo build --release --locked
 ./target/release/macpow
 ```
 
-**Requirements:** Apple Silicon Mac (M1–M5, any variant), macOS 12+ (Monterey or later), Rust 1.88+ when building from source.
+**Requirements:** Apple Silicon Mac (M1–M6, any variant), macOS 12+ (Monterey or later), Rust 1.88+ when building from source.
 
 ### CLI Modes
 
@@ -223,7 +223,7 @@ A sensor that reads zero, a sensor this Mac does not have and a sensor not read 
 
 ### Silicon Topology & Multi-Die Normalization
 
-- **CPU tiers** — labeled from `hw.perflevelN.name` (`E-Cores` / `P-Cores` on M1–M4 and base M5; `P-Cores` / `S-Cores` for Performance / Super on M5 Pro/Max) and matched to Mach logical CPUs via `IODeviceTree:/cpus`, independent of chip-specific core ordering.
+- **CPU tiers** — labeled from `hw.perflevelN.name` (`E-Cores` / `P-Cores` on M1–M4 and base M5; `P-Cores` / `S-Cores` for Performance / Super on M5 Pro/Max; `E-Cores` / `P+S-Cores` on M6, whose Performance and Super cores share one cluster and one power reading) and matched to Mach logical CPUs via `IODeviceTree:/cpus`, independent of chip-specific core ordering.
 - **Channel naming** — `strip_die_prefix` normalizes Ultra multi-die prefixes (`DIE_0_`, `DIE_1_`) and `starts_with` matches per-die block suffixes (`ISP0_0`, `DRAM0_1`), keeping parsers forward-compatible with new Apple Silicon variants.
 
 ---
