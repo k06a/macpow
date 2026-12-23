@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 
 /// SMC keys that hold a serial number: `BMSN` and `bey0` are the battery's
 /// (found on a Mac17,7 by searching its dump for the serial number that the
-/// battery's registry entry shows).
-pub const SERIAL_KEYS: [&str; 2] = ["BMSN", "bey0"];
+/// battery's registry entry shows), `D1is`–`D4is` the charger's on that port
+/// (seen filled on a Mac18,1 with an Apple 70 W adapter).
+pub const SERIAL_KEYS: [&str; 6] = ["BMSN", "bey0", "D1is", "D2is", "D3is", "D4is"];
 
 /// Shorter than this, a value is found by accident in 3,700 payloads.
 const MIN_IDENTIFIER_BYTES: usize = 6;
@@ -275,6 +276,7 @@ mod tests {
             entry("B0CT", "ui16", &[0xf1, 0x00]),
             // Listed: blanked whatever it holds.
             entry("BMSN", "ch8*", b"F5D00000001\0"),
+            entry("D4is", "ch8*", b"C0000000001\0"),
             // Not listed, but it holds the serial number inside other bytes.
             entry("zSNx", "ch8*", b"\0\0QX7K2M9PLD\0"),
             // The same in lower case, and the UUID bytes back to front.
@@ -285,13 +287,14 @@ mod tests {
             entry("PSTR", "flt ", &[0x00, 0x00, 0x20, 0x41]),
         ];
         let blanked = redact(&mut entries, &[serial.clone(), uuid.clone()]);
-        assert_eq!(blanked, ["BMSN", "zSNx", "zSNl", "zUID"]);
+        assert_eq!(blanked, ["BMSN", "D4is", "zSNx", "zSNl", "zUID"]);
 
         let text = dump(&entries);
         assert_eq!(
             text,
             "  B0CT  [ui16]  241 (bytes f1 00)\n\
              \x20 BMSN  [ch8*]  (bytes xx xx xx xx xx xx xx xx xx xx xx xx)\n\
+             \x20 D4is  [ch8*]  (bytes xx xx xx xx xx xx xx xx xx xx xx xx)\n\
              \x20 zSNx  [ch8*]  (bytes xx xx xx xx xx xx xx xx xx xx xx xx xx)\n\
              \x20 zSNl  [ch8*]  (bytes xx xx xx xx xx xx xx xx xx xx)\n\
              \x20 zUID  [hex_]  (bytes xx xx xx xx xx xx xx xx)\n\

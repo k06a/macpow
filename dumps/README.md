@@ -29,11 +29,12 @@ In `smc.txt` the bytes of some keys are replaced with `xx` (the key, its type an
 |---|---|
 | `BMSN` | battery serial number |
 | `bey0` | battery serial number (second copy) |
+| `D1is`–`D4is` | serial number of the charger on that port |
 | any other | a key in whose bytes macpow finds this Mac's serial number, hardware UUID or battery serial number |
 
-The first two are blanked by name (`SERIAL_KEYS` in `src/diagnostics.rs`). The third rule is for a model that keeps a serial number under another key.
+The listed keys are blanked by name (`SERIAL_KEYS` in `src/diagnostics.rs`). The last rule is for a model that keeps a serial number under another key.
 
-Everything else is written as the SMC returned it. That includes dozens of payloads nobody has decoded (`MSXK`, `KDD0`, `D1UI`–`D4UI`, `zSEm`, …); whether any of them is unique to a machine is not known. `D1is`–`D4is` look by their names like the charger's serial number; they were empty on the one machine checked.
+Everything else is written as the SMC returned it. That includes dozens of payloads nobody has decoded (`MSXK`, `KDD0`, `D1UI`–`D4UI`, …); whether any of them is unique to a machine is not known.
 
 ## The check
 
