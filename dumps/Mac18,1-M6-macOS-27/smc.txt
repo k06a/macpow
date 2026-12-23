@@ -189,7 +189,7 @@
   BMDA  [ch8*]  (bytes xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx)
   BMDB  [ch8*]  (bytes 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00)
   BMDN  [ch8*]  (bytes 62 71 34 30 7a 36 35 31 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00)
-  BMDT  [ch8*]  (bytes 33 34 31 30 31 30 00)
+  BMDT  [ch8*]  (bytes xx xx xx xx xx xx xx)
   BMSC  [ui8 ]  96 (bytes 60)
   BMSN  [ch8*]  (bytes xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx xx)
   BMW1  [ch8*]  (bytes 00 00 00 00)

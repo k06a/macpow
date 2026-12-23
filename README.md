@@ -68,7 +68,7 @@ macpow --json | jq .      # Pretty-printed live stream
 macpow --json --count 20  # Twenty snapshots, then exit 0 (for scripts)
 macpow --no-dns           # TUI without DNS queries: remote hosts by address
 macpow run -- make test   # Run a command and report the energy it used
-macpow --report .         # Diagnostics: write both dumps below into ./<model>-<chip>-macOS-<version>/
+macpow --report           # Diagnostics: write both dumps below, anonymized, into ./<model>-<chip>-macOS-<version>/
 macpow --dump             # Diagnostics: dump subscribed IOReport channels, DVFS tables, topology
 macpow --dump-smc         # Diagnostics: dump all SMC keys, types, decoded values, and raw bytes
 ```
@@ -235,11 +235,11 @@ A sensor that reads zero, a sensor this Mac does not have and a sensor not read 
 If temperatures, rails, or clusters look incomplete on a new Mac variant, attach the following diagnostics to an issue:
 
 ```bash
-macpow --report .                              # ./<model>-<chip>-macOS-<version>/ioreport.txt and smc.txt
+macpow --report                                # ./<model>-<chip>-macOS-<version>/ioreport.txt and smc.txt
 macpow --json --count 60 > metrics.json        # 15 s of snapshots
 ```
 
-`--report` writes what `--dump` and `--dump-smc` print. The SMC holds the serial numbers of the battery (keys `BMSN` and `bey0`) and of an attached charger (`D1is`–`D4is`), and by their form the chip's unique ID (`RECI`) and the USB-C ports' UUIDs (`D1UI`–`D4UI`), so `--dump-smc` and `--report` print those keys without their bytes, and likewise any other key in which they find this Mac's serial number, hardware UUID or battery serial number; `--dump-smc --unredacted` prints everything. Payloads nobody has decoded are printed as the SMC returned them. `metrics.json` names the processes that were running; `ioreport.txt` holds only channel names, counters and frequency tables.
+`--report` writes what `--dump` and `--dump-smc` print, and all three are anonymous by default. The SMC holds serial numbers (battery, attached charger) and other values that tell one Mac from another, so the bytes of a key are printed as `xx` if the key is known to hold such a value, if this Mac's serial number, hardware UUID, battery serial number or a MAC address is found in it, or if it is long enough for an identifier and nobody has looked at it yet. The last rule covers the new keys of a future chip. The finished text is searched once more, and nothing is written if an identifier is still there. `--dump-smc --unredacted` prints everything and is not for publishing. `metrics.json` names the processes that were running; `ioreport.txt` holds only channel names, counters and frequency tables.
 
 [`dumps/`](./dumps) keeps the dumps of each machine macpow was checked on, one directory per machine. `./dumps/collect.sh` runs `macpow --report dumps` and then checks the result a second time, by other means; see [`dumps/README.md`](./dumps/README.md). Dumps of a chip that is not there yet are welcome as a pull request.
 

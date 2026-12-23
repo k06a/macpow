@@ -18,7 +18,7 @@ This document defines the architecture, epistemic telemetry model, memory/CPU/I/
    - `src/types.rs` (all telemetry data structures and Kirchhoff helpers)
    - `src/sma.rs` (time-weighted sliding window estimator)
    - `src/clpc.rs` (AppleCLPC report ID tables and lookup logic)
-   - `src/diagnostics.rs` (what `--dump-smc` and `--report` may publish: redaction of the SMC keys that identify the machine, and the search of a finished dump for its identifiers)
+   - `src/diagnostics.rs` (what `--dump`, `--dump-smc` and `--report` may publish: redaction of the SMC keys that identify the machine or are not known to be harmless, and the search of a finished dump for its identifiers)
    - `src/run.rs` (`macpow run`: adding up the attribution over a command's process tree, and its summary)
    - `src/app.rs` (interactive state machine, navigation, selection persistence, session reports)
    - `src/ui/*` (`mod.rs`, `explain.rs`, `format.rs`, `state.rs`, `temp_map.rs`, `tree.rs`, `render.rs` — the entire 9,500+ line UI, history buffer, tree builder, and frame renderer)

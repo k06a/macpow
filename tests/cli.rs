@@ -335,8 +335,9 @@ fn smc_dump_keeps_the_serial_numbers_to_itself() {
     let identifiers = machine_identifiers();
     assert_eq!(find_identifier(&text, &identifiers), None);
 
-    // The keys known to hold a serial number are listed with their size and
-    // without their bytes, and macpow says that it left something out.
+    // The keys that hold a serial number, or may hold one, are listed with
+    // their size and without their bytes, and macpow says that it left
+    // something out.
     let blanked: Vec<&str> = text
         .lines()
         .filter(|line| line.contains("(bytes xx"))
@@ -366,7 +367,10 @@ fn smc_dump_keeps_the_serial_numbers_to_itself() {
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert!(!raw.contains("(bytes xx"));
     assert_eq!(raw.lines().count(), text.lines().count());
-    if !blanked.is_empty() && !identifiers.is_empty() {
+    // (Without a battery nothing in the SMC has to match: keys are also
+    // blanked because nobody knows what they hold.)
+    let has_battery = identifiers.iter().any(|id| id.what.contains("battery"));
+    if has_serial_key && has_battery {
         assert!(find_identifier(&raw, &identifiers).is_some());
     }
 
@@ -406,7 +410,11 @@ fn report_writes_both_dumps_into_this_macs_directory() {
     let identifiers = machine_identifiers();
     assert_eq!(find_identifier(&ioreport, &identifiers), None);
     assert_eq!(find_identifier(&smc, &identifiers), None);
-    assert!(stderr.contains("none found"), "{stderr}");
+    assert_eq!(
+        stderr.contains("none found"),
+        !identifiers.is_empty(),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&parent);
 }
 
