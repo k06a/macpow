@@ -21,11 +21,15 @@ use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// SMC keys that hold a serial number: `BMSN` and `bey0` are the battery's
+/// SMC keys that identify a machine or its parts: `BMSN` and `bey0` are the battery's
 /// (found on a Mac17,7 by searching its dump for the serial number that the
 /// battery's registry entry shows), `D1is`–`D4is` the charger's on that port
-/// (seen filled on a Mac18,1 with an Apple 70 W adapter).
-pub const SERIAL_KEYS: [&str; 6] = ["BMSN", "bey0", "D1is", "D2is", "D3is", "D4is"];
+/// (seen filled on a Mac18,1 with an Apple 70 W adapter). `RECI` reads like
+/// the chip's unique ID (ECID) and `D1UI`–`D4UI` like the ports' UUIDs: they
+/// differ on every machine dumped so far.
+pub const SERIAL_KEYS: [&str; 11] = [
+    "BMSN", "bey0", "D1is", "D2is", "D3is", "D4is", "RECI", "D1UI", "D2UI", "D3UI", "D4UI",
+];
 
 /// Shorter than this, a value is found by accident in 3,700 payloads.
 const MIN_IDENTIFIER_BYTES: usize = 6;
