@@ -85,6 +85,11 @@ impl CpuTopology {
         }
     }
 
+    /// Whether the chip has cores of the device-tree type `cluster_type`.
+    pub fn has_type(&self, cluster_type: u8) -> bool {
+        self.cpus.iter().any(|c| c.cluster_type == cluster_type)
+    }
+
     /// Rank of the fastest core type that shares a cluster with cores of type
     /// `cluster_type`; the type's own rank where it has clusters to itself.
     fn cluster_rank(&self, cluster_type: u8) -> u8 {

@@ -165,18 +165,30 @@ fn kind_for_core_letter(letter: u8, topology: &CpuTopology) -> Option<CpuKind> {
 /// `PACC0_PCPU1`, `PACC0_MCPU2`. Cores are numbered within the complex, across
 /// core types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ComplexCore<'a> {
+struct ComplexCore {
     /// Type letter of the complex (`P` of `PACC0`).
     complex: u8,
     cluster: usize,
     /// Type letter of the core itself (`M` of `MCPU2`).
     core_type: u8,
     core: usize,
-    /// The core's part of the name (`MCPU2`).
-    core_name: &'a str,
 }
 
-fn parse_complex_core(name: &str) -> Option<ComplexCore<'_>> {
+impl ComplexCore {
+    /// Name to show for the core. Where a chip has `M` cores, Apple sells
+    /// those as "Performance" and its `P` cores as "Super", so `PCPU0` and
+    /// `MCPU2` read `SCPU0` and `PCPU2`. The number stays the channel's.
+    fn display_name(&self, topology: &CpuTopology) -> String {
+        let letter = match self.core_type {
+            b'P' if topology.has_type(b'M') => 'S',
+            b'M' => 'P',
+            other => other as char,
+        };
+        format!("{letter}CPU{}", self.core)
+    }
+}
+
+fn parse_complex_core(name: &str) -> Option<ComplexCore> {
     let (complex_name, core_name) = name.split_once('_')?;
     let letter = |s: &str| s.bytes().next().filter(|b| CORE_TYPE_LETTERS.contains(b));
     let complex = letter(complex_name)?;
@@ -191,7 +203,6 @@ fn parse_complex_core(name: &str) -> Option<ComplexCore<'_>> {
         cluster,
         core_type,
         core,
-        core_name,
     })
 }
 
@@ -1972,7 +1983,7 @@ impl IOReportSampler {
             let mut pcpu_order: Vec<CpuCoreKey> = Vec::new();
             let mut seen_stats_keys: BTreeSet<CpuCoreKey> = BTreeSet::new();
             // Core names given by the state channels, where they tell the
-            // core types of a cluster apart (`PCPU1`, `MCPU2`).
+            // core types of a cluster apart (`SCPU1`, `PCPU2`).
             let mut stats_names: BTreeMap<CpuCoreKey, String> = BTreeMap::new();
 
             let mut ecpu_power: BTreeMap<CpuCoreKey, (String, f32)> = BTreeMap::new();
@@ -2010,7 +2021,7 @@ impl IOReportSampler {
                     if let Some(key) = stats_key {
                         if seen_stats_keys.insert(key) {
                             if let Some(c) = parse_complex_core(base_name) {
-                                stats_names.insert(key, c.core_name.to_string());
+                                stats_names.insert(key, c.display_name(&self.topology));
                             }
                             match key.kind {
                                 CpuKind::Efficiency => ecpu_order.push(key),
@@ -3216,9 +3227,14 @@ mod tests {
                 );
             }
         }
+        // Shown under the names the cores are sold by.
+        let topology = m6_topology();
+        let shown = M6_CORE_CHANNELS
+            .map(|name| parse_complex_core(name).unwrap().display_name(&topology))
+            .join(" ");
         assert_eq!(
-            parse_complex_core("PACC0_MCPU2").unwrap().core_name,
-            "MCPU2"
+            shown,
+            "ECPU0 ECPU1 ECPU2 ECPU3 ECPU4 ECPU5 SCPU0 SCPU1 PCPU2 PCPU3 PCPU4 PCPU5"
         );
         // Whole-complex channels and other chips' names are not cores of a
         // complex.
