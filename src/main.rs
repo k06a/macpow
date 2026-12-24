@@ -65,18 +65,19 @@ struct CliArgs {
 
     /// Dump every SMC key (name, type, decoded value, raw bytes) and exit.
     /// Output mirrors `iSMC raw` format for cross-reference. The bytes of
-    /// keys that identify this Mac (serial numbers) are printed as `xx`.
+    /// keys that identify this Mac, or are not known not to, are printed as
+    /// `xx`
     #[arg(long)]
     dump_smc: bool,
 
-    /// With --dump-smc: print the bytes of the keys that identify this Mac
-    /// too. Not for publishing
+    /// With --dump-smc: print the bytes of every key. Not for publishing
     #[arg(long, requires = "dump_smc")]
     unredacted: bool,
 
-    /// Write this Mac's diagnostics to DIR/<model>-<chip>-macOS-<version>/
-    /// (what --dump and --dump-smc print) and exit
-    #[arg(long, value_name = "DIR")]
+    /// Write an anonymous report on this Mac, made to be published, to
+    /// DIR/<model>-<chip>-macOS-<version>/ (what --dump and --dump-smc print)
+    /// and exit. DIR is the current directory if left out
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = ".")]
     report: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -115,11 +116,7 @@ fn main() -> Result<()> {
                  This Mac may not support the required IOReport channels."
             )
         })?;
-        let mut out = io::BufWriter::new(stdout().lock());
-        return dump_result(
-            ior.write_channels(&mut out),
-            "IOReport: no channels to dump",
-        );
+        return dump_result(dump_ioreport(&ior), "IOReport: no channels to dump");
     }
 
     if args.dump_smc {
@@ -653,18 +650,30 @@ fn run_tui(interval_ms: u64, dns_lookups: bool) -> Result<()> {
     Ok(())
 }
 
+/// Prints the IOReport channels, unless an identifier of this Mac is among
+/// them (none is known to be).
+fn dump_ioreport(ior: &macpow::ioreport::IOReportSampler) -> Result<usize> {
+    let mut text = Vec::new();
+    let written = ior.write_channels(&mut text)?;
+    diagnostics::ensure_anonymous("the dump", &text, &diagnostics::machine_identifiers())?;
+    let mut out = stdout().lock();
+    out.write_all(&text)?;
+    out.flush()?;
+    Ok(written)
+}
+
 /// Dump every SMC key in the same format as `iSMC raw`, so the output can be
 /// diffed against existing dumps in `dkorunic/iSMC/reports/`.
 ///
-/// The output is made to be published, so the keys that identify this Mac
-/// are printed without their bytes (`macpow::diagnostics`), unless
+/// The output is made to be published, so the keys that identify this Mac or
+/// may do so are printed without their bytes (`macpow::diagnostics`), unless
 /// `unredacted` asks for all of it.
 fn run_dump_smc(unredacted: bool) -> Result<()> {
     let mut smc =
         macpow::smc::SmcConnection::open().map_err(|e| anyhow::anyhow!("SMC open failed: {e}"))?;
     let mut entries = smc.dump_all();
     let blanked = if unredacted {
-        Vec::new()
+        diagnostics::Blanked::default()
     } else {
         diagnostics::redact(&mut entries, &diagnostics::machine_identifiers())
     };
@@ -675,9 +684,8 @@ fn run_dump_smc(unredacted: bool) -> Result<()> {
         // (Not `eprintln!`: it panics when stderr is closed.)
         let _ = writeln!(
             io::stderr(),
-            "macpow: the bytes of {} are left out: they identify this Mac \
-             (--unredacted prints them)",
-            blanked.join(", ")
+            "macpow: some bytes are left out: {} (--unredacted prints them)",
+            blanked.summary()
         );
     }
     dump_result(
@@ -693,16 +701,28 @@ fn run_report(dir: &Path) -> Result<()> {
     let report = diagnostics::write_report(dir)?;
     println!("{}", report.dir.display());
     let blanked = if report.blanked.is_empty() {
-        "no key had to be blanked".to_string()
+        "none had to be blanked".to_string()
     } else {
-        format!("bytes left out of {}", report.blanked.join(", "))
+        format!("blanked: {}", report.blanked.summary())
+    };
+    let searched = if report.identifiers.is_empty() {
+        "This Mac's own identifiers could not be read, so the files were not searched for them: \
+         look through them before you publish them."
+            .to_string()
+    } else {
+        format!(
+            "Searched both files for identifiers of this Mac ({}): none found.",
+            report.identifiers.join(", ")
+        )
     };
     let _ = writeln!(
         io::stderr(),
         "macpow: wrote ioreport.txt ({} channels) and smc.txt ({} keys; {blanked}).\n\
-         Searched both for {} identifiers of this Mac (serial numbers, hardware UUID): none found.\n\
-         The other payloads of smc.txt are written as the SMC returned them, decoded or not.",
-        report.channels, report.smc_keys, report.identifiers
+         {searched}\n\
+         To share it, attach both files to an issue or add the directory to dumps/ in a pull \
+         request: https://github.com/k06a/macpow",
+        report.channels,
+        report.smc_keys
     );
     Ok(())
 }

@@ -1,19 +1,20 @@
-//! What `macpow --dump-smc` and `macpow --report` may publish.
+//! What `macpow --dump`, `--dump-smc` and `--report` may publish.
 #![forbid(unsafe_code)]
 //!
 //! The dumps are made to be attached to public issues and kept in `dumps/`.
 //! The SMC holds things that identify one machine (the battery's serial
-//! number, as text, under two keys on the Mac this was written on), so its
-//! dump is redacted before it is printed:
+//! number, an attached charger's, the chip's ID), and every new model may add
+//! one under a key nobody has seen. So its dump is redacted before it is
+//! printed, and what is not known to be harmless counts as identifying:
 //!
 //! * the keys of [`SERIAL_KEYS`] always;
 //! * any other key whose bytes hold one of the identifiers this process can
-//!   read from the machine itself ([`machine_identifiers`]).
+//!   read from the machine itself ([`machine_identifiers`]);
+//! * any other key that has room for an identifier and is not in
+//!   [`REVIEWED_KEYS`] ([`may_identify`]).
 //!
-//! The second rule is what covers a model on which a serial number lives
-//! under another key. It cannot cover an identifier that is not in
-//! [`machine_identifiers`]: payloads nobody has decoded are printed as the
-//! SMC returned them.
+//! The finished text of either dump is then searched for the machine's
+//! identifiers once more, and is not printed if one is found.
 
 use crate::smc::RawSmcEntry;
 use crate::topology;
@@ -26,10 +27,41 @@ use std::path::{Path, PathBuf};
 /// battery's registry entry shows), `D1is`–`D4is` the charger's on that port
 /// (seen filled on a Mac18,1 with an Apple 70 W adapter). `RECI` reads like
 /// the chip's unique ID (ECID) and `D1UI`–`D4UI` like the ports' UUIDs: they
-/// differ on every machine dumped so far.
-pub const SERIAL_KEYS: [&str; 11] = [
-    "BMSN", "bey0", "D1is", "D2is", "D3is", "D4is", "RECI", "D1UI", "D2UI", "D3UI", "D4UI",
+/// differ on every machine dumped so far. So does `sPST`, four bytes without
+/// a pattern: too short for [`may_identify`], so it is named here.
+pub const SERIAL_KEYS: [&str; 12] = [
+    "BMSN", "bey0", "D1is", "D2is", "D3is", "D4is", "RECI", "D1UI", "D2UI", "D3UI", "D4UI", "sPST",
 ];
+
+/// Keys that have room for an identifier and were looked through in the dumps
+/// of `dumps/`: they hold counters, clocks, addresses, tables, or a name or
+/// number that belongs to a model. `#` stands for the number of a USB-C or
+/// MagSafe port.
+///
+/// A key is added here after its payload was looked at on at least one
+/// machine and says nothing about which machine that was. Payloads that
+/// differ between machines without an explanation (`KDD0`, `KDD1`, `BMDA`,
+/// `sEEC`) stay out, and so does the battery's date of manufacture (`BMDT`).
+#[rustfmt::skip]
+const REVIEWED_KEYS: &[&str] = &[
+    // Battery: gauge model, state, charge tables, lifetime counters.
+    "ACBI", "B0FG", "B0FH", "B0R1", "B0R2", "B0R3", "BAAC", "BACC", "BAST", "BDBI", "BFS0",
+    "BL0A", "BL0B", "BL0C", "BL0D", "BLTP", "BMDN", "BTRA", "BTTA", "BTVA", "BUPT", "BVCA",
+    "BVVA", "Bvta", "CHM2", "CHNC", "CMCR", "beq0", "beq8", "beqF", "bmA0", "bmA8", "bmAF",
+    "bmQ0", "bmS0", "bwM0", "bwN0",
+    // Ports: the charger's kind, model, versions, maker and power profiles.
+    "D#DE", "D#DP", "D#JD", "D#PM", "D#if", "D#ih", "D#ii", "D#im", "D#in", "D#lg",
+    // Clocks, and addresses that change with the system's version.
+    "AOPb", "CLBT", "CLKM", "CLKU", "CLKo", "CLSD", "CLSP", "CLWK", "LGDA", "LGDS", "MEST",
+    "ptdE",
+    // System: board name, versions, wake and energy counters, test patterns.
+    "EVPF", "MBSW", "MDSV", "MEPS", "MSXK", "MSXL", "MSXk", "MSXl", "MSxd", "MSxs", "RPlt",
+    "SATC", "SATa", "SATb", "SATc", "SATd", "SATe", "SMB0", "SMB1", "SMB2", "SMB3", "SMB4",
+    "zEAO", "zSAa", "zSBa", "zSDa", "zSEi", "zSEm", "zSEw", "zSLa", "zSPa",
+];
+
+/// SMC types that hold one measured number.
+const MEASUREMENT_TYPES: [&str; 3] = ["flt ", "ioft", "sp78"];
 
 /// Shorter than this, a value is found by accident in 3,700 payloads.
 const MIN_IDENTIFIER_BYTES: usize = 6;
@@ -78,13 +110,14 @@ impl Identifier {
 }
 
 /// The identifiers of this machine that can be read without privileges: its
-/// serial number, its hardware UUID (as text and as its 16 bytes) and the
-/// battery's serial number. Whatever cannot be read is left out.
+/// serial number, its hardware UUID (as text and as its 16 bytes), the
+/// battery's serial number and the MAC addresses of its network ports (as
+/// text and as their 6 bytes). Whatever cannot be read is left out.
 pub fn machine_identifiers() -> Vec<Identifier> {
     let platform = |key| topology::registry_string("IOPlatformExpertDevice", key);
     let uuid = platform("IOPlatformUUID");
     let uuid_bytes = uuid.as_deref().and_then(uuid_bytes);
-    [
+    let mut found: Vec<Identifier> = [
         platform("IOPlatformSerialNumber").and_then(|s| Identifier::new("the serial number", s)),
         uuid.and_then(|s| Identifier::new("the hardware UUID", s)),
         uuid_bytes.and_then(|b| Identifier::new("the hardware UUID", b)),
@@ -93,7 +126,41 @@ pub fn machine_identifiers() -> Vec<Identifier> {
     ]
     .into_iter()
     .flatten()
-    .collect()
+    .collect();
+    let ports = crate::process_utils::command_output_timeout(
+        "/usr/sbin/networksetup",
+        &["-listallhardwareports"],
+        std::time::Duration::from_secs(5),
+    );
+    if let Some(ports) = ports {
+        found.extend(mac_identifiers(&String::from_utf8_lossy(&ports.stdout)));
+    }
+    found
+}
+
+/// The MAC addresses that `networksetup -listallhardwareports` lists, each as
+/// text and as its bytes. One that is mostly zeros is left out: small
+/// counters look the same.
+fn mac_identifiers(hardware_ports: &str) -> Vec<Identifier> {
+    let mut found = Vec::new();
+    for line in hardware_ports.lines() {
+        let Some(text) = line.trim().strip_prefix("Ethernet Address:") else {
+            continue;
+        };
+        let text = text.trim();
+        let bytes: Option<Vec<u8>> = text
+            .split(':')
+            .map(|pair| u8::from_str_radix(pair, 16).ok())
+            .collect();
+        let Some(bytes) = bytes.filter(|b| b.len() == 6) else {
+            continue;
+        };
+        if bytes.iter().filter(|b| **b != 0).count() >= 4 {
+            found.extend(Identifier::new("a MAC address", text));
+            found.extend(Identifier::new("a MAC address", bytes));
+        }
+    }
+    found
 }
 
 /// The 16 bytes of a UUID written as `A40C77BD-24A6-...`.
@@ -108,16 +175,71 @@ fn uuid_bytes(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Takes out the payload of every entry that identifies the machine (see
-/// the module documentation) and returns the keys it did that to.
-pub fn redact(entries: &mut [RawSmcEntry], identifiers: &[Identifier]) -> Vec<String> {
-    let mut blanked = Vec::new();
+/// Whether a payload could identify the machine as far as anyone knows: it is
+/// long enough for that, it is not a measurement, it is not empty, and its
+/// key is not one of [`REVIEWED_KEYS`].
+pub fn may_identify(entry: &RawSmcEntry) -> bool {
+    let payload = entry.payload();
+    let empty = payload.iter().all(|b| *b == 0) || payload.iter().all(|b| *b == 0xff);
+    payload.len() >= MIN_IDENTIFIER_BYTES
+        && !empty
+        && !MEASUREMENT_TYPES.contains(&entry.data_type.as_str())
+        && !is_reviewed(&entry.key)
+}
+
+fn is_reviewed(key: &str) -> bool {
+    // `D1in` and `D4in` are one entry of the list, `D#in`.
+    let port_key = match key.as_bytes() {
+        [b'D', b'1'..=b'9', _, _] => key.get(2..).map(|rest| format!("D#{rest}")),
+        _ => None,
+    };
+    REVIEWED_KEYS.contains(&port_key.as_deref().unwrap_or(key))
+}
+
+/// The SMC keys whose payload was taken out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Blanked {
+    /// Listed in [`SERIAL_KEYS`], or holding an identifier of this machine.
+    pub identifying: Vec<String>,
+    /// Not known to be harmless ([`may_identify`]).
+    pub unknown: Vec<String>,
+}
+
+impl Blanked {
+    pub fn is_empty(&self) -> bool {
+        self.identifying.is_empty() && self.unknown.is_empty()
+    }
+
+    /// The keys and why they were blanked, for a message.
+    pub fn summary(&self) -> String {
+        let part = |keys: &[String], why: &str| {
+            (!keys.is_empty()).then(|| format!("{} ({why})", keys.join(", ")))
+        };
+        [
+            part(&self.identifying, "identify this Mac"),
+            part(&self.unknown, "not known to be harmless"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ")
+    }
+}
+
+/// Takes out the payload of every entry that identifies the machine or may
+/// do so (see the module documentation) and returns the keys it did that to.
+pub fn redact(entries: &mut [RawSmcEntry], identifiers: &[Identifier]) -> Blanked {
+    let mut blanked = Blanked::default();
     for entry in entries {
         let listed = SERIAL_KEYS.contains(&entry.key.as_str());
         if listed || identifiers.iter().any(|id| id.is_in(entry.payload())) {
-            entry.redact();
-            blanked.push(entry.key.clone());
+            blanked.identifying.push(entry.key.clone());
+        } else if may_identify(entry) {
+            blanked.unknown.push(entry.key.clone());
+        } else {
+            continue;
         }
+        entry.redact();
     }
     blanked
 }
@@ -185,10 +307,17 @@ pub struct Report {
     pub dir: PathBuf,
     pub channels: usize,
     pub smc_keys: usize,
-    /// SMC keys whose payload was taken out.
-    pub blanked: Vec<String>,
-    /// How many identifiers of the machine the result was searched for.
-    pub identifiers: usize,
+    pub blanked: Blanked,
+    /// The identifiers of the machine that the result was searched for, by
+    /// what they are.
+    pub identifiers: Vec<&'static str>,
+}
+
+/// What the identifiers are, each kind once.
+fn kinds(identifiers: &[Identifier]) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = identifiers.iter().map(|id| id.what).collect();
+    kinds.dedup();
+    kinds
 }
 
 /// Writes the dumps of this machine to `parent/<machine_label>/`:
@@ -217,13 +346,7 @@ pub fn write_report(parent: &Path) -> Result<Report> {
     let smc_keys = write_smc_entries(&mut smc_text, &entries)?;
 
     for (name, text) in [("ioreport.txt", &ioreport), ("smc.txt", &smc_text)] {
-        if let Some(found) = find_identifier(&String::from_utf8_lossy(text), &identifiers) {
-            bail!(
-                "{name} would contain {found} of this Mac; nothing was written. \
-                 Please report this (without the value) at \
-                 https://github.com/k06a/macpow/issues"
-            );
-        }
+        ensure_anonymous(name, text, &identifiers)?;
     }
 
     let dir = parent.join(machine_label());
@@ -237,8 +360,20 @@ pub fn write_report(parent: &Path) -> Result<Report> {
         channels,
         smc_keys,
         blanked,
-        identifiers: identifiers.len(),
+        identifiers: kinds(&identifiers),
     })
+}
+
+/// Fails if the finished dump `text` holds an identifier of the machine.
+pub fn ensure_anonymous(name: &str, text: &[u8], identifiers: &[Identifier]) -> Result<()> {
+    if let Some(found) = find_identifier(&String::from_utf8_lossy(text), identifiers) {
+        bail!(
+            "{name} would contain {found} of this Mac; nothing was written. \
+             Please report this (without the value) at \
+             https://github.com/k06a/macpow/issues"
+        );
+    }
+    Ok(())
 }
 
 /// The first identifier found in `text`, by what it is.
@@ -291,7 +426,11 @@ mod tests {
             entry("PSTR", "flt ", &[0x00, 0x00, 0x20, 0x41]),
         ];
         let blanked = redact(&mut entries, &[serial.clone(), uuid.clone()]);
-        assert_eq!(blanked, ["BMSN", "D4is", "zSNx", "zSNl", "zUID"]);
+        assert_eq!(
+            blanked.identifying,
+            ["BMSN", "D4is", "zSNx", "zSNl", "zUID"]
+        );
+        assert!(blanked.unknown.is_empty(), "{blanked:?}");
 
         let text = dump(&entries);
         assert_eq!(
@@ -311,6 +450,87 @@ mod tests {
             .filter(|e| e.redacted)
             .all(|e| e.bytes == [0; 32]));
         assert_eq!(find_identifier(&text, &[serial, uuid]), None);
+    }
+
+    #[test]
+    fn a_payload_nobody_has_looked_at_is_blanked() {
+        let mut entries = [
+            // A serial number under a key of a future model, as text, as a
+            // number, and on a port no Mac had so far.
+            entry("zNEW", "ch8*", b"C0000000001\0"),
+            entry("NEWI", "ui64", &[1, 2, 3, 4, 5, 6, 7, 8]),
+            entry("D5is", "ch8*", b"C0000000001\0"),
+            // Looked at, on whichever port.
+            entry("D4in", "ch8*", b"70W USB-C Power Adapter \0"),
+            entry("D5in", "ch8*", b"70W USB-C Power Adapter \0"),
+            // Nothing in it, too short, or a measurement.
+            entry("zEMP", "hex_", &[0; 16]),
+            entry("zFFF", "hex_", &[0xff; 16]),
+            entry("zSHT", "ui32", &[1, 2, 3, 4]),
+            entry("zMEA", "ioft", &[1, 2, 3, 4, 5, 6, 7, 8]),
+        ];
+        let blanked = redact(&mut entries, &[]);
+        assert_eq!(blanked.unknown, ["zNEW", "NEWI", "D5is"]);
+        assert!(blanked.identifying.is_empty(), "{blanked:?}");
+        assert_eq!(
+            blanked.summary(),
+            "zNEW, NEWI, D5is (not known to be harmless)"
+        );
+    }
+
+    #[test]
+    fn mac_addresses_are_read_from_the_list_of_hardware_ports() {
+        let ports = "\nHardware Port: Wi-Fi\nDevice: en0\nEthernet Address: 02:1a:2b:3c:4d:5e\n\
+                     \nHardware Port: Bridge\nDevice: bridge0\nEthernet Address: 02:00:00:00:00:01\n\
+                     \nHardware Port: X\nDevice: x0\nEthernet Address: N/A\n";
+        let ids = mac_identifiers(ports);
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(kinds(&ids), ["a MAC address"]);
+        let found = Some("a MAC address");
+        assert_eq!(find_identifier("(bytes 00 02 1a 2b 3c 4d 5e)", &ids), found);
+        assert_eq!(find_identifier("(bytes 5e 4d 3c 2b 1a 02)", &ids), found);
+        assert_eq!(find_identifier("en0 02:1A:2B:3C:4D:5E", &ids), found);
+        assert_eq!(find_identifier("(bytes 02 00 00 00 00 01)", &ids), None);
+    }
+
+    /// The dumps kept in the repository hold nothing that this version would
+    /// blank: they may come from an older one, or be put together by hand.
+    #[test]
+    fn the_dumps_in_the_repository_are_anonymous() {
+        let dumps = Path::new(env!("CARGO_MANIFEST_DIR")).join("dumps");
+        let Ok(machines) = std::fs::read_dir(&dumps) else {
+            // (The published crate comes without them.)
+            return;
+        };
+        let mut checked = 0;
+        for machine in machines {
+            let path = machine.unwrap().path().join("smc.txt");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                // `  KEY_  [type]  value (bytes 00 11 ...)`
+                let bytes = line.rsplit_once("(bytes ").expect(line).1;
+                let bytes = bytes.trim_end_matches(')');
+                if bytes.is_empty() || bytes.contains("xx") {
+                    continue;
+                }
+                let payload: Vec<u8> = bytes
+                    .split(' ')
+                    .map(|b| u8::from_str_radix(b, 16).expect(line))
+                    .collect();
+                let read = entry(&line[2..6], &line[9..13], &payload);
+                let empty = payload.iter().all(|b| *b == 0);
+                assert!(
+                    !may_identify(&read) && (empty || !SERIAL_KEYS.contains(&read.key.as_str())),
+                    "{}: {} has to be blanked",
+                    path.display(),
+                    read.key
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000, "only {checked} keys in {}", dumps.display());
     }
 
     #[test]

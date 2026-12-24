@@ -7,7 +7,7 @@
 #
 # and then looks for this Mac's own identifiers in what was written, a second
 # time and by other means than macpow itself: with `ioreg` and `grep`, and
-# for the MAC addresses too, which macpow does not look for. It exits with 1,
+# for an attached charger too, which macpow does not look for. It exits with 1,
 # naming the places, if one is there: do not publish the directory then.
 #
 # Usage: dumps/collect.sh [path/to/macpow]
