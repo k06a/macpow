@@ -2184,12 +2184,13 @@ impl Sampler {
             initial_metrics.display.preset_max_edr_headroom = p.max_edr_headroom;
         }
         let shared = Arc::new(Mutex::new(initial_metrics));
+        let topology = crate::topology::CpuTopology::read();
         let static_snapshot = StaticSnapshot {
             gpu_cores,
             dram_gb,
             ssd_model,
-            cpu_tier_names: crate::topology::tier_names().to_vec(),
-            cpu_high_tier: crate::topology::CpuTopology::read().high_tier_mask(),
+            cpu_tier_names: crate::topology::tier_names(&topology).to_vec(),
+            cpu_high_tier: topology.high_tier_mask(),
         };
         let stop = Arc::new(StopSignal::default());
         let mut handles = Vec::new();

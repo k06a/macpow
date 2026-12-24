@@ -856,8 +856,23 @@ impl SmcConnection {
     /// `Keyboard LED`, `Speaker Amps`) for Kirchhoff decomposition of `PSTR`.
     pub fn read_power_rails(&mut self) -> crate::types::SmcRails {
         let soc_vrm_w = self.read_first_pos(&["PSVR"]);
-        let mvr_3v8_w = self.read_first_pos(&["P3F2", "PMVC", "PMVR"]);
-        let pmic_master_w = self.read_first_pos(&["PPMC", "PPMR"]);
+        let mut mvr_3v8_w = self.read_first_pos(&["P3F2", "PMVC"]);
+        let mut pmic_master_w = self.read_first_pos(&["PPMC"]);
+        let mut pmic_behind_3v8 = false;
+        if mvr_3v8_w == 0.0 {
+            let rail_w = self.read_first_pos(&["PMVR"]);
+            if pmic_master_w == 0.0 {
+                pmic_master_w = self.read_first_pos(&["PPMR"]);
+                pmic_behind_3v8 = rail_w > 0.0 && pmic_master_w > 0.0;
+            }
+            mvr_3v8_w = if pmic_behind_3v8 {
+                past_pmic_w(rail_w, pmic_master_w)
+            } else {
+                rail_w
+            };
+        } else if pmic_master_w == 0.0 {
+            pmic_master_w = self.read_first_pos(&["PPMR"]);
+        }
         let pmic_slave_w = self.read_first_pos(&["PPSC"]);
         let vrm_input_w = soc_vrm_w + mvr_3v8_w + pmic_master_w + pmic_slave_w;
 
@@ -883,6 +898,7 @@ impl SmcConnection {
         crate::types::SmcRails {
             soc_vrm_w,
             mvr_3v8_w,
+            pmic_behind_3v8,
             pmic_master_w,
             pmic_slave_w,
             vrm_input_w,
@@ -916,6 +932,14 @@ impl SmcConnection {
     }
 }
 
+/// What the 3.8 V rail (`PMVR`) delivers besides the primary PMIC (`PPMR`)
+/// it feeds. The two are in series: on an M6 they read 20.0 W and 18.3 W while
+/// the whole Mac drew 24.5 W, so adding them would count the PMIC twice. The
+/// keys are not read at one instant, so the PMIC can briefly read more.
+fn past_pmic_w(rail_w: f32, pmic_w: f32) -> f32 {
+    (rail_w - pmic_w).max(0.0)
+}
+
 impl Drop for SmcConnection {
     fn drop(&mut self) {
         // SAFETY: `self.conn` came from `IOServiceOpen` in `open`, is owned
@@ -932,6 +956,16 @@ mod tests {
 
     // Payload bytes in these tests were captured with `macpow --dump-smc` on a
     // MacBook Pro Mac17,7 (M5 Max).
+
+    #[test]
+    fn a_pmic_behind_the_3v8_rail_is_counted_once() {
+        // M6 (Mac18,1) under load: the regulators take in what the rail does.
+        let (rail_w, pmic_w) = (20.0, 18.3);
+        let input = past_pmic_w(rail_w, pmic_w) + pmic_w;
+        assert!((input - rail_w).abs() < 1e-4);
+        // Read apart during a load step.
+        assert_eq!(past_pmic_w(18.0, 18.3), 0.0);
+    }
 
     #[test]
     fn stale_temperature_stands_in_for_a_missed_read_only_for_a_while() {

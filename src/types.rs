@@ -573,6 +573,9 @@ pub struct SmcRails {
     pub soc_vrm_w: f32,
     /// 3.8V main feeder / MVR rail (`P3F2` / `PMVC` / `PMVR`, watts).
     pub mvr_3v8_w: f32,
+    /// The primary PMIC is fed by the 3.8 V rail (`PMVR` / `PPMR` Macs):
+    /// `mvr_3v8_w` then holds only what the rail delivers past that PMIC.
+    pub pmic_behind_3v8: bool,
     /// Primary / Master PMIC input (`PPMC` / `PPMR`, watts).
     pub pmic_master_w: f32,
     /// Secondary / Slave PMIC input (`PPSC`, watts).

@@ -32,7 +32,9 @@ pub struct TopoCpu {
 ///
 /// macpow keeps two tiers for display: the top tier (`pcpu_cluster`, every
 /// device-tree `P` cluster) and everything below it (`ecpu_clusters`, the `E`
-/// and `M` clusters).
+/// and `M` clusters). Power is metered per cluster, so a cluster is never
+/// split between them: the M6's Performance (`M`) cores sit in one cluster
+/// with its Super (`P`) cores and belong to the top tier with them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     Low,
@@ -83,6 +85,24 @@ impl CpuTopology {
         }
     }
 
+    /// Whether the chip has cores of the device-tree type `cluster_type`.
+    pub fn has_type(&self, cluster_type: u8) -> bool {
+        self.cpus.iter().any(|c| c.cluster_type == cluster_type)
+    }
+
+    /// Rank of the fastest core type that shares a cluster with cores of type
+    /// `cluster_type`; the type's own rank where it has clusters to itself.
+    fn cluster_rank(&self, cluster_type: u8) -> u8 {
+        let same_type = |c: &&TopoCpu| c.cluster_type.eq_ignore_ascii_case(&cluster_type);
+        self.cpus
+            .iter()
+            .filter(same_type)
+            .flat_map(|own| self.cpus.iter().filter(|c| c.cluster == own.cluster))
+            .map(|c| Self::core_type_rank(c.cluster_type))
+            .max()
+            .unwrap_or_else(|| Self::core_type_rank(cluster_type))
+    }
+
     fn top_rank(&self) -> Option<u8> {
         self.cpus
             .iter()
@@ -92,10 +112,11 @@ impl CpuTopology {
 
     /// Classifies a core-type letter (`b'L'`, `b'E'`, `b'M'`, `b'P'`, `b'S'`, `b'U'`)
     /// into `Tier::High` (the fastest tier present on this SoC) or `Tier::Low`
-    /// (all tiers below the fastest tier). When the device tree could not be read,
+    /// (all tiers below the fastest tier). A type that shares its cluster with
+    /// the fastest one is `Tier::High` too. When the device tree could not be read,
     /// `P`/`S`/`U`/`X` map to `Tier::High` and `L`/`E`/`M` map to `Tier::Low`.
     pub fn tier_for_letter(&self, cluster_type: u8) -> Tier {
-        let rank = Self::core_type_rank(cluster_type);
+        let rank = self.cluster_rank(cluster_type);
         if let Some(max_rank) = self.top_rank() {
             if rank >= max_rank {
                 Tier::High
@@ -156,23 +177,44 @@ impl CpuTopology {
 /// Marketing names of macpow's two CPU tiers as `[low, high]`, taken from
 /// `hw.perflevelN.name` (level 0 is the fastest). `["Efficiency",
 /// "Performance"]` on M1–M4 and base M5, `["Performance", "Super"]` on M5
-/// Pro/Max. With three levels the two slower ones share the low tier.
-pub fn tier_names() -> [String; 2] {
+/// Pro/Max, `["Efficiency", "Performance+Super"]` on M6, whose two faster
+/// levels share a cluster.
+pub fn tier_names(topology: &CpuTopology) -> [String; 2] {
     let fallback = || ["Efficiency".to_string(), "Performance".to_string()];
-    let levels = sysctl_u32("hw.nperflevels").unwrap_or(0);
-    if levels < 2 {
+    let count = sysctl_u32("hw.nperflevels").unwrap_or(0);
+    if count < 2 {
         return fallback();
     }
-    let names: Vec<String> = (0..levels)
-        .filter_map(|i| sysctl_string(&format!("hw.perflevel{i}.name")))
-        .filter(|s| !s.is_empty())
+    let levels: Vec<(String, usize)> = (0..count)
+        .filter_map(|i| {
+            let name = sysctl_string(&format!("hw.perflevel{i}.name"))?;
+            let cpus = sysctl_u32(&format!("hw.perflevel{i}.logicalcpu_max")).unwrap_or(0);
+            Some((name, cpus as usize))
+        })
+        .filter(|(name, _)| !name.is_empty())
         .collect();
-    if names.len() != levels as usize {
+    if levels.len() != count as usize {
         return fallback();
     }
-    // Slowest first inside the low tier, e.g. "Efficiency+Performance".
-    let low: Vec<&str> = names[1..].iter().rev().map(|s| s.as_str()).collect();
-    [low.join("+"), names[0].clone()]
+    let high_cpus = topology.high_tier_mask().iter().filter(|h| **h).count();
+    group_level_names(&levels, high_cpus)
+}
+
+/// Join the names of the performance levels (fastest first, each with its
+/// number of CPUs) into `[low, high]`. The top tier takes the levels that make
+/// up its `high_cpus` CPUs. If no number of levels does (the topology could
+/// not be read), it takes the fastest level alone.
+fn group_level_names(levels: &[(String, usize)], high_cpus: usize) -> [String; 2] {
+    let high_levels = (1..levels.len())
+        .find(|&n| levels[..n].iter().map(|(_, cpus)| cpus).sum::<usize>() == high_cpus)
+        .unwrap_or(1);
+    // Slowest first inside a tier, e.g. "Performance+Super".
+    let join = |levels: &[(String, usize)]| {
+        let names: Vec<&str> = levels.iter().rev().map(|(name, _)| name.as_str()).collect();
+        names.join("+")
+    };
+    let (high, low) = levels.split_at(high_levels.min(levels.len()));
+    [join(low), join(high)]
 }
 
 /// Major version of the running macOS (`27` for 27.0.1).
@@ -452,6 +494,47 @@ mod tests {
             t.clusters(),
             vec![(Tier::Low, 0), (Tier::Low, 1), (Tier::High, 0)]
         );
+    }
+
+    /// Mac18,5 (M6): `cluster-type` of cpu0–11 is `EEEEEEPPMMMM`, and IOReport
+    /// knows two CPU complexes, `EACC` and `PACC0`.
+    #[test]
+    fn m6_performance_cores_share_the_top_tier_with_super() {
+        let t = topo(&[(0, b'E', 6), (1, b'P', 2), (1, b'M', 4)]);
+        assert_eq!(t.clusters(), vec![(Tier::Low, 0), (Tier::High, 0)]);
+        let mask = t.high_tier_mask();
+        assert!(mask[..6].iter().all(|h| !h));
+        assert!(mask[6..].iter().all(|h| *h));
+        assert_eq!(t.tier_for_letter(b'E'), Tier::Low);
+        assert_eq!(t.tier_for_letter(b'M'), Tier::High);
+        assert_eq!(t.tier_for_letter(b'P'), Tier::High);
+        assert_eq!(t.low_tier_type(), Some(b'E'));
+    }
+
+    #[test]
+    fn level_names_follow_the_tier_split() {
+        let levels = |l: &[(&str, usize)]| -> Vec<(String, usize)> {
+            l.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+        };
+        let m6 = levels(&[("Super", 2), ("Performance", 4), ("Efficiency", 6)]);
+        assert_eq!(
+            group_level_names(&m6, 6),
+            ["Efficiency", "Performance+Super"]
+        );
+        // Three levels with a cluster each: the two slower ones share a tier.
+        assert_eq!(
+            group_level_names(&m6, 2),
+            ["Efficiency+Performance", "Super"]
+        );
+        // Topology not read.
+        assert_eq!(
+            group_level_names(&m6, 0),
+            ["Efficiency+Performance", "Super"]
+        );
+        let m5_max = levels(&[("Super", 6), ("Performance", 12)]);
+        assert_eq!(group_level_names(&m5_max, 6), ["Performance", "Super"]);
+        let m1 = levels(&[("Performance", 4), ("Efficiency", 4)]);
+        assert_eq!(group_level_names(&m1, 4), ["Efficiency", "Performance"]);
     }
 
     #[test]

@@ -1726,7 +1726,11 @@ pub fn build_visible_rows(
                 if r3v8_w > 0.0 {
                     sub.push((
                         "vrm_3v8",
-                        format!("3.8V Feeder ({r3v8_w:.1}W in)"),
+                        if m.smc_rails.pmic_behind_3v8 {
+                            format!("3.8V Feeder, other loads ({r3v8_w:.1}W in)")
+                        } else {
+                            format!("3.8V Feeder ({r3v8_w:.1}W in)")
+                        },
                         r3v8_w,
                         r3v8_w * vrm_share,
                         session.vrm_stage_loss_wh(m, |c| c.vrm_3v8_wh),
@@ -1736,7 +1740,11 @@ pub fn build_visible_rows(
                 if ppmc_w > 0.0 {
                     sub.push((
                         "vrm_ppmc",
-                        format!("Primary PMIC (PPMC · {ppmc_w:.1}W in)"),
+                        if m.smc_rails.pmic_behind_3v8 {
+                            format!("Primary PMIC (PPMR · {ppmc_w:.1}W in)")
+                        } else {
+                            format!("Primary PMIC (PPMC · {ppmc_w:.1}W in)")
+                        },
                         ppmc_w,
                         ppmc_w * vrm_share,
                         session.vrm_stage_loss_wh(m, |c| c.vrm_ppmc_wh),
