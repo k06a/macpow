@@ -1,0 +1,51 @@
+Energy Model                                                  PCIe Port 0 Energy             uJ       0
+Energy Model                                                  PCIe Port 2 Energy             uJ       0
+Energy Model                                                  apciec1 Energy                 uJ       0
+Energy Model                                                  apciec0 Energy                 uJ       0
+Energy Model                                                  apciec3 Energy                 uJ       0
+Energy Model                                                  GPU Energy                     nJ       52188494257
+CPU Stats            CPU Core Performance States              EACC_ECPU0                     24Mticks states[8]: IDLE=50007769492 V0P6=3219474865 V1P5=394650963 V2P4=454043221 V3P3=267874055 V4P2=235597973 V5P1=302354491 V6P0=14141178734
+CPU Stats            CPU Core Performance States              EACC_ECPU1                     24Mticks states[8]: IDLE=51587754645 V0P6=2061143023 V1P5=287562215 V2P4=351390422 V3P3=208264841 V4P2=189764456 V5P1=247547054 V6P0=14089517137
+CPU Stats            CPU Core Performance States              EACC_ECPU2                     24Mticks states[8]: IDLE=53223609986 V0P6=1108664056 V1P5=187757822 V2P4=232151067 V3P3=134977735 V4P2=129542952 V5P1=176029931 V6P0=13830210244
+CPU Stats            CPU Core Performance States              EACC_ECPU3                     24Mticks states[8]: IDLE=54105641328 V0P6=646452691 V1P5=118405878 V2P4=149000846 V3P3=83834496 V4P2=86044513 V5P1=121354268 V6P0=13712209773
+CPU Stats            CPU Core Performance States              EACC_ECPU4                     24Mticks states[8]: IDLE=54701649031 V0P6=298584676 V1P5=74259854 V2P4=98969821 V3P3=54678753 V4P2=61015221 V5P1=92869952 V6P0=13640916485
+CPU Stats            CPU Core Performance States              EACC_ECPU5                     24Mticks states[8]: IDLE=54931328038 V0P6=203464502 V1P5=56251507 V2P4=75899108 V3P3=44124542 V4P2=50883192 V5P1=77453214 V6P0=13583539689
+CPU Stats            CPU Core Performance States              PACC0_PCPU0                    24Mticks states[21]: IDLE=52919261757 V0P19=766584392 V1P18=374484783 V2P17=539825952 V3P16=544413992 V4P15=489517859 V5P14=629929416 V6P13=658319148 V7P12=1001885229 V8P11=1448082979 V9P10=2595477128 V10P9=2450455872 V11P8=603892364 V12P7=28097433 V13P6=14948297 V14P5=52035522 V15P4=70184494 V16P3=329356092 V17P2=405578317 V18P1=78267448 V19P0=3022345506
+CPU Stats            CPU Core Performance States              PACC0_PCPU1                    24Mticks states[21]: IDLE=53096639746 V0P19=763701959 V1P18=349015401 V2P17=498301644 V3P16=524638969 V4P15=476119263 V5P14=619469713 V6P13=648459876 V7P12=992488662 V8P11=1443340734 V9P10=2593333425 V10P9=2447407416 V11P8=591499088 V12P7=28097433 V13P6=14948297 V14P5=52027251 V15P4=70124790 V16P3=329332620 V17P2=397514186 V18P1=78264435 V19P0=3008219072
+CPU Stats            CPU Core Performance States              PACC0_MCPU2                    24Mticks states[21]: IDLE=54750528816 V0P19=747610421 V1P18=322033682 V2P17=404916947 V3P16=467726661 V4P15=431947606 V5P14=574880165 V6P13=613742111 V7P12=958164038 V8P11=1410819340 V9P10=2559452563 V10P9=2418197588 V11P8=547401091 V12P7=28021751 V13P6=14928148 V14P5=51777304 V15P4=69837996 V16P3=327979304 V17P2=350908653 V18P1=78016881 V19P0=1894052914
+CPU Stats            CPU Core Performance States              PACC0_MCPU3                    24Mticks states[21]: IDLE=54976788753 V0P19=747530982 V1P18=321013414 V2P17=397004345 V3P16=460429085 V4P15=429449104 V5P14=571868038 V6P13=609972824 V7P12=954822839 V8P11=1408641221 V9P10=2557144873 V10P9=2415167947 V11P8=543145692 V12P7=28018890 V13P6=14914394 V14P5=51737540 V15P4=69542288 V16P3=327939056 V17P2=342550756 V18P1=77886071 V19P0=1717375868
+CPU Stats            CPU Core Performance States              PACC0_MCPU4                    24Mticks states[21]: IDLE=55065110260 V0P19=747545255 V1P18=319947263 V2P17=393755846 V3P16=459066051 V4P15=428208964 V5P14=570267325 V6P13=608861129 V7P12=953557658 V8P11=1407335805 V9P10=2555565331 V10P9=2413443636 V11P8=541181293 V12P7=28053703 V13P6=14908254 V14P5=51772544 V15P4=69450641 V16P3=327697250 V17P2=340214809 V18P1=77898132 V19P0=1649102830
+CPU Stats            CPU Core Performance States              PACC0_MCPU5                    24Mticks states[21]: IDLE=55109731627 V0P19=747464790 V1P18=319729337 V2P17=391800221 V3P16=458164327 V4P15=427549363 V5P14=569660555 V6P13=607712658 V7P12=952576238 V8P11=1406156551 V9P10=2554969288 V10P9=2412878626 V11P8=539722033 V12P7=28050241 V13P6=14916746 V14P5=51745413 V15P4=69496997 V16P3=327661997 V17P2=338607753 V18P1=77957286 V19P0=1616391932
+GPU Stats            GPU Performance States                   GPUPH                          24Mticks states[16]: OFF=67520244324 P1=1459357210 P2=16663102 P3=10232490 P4=4277184 P5=2281282 P6=1644389 P7=741239 P8=507909 P9=347884 P10=478978 P11=221037 P12=367516 P13=1983258 P14=0 P15=0
+backlight report     playback backlight factors report        MIE factor                              0
+backlight report     playback backlight factors report        DPB factor                              65536
+backlight report     brightness report                        MicroAmps value                         3199
+backlight report     brightness report                        MilliNits value                         381794
+backlight report     brightness report                        UncalMilliNits value                    140000
+backlight report     brightness report                        UserBrightness value                    32768
+backlight report     brightness report                        RawBrightness value                     1488
+PMP                  Energy                                   EACC0                          events   states[32]:  0.250W=1130395  0.500W=277330  0.750W=179813  1.000W=49662  1.250W=30619  1.500W=24206  1.750W=23608  2.000W=25582  2.250W=32111  2.500W=47987  2.750W=44045  3.000W=36393  3.250W=58398  3.500W=231197  3.750W=930888  4.000W=322485  4.250W=248739  4.500W=265113  4.750W=195349  5.000W=75720  5.250W=90  5.500W=0  5.750W=0  6.000W=0  6.250W=0  6.500W=0  6.750W=0  7.000W=0  7.250W=0  7.500W=0  7.750W=0  8.000W=0
+PMP                  Energy                                   EACC0 SRAM                     events   states[32]:  0.062W=1108469  0.124W=356769  0.186W=137448  0.248W=52235  0.310W=34046  0.372W=32696  0.434W=41952  0.496W=53904  0.558W=129675  0.620W=380018  0.682W=716088  0.744W=372654  0.806W=310146  0.868W=199557  0.930W=113635  0.992W=77201  1.054W=58748  1.116W=36596  1.178W=16773  1.240W=1120  1.302W=0  1.364W=0  1.426W=0  1.488W=0  1.550W=0  1.612W=0  1.674W=0  1.736W=0  1.798W=0  1.860W=0  1.922W=0  1.984W=0
+PMP                  Energy                                   PACC0                          events   states[32]:    1W=741614    2W=77425    3W=58608    4W=128178    5W=105204    6W=75923    7W=158436    8W=209907    9W=60556   10W=63404   11W=88475   12W=69847   13W=86594   14W=114008   15W=100329   16W=192410   17W=47660   18W=34277   19W=181265   20W=265381   21W=132479   22W=226891   23W=98206   24W=37130   25W=54310   26W=39811   27W=18871   28W=38498   29W=107591   30W=118816   31W=62041   32W=41443
+PMP                  Energy                                   PACC0 SRAM                     events   states[32]:  0.125W=726826  0.250W=62630  0.375W=73464  0.500W=152529  0.625W=127575  0.750W=144292  0.875W=210987  1.000W=81921  1.125W=77551  1.250W=82537  1.375W=52759  1.500W=89594  1.625W=140724  1.750W=63666  1.875W=51122  2.000W=160982  2.125W=117878  2.250W=244271  2.375W=257372  2.500W=249396  2.625W=167652  2.750W=152505  2.875W=160434  3.000W=80357  3.125W=44557  3.250W=26106  3.375W=15384  3.500W=9491  3.625W=5494  3.750W=3242  3.875W=1524  4.000W=766
+PMP                  Energy                                   AGX                            events   states[32]:    1W=166004    2W=55800    3W=30454    4W=3171    5W=1170    6W=494    7W=234    8W=173    9W=99   10W=52   11W=28   12W=28   13W=34   14W=17   15W=23   16W=13   17W=19   18W=8   19W=6   20W=4   21W=7   22W=0   23W=0   24W=0   25W=0   26W=0   27W=0   28W=0   29W=0   30W=0   31W=0   32W=0
+PMP                  Energy                                   AGX SRAM                       events   states[32]:  0.125W=257838  0.250W=0  0.375W=0  0.500W=0  0.625W=0  0.750W=0  0.875W=0  1.000W=0  1.125W=0  1.250W=0  1.375W=0  1.500W=0  1.625W=0  1.750W=0  1.875W=0  2.000W=0  2.125W=0  2.250W=0  2.375W=0  2.500W=0  2.625W=0  2.750W=0  2.875W=0  3.000W=0  3.125W=0  3.250W=0  3.375W=0  3.500W=0  3.625W=0  3.750W=0  3.875W=0  4.000W=0
+CLPC                 Energy Counters                          CPU Energy                     nJ       14975298913335
+CLPC                 Energy Counters                          GPU Energy                     nJ       51351909582
+CLPC                 Energy Counters                          ANE                            nJ       330610430
+CLPC                 Energy Counters                          DRAM                           nJ       654641684183
+CLPC                 Energy Counters                          DCS                            nJ       410572064857
+CLPC                 Energy Counters                          Package Energy                 nJ       16910372017246
+
+--- DVFS frequency tables ---
+E-CPU freqs (MHz): [972, 1152, 1584, 1980, 2304, 2640, 2940]
+P-CPU freqs (MHz): [1440, 1728, 2040, 2340, 2640, 2940, 3216, 3468, 3696, 3924, 4092, 4272, 4416, 4476, 4512, 4536, 4584, 4644, 4692, 4788]
+GPU freqs (MHz):   [502, 669, 834, 1002, 1090, 1178, 1266, 1354, 1442, 1530, 1620, 1680, 1735]
+E-CPU core mV:     [615, 630, 670, 705, 735, 785, 825]
+P-CPU core mV:     [720, 755, 760, 770, 790, 795, 810, 835, 850, 905, 935, 980, 1030, 1030, 1030, 1030, 1030, 1030, 1085, 1085]
+
+--- CPU topology (device tree) ---
+cpus (type + cluster): E0 E0 E0 E0 E0 E0 P1 P1 M1 M1 M1 M1
+clusters: [(Low, 0), (High, 0)]
+tier names [low, high]: ["Efficiency", "Performance+Super"]
+CLPC reports delivered: ["CPU Energy", "GPU Energy", "ANE", "DRAM", "DCS", "Package Energy"]
