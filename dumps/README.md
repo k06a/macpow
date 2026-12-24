@@ -20,7 +20,7 @@ It names the directory after the machine, writes both files into it, blanks what
 
 From a checkout, `./dumps/collect.sh` (after `cargo build --release`) does the same into `dumps/` and then checks the result once more by other means.
 
-Use a build that has the rules below. Older ones print the serial number of an attached charger, and versions before 0.3.0 the battery's too.
+Use version 0.3.1 or later. Older ones print the serial number of an attached charger, and versions before 0.3.0 the battery's too.
 
 ## What is blanked
 
